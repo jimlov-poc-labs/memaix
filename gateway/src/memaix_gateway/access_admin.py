@@ -188,7 +188,12 @@ class AccessAdmin:
         if files is None:
             return False
         try:
-            self._writer.update(lambda data: data["projects"][name].__setitem__("files", files))
+            def record(data: dict) -> None:
+                data["projects"][name]["files"] = files
+                # A project created with a file area keeps user files there only.
+                data["projects"][name]["single_file_store"] = True
+
+            self._writer.update(record)
         except Exception:
             raise AccessError(
                 f"the file area for {name} was created but could not be recorded; "

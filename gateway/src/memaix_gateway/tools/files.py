@@ -7,6 +7,7 @@ Path traversal is blocked via resolve() + relative_to() guard.
 
 from __future__ import annotations
 
+import posixpath
 from pathlib import Path
 
 from .. import vault_fs
@@ -31,6 +32,22 @@ def _safe(vault: Path, rel: str) -> Path:
     if not isinstance(rel, str):
         raise ValueError("invalid path")
     return vault_fs.check(vault, vault / rel.lstrip("/"), user_facing=True)
+
+
+def single_file_store(acl: Acl, project: str) -> bool:
+    """True when the project keeps user files only in its linked Nextcloud.
+
+    Needs both the explicit `single_file_store: true` flag and a `files`
+    resource, so a stray flag can never leave a project with nowhere to write."""
+    return acl.resource(project, "single_file_store") is True and bool(acl.resource(project, "files"))
+
+
+def _is_state_path(rel: str) -> bool:
+    """Vault-relative path inside owner-managed state (memory/, backlog/, pm/, ...)."""
+    norm = posixpath.normpath("/".join(c for c in rel.split("/") if c not in ("", ".")))
+    if norm in ("", ".") or norm == ".." or norm.startswith("../"):
+        return False
+    return vault_fs.is_owner_write_only(tuple(norm.split("/")))
 
 
 def list_files(acl: Acl, user_id: str, project: str, path: str = "/") -> list[dict]:
@@ -68,6 +85,11 @@ def read_file(acl: Acl, user_id: str, project: str, path: str) -> str:
 def write_file(acl: Acl, user_id: str, project: str, path: str, content: str) -> str:
     """Write text content to a file inside project vault."""
     acl.enforce(user_id, project, "collaborator")
+    if single_file_store(acl, project) and not _is_state_path(path):
+        raise ValueError(
+            "this project keeps its files in Nextcloud only: use nc_files_write "
+            "(text) or nc_files_write_binary (PDF etc.) instead of files_write"
+        )
     vault = _vault(acl, project)
     target = _safe(vault, path)
     # Owner-only targets (backlog/, pm/, memory/, the onboarding prompt). The

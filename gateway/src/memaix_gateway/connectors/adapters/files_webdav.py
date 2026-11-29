@@ -156,21 +156,37 @@ class WebDavFilesAdapter:
                 raise FileTooLarge("download")
             yield chunk
 
-    def write_file(self, path: str, content: str) -> str:
-        rel = _safe_rel(path)
-        resp = self._request("PUT", rel, data=content.encode("utf-8"))
+    def _ensure_parents(self, rel: str, *, timeout=None) -> None:
+        """Create missing parent collections of *rel* with MKCOL (405 = exists)."""
+        parts = rel.split("/")
+        extra = {"timeout": timeout} if timeout is not None else {}
+        for i in range(1, len(parts)):
+            resp = self._request("MKCOL", "/".join(parts[:i]), **extra)
+            if resp.status_code != 405:  # 405 = the collection already exists
+                resp.raise_for_status()
+
+    def _put(self, rel: str, data: bytes, path: str, create_only: bool) -> str:
+        self._ensure_parents(rel)
+        if create_only:
+            resp = self._request("PUT", rel, data=data, headers={"If-None-Match": "*"})
+            if resp.status_code == 412:
+                raise FileExists(rel)
+        else:
+            resp = self._request("PUT", rel, data=data)
         resp.raise_for_status()
         return f"ok: {path}"
 
-    def write_binary(self, path: str, data: bytes) -> str:
-        """Same as write_file but for raw bytes (e.g. a generated .odt) —
+    def write_file(self, path: str, content: str, *, create_only: bool = False) -> str:
+        """Write text. Missing parent folders are created. With create_only the
+        PUT carries If-None-Match: * and an existing file raises FileExists."""
+        return self._put(_safe_rel(path), content.encode("utf-8"), path, create_only)
+
+    def write_binary(self, path: str, data: bytes, *, create_only: bool = False) -> str:
+        """Same as write_file but for raw bytes (e.g. a generated .odt or a PDF) —
         write_file's `content: str` would corrupt non-text data by forcing
-        a UTF-8 encode. Used by nextcloud/docgen.py; not part of the
-        FilesBackend text-only surface nc_files_write exposes."""
-        rel = _safe_rel(path)
-        resp = self._request("PUT", rel, data=data)
-        resp.raise_for_status()
-        return f"ok: {path}"
+        a UTF-8 encode. docgen overwrites on purpose (default); nc_files_write_binary
+        passes create_only=True."""
+        return self._put(_safe_rel(path), data, path, create_only)
 
     def put_stream(self, path: str, fileobj, size: int) -> str:
         """Create a new file from a seekable binary file object, never
@@ -182,11 +198,7 @@ class WebDavFilesAdapter:
         rel = _safe_rel(path)
         if not isinstance(size, int) or size < 0:
             raise ValueError("size must be a non-negative integer")
-        parts = rel.split("/")
-        for i in range(1, len(parts)):
-            resp = self._request("MKCOL", "/".join(parts[:i]), timeout=PUT_STREAM_TIMEOUT)
-            if resp.status_code != 405:  # 405 = the collection already exists
-                resp.raise_for_status()
+        self._ensure_parents(rel, timeout=PUT_STREAM_TIMEOUT)
         fileobj.seek(0)
         resp = self._request(
             "PUT",
