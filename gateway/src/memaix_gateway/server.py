@@ -2378,15 +2378,47 @@ def nc_files_read(project: str, path: str) -> str:
 
 
 @mcp.tool()
-def nc_files_write(project: str, path: str, content: str) -> str:
-    """Write a file to the project's linked Nextcloud (WebDAV) files — indexed
-    for search_all like a local vault file."""
+def nc_files_write(project: str, path: str, content: str, create_only: bool = False) -> str:
+    """Write a text file (md, txt, ...) to the project's linked Nextcloud files —
+    indexed for search_all. Missing folders are created. create_only=true
+    refuses to overwrite an existing file (use it for manuscript versions)."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
-        user, project, "nc_files_write", t_nc_files.nc_files_write, acl, user, project, path, content, _files=backend,
+        user, project, "nc_files_write", t_nc_files.nc_files_write, acl, user, project, path, content, create_only,
+        _files=backend,
+    )
+
+
+@mcp.tool()
+def nc_files_write_binary(project: str, path: str, content_base64: str, create_only: bool = True) -> dict:
+    """Write a binary file (e.g. PDF) given as base64 to the project's Nextcloud
+    files (max 5 MB here). Standard base64 with = padding (whitespace ignored). Never
+    overwrites unless create_only=false (nc_files_write defaults to false). Returns
+    size and sha256; verify with nc_files_read_binary."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    backend = _get_nc_files(project, user)
+    return _audited(
+        user, project, "nc_files_write_binary", t_nc_files.nc_files_write_binary,
+        acl, user, project, path, content_base64, create_only, _files=backend,
+    )
+
+
+@mcp.tool()
+def nc_files_read_binary(project: str, path: str) -> dict:
+    """Read a file from the project's Nextcloud files as base64, with size and
+    sha256 (max 5 MB here) — for verified read-back of PDFs and other binaries."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    backend = _get_nc_files(project, user)
+    return _audited(
+        user, project, "nc_files_read_binary", t_nc_files.nc_files_read_binary, acl, user, project, path,
+        _files=backend,
     )
 
 

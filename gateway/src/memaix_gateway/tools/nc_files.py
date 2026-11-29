@@ -11,7 +11,16 @@ built by server.py via the connector registry.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+
 from ..acl import Acl
+from ..connectors.adapters.files_webdav import FileExists, FileTooLarge
+
+# Binary payloads travel as base64 inside the MCP call, so they are capped far
+# below the web UI's limits. Larger files go through the web upload.
+MAX_MCP_BINARY_BYTES = 5 * 1024 * 1024
 
 
 def nc_files_list(acl: Acl, user_id: str, project: str, path: str = "/", *, _files) -> list[dict]:
@@ -31,9 +40,61 @@ def nc_files_download(acl: Acl, user_id: str, project: str, path: str, *, _files
     return _files.read_binary(path)
 
 
-def nc_files_write(acl: Acl, user_id: str, project: str, path: str, content: str, *, _files) -> str:
+def nc_files_write(
+    acl: Acl, user_id: str, project: str, path: str, content: str, create_only: bool = False, *, _files
+) -> str:
+    """Write text. create_only refuses to overwrite an existing file."""
     acl.enforce(user_id, project, "collaborator")
-    return _files.write_file(path, content)
+    try:
+        if create_only:
+            return _files.write_file(path, content, create_only=True)
+        return _files.write_file(path, content)
+    except FileExists:
+        raise ValueError(f"already exists: {path} (create_only refuses to overwrite)") from None
+
+
+def nc_files_write_binary(
+    acl: Acl, user_id: str, project: str, path: str, content_base64: str, create_only: bool = True, *, _files
+) -> dict:
+    """Write a binary file (PDF etc.) given as base64. Never overwrites unless
+    create_only=False is passed explicitly. Returns size and sha256 so the
+    caller can verify with nc_files_read_binary."""
+    acl.enforce(user_id, project, "collaborator")
+    if not isinstance(content_base64, str):
+        raise ValueError("content_base64 must be a string")
+    if len(content_base64) > (MAX_MCP_BINARY_BYTES * 4) // 3 + len(content_base64) // 60 + 16:
+        raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web upload")
+    compact = "".join(content_base64.split())  # line-wrapped base64 is fine
+    if not compact:
+        raise ValueError("content_base64 is empty")
+    try:
+        data = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError(
+            "content_base64 must be standard base64 (RFC 4648 alphabet, with = padding; whitespace is ignored)"
+        ) from None
+    if len(data) > MAX_MCP_BINARY_BYTES:
+        raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web upload")
+    try:
+        _files.write_binary(path, data, create_only=create_only)
+    except FileExists:
+        raise ValueError(f"already exists: {path} (create_only refuses to overwrite)") from None
+    return {"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def nc_files_read_binary(acl: Acl, user_id: str, project: str, path: str, *, _files) -> dict:
+    """Read a file as base64 with size and sha256 (for verified read-back)."""
+    acl.enforce(user_id, project, "collaborator")
+    try:
+        data = _files.read_binary(path, max_bytes=MAX_MCP_BINARY_BYTES)
+    except FileTooLarge:
+        raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web download") from None
+    return {
+        "path": path,
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "content_base64": base64.b64encode(data).decode("ascii"),
+    }
 
 
 def nc_files_search(acl: Acl, user_id: str, project: str, query: str, path: str = "/", *, _files) -> list[dict]:

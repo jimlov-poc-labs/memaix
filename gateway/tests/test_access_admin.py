@@ -125,6 +125,8 @@ def test_create_project_records_the_provisioned_files_resource(env):
     out = _admin_with(env, provisioner).create_project(env.acl(), "root", "itsq")
     assert seen == ["itsq"] and out["files"] is True
     assert env.acl().projects["itsq"]["files"] == _FILES
+    # a project created with a file area keeps user files there only
+    assert env.acl().projects["itsq"]["single_file_store"] is True
     assert env.acl().projects["itsq"]["vault"] == str(env.vaults / "itsq")
 
 
@@ -132,6 +134,7 @@ def test_create_project_without_provisioning_has_no_files(env):
     out = _admin_with(env, lambda name: None).create_project(env.acl(), "root", "itsq")
     assert out["files"] is False
     assert "files" not in env.acl().projects["itsq"]
+    assert "single_file_store" not in env.acl().projects["itsq"]
 
 
 def test_failed_provisioning_rolls_back_acl_and_vault(env):

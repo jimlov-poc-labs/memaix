@@ -95,6 +95,7 @@ def test_reindex_ignores_symlinks_out_of_vault(vault_with_escape, tmp_path):
 
 class _Resp:
     text = "ok"
+    status_code = 200
     content = b""
 
     def raise_for_status(self):
@@ -141,7 +142,11 @@ def test_webdav_encodes_literal_special_chars(raw, enc):
     ad = WebDavFilesAdapter("https://h/dav/", "u", "p", _http=http)
     ad.read_file(raw)
     ad.write_file(raw, "x")
-    assert http.urls == ["https://h/dav/" + enc] * 2
+    full = "https://h/dav/" + enc
+    parent = "https://h/dav/" + enc.rsplit("/", 1)[0]
+    # read, [MKCOL of each encoded parent for nested paths], PUT
+    assert http.urls[0] == full and http.urls[-1] == full
+    assert set(http.urls) <= {full, parent}
 
 
 def test_webdav_encodes_unicode_and_space():
@@ -191,6 +196,8 @@ class _FakeDav:
             if key not in self.listings:
                 raise ValueError("server error")  # an unreadable directory
             resp.text = self.listings[key]
+        elif method == "MKCOL":
+            resp.status_code = 405  # the collection already exists
         elif method == "PUT":
             self.files[key] = kw["data"].decode()
         else:

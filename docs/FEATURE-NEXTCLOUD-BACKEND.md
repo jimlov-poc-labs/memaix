@@ -192,7 +192,44 @@ Utöka `acl.example.yaml` med Nextcloud-resurser (files/contacts/tasks/talk) och
       inte är byggda än (se ovan) — Deck-synk är en dubbelriktad synk, inte en enkelriktad utgående
       åtgärd, så den routas inte genom Utkorgen (annan risk-profil, se `nextcloud/sync.py`).
 
+### Ett enda filspår (single file store) — tillägg
+
+Bakgrund: `files_*` (valv) och `nc_files_*` (Nextcloud) är medvetet två verktygsytor (§4). Men för ett
+projekt som ska ha sina dokument i Nextcloud hamnade AI-klienter ändå i valvet, så filerna låg på två
+ställen. Detta tillägg gör Nextcloud till det enda stället för *användarfiler* — utan att röra valvets
+roll för minne/backlog/PM (`memory/`, `backlog/`, `pm/`, onboarding), som fortsatt ligger där.
+
+- **Nytt projekt:** när `nextcloud_provision` är konfigurerat (och `require_files: true` vill man ha),
+  skapar `project_create` Nextcloud-kontot *och* sätter `single_file_store: true` i projektets acl-post.
+  Utan provisionering är beteendet oförändrat.
+- **Spärr:** `files_write` nekar användarfiler i projekt med `single_file_store: true` **och** en
+  `files`-resurs, med ett fel som pekar på `nc_files_write`/`nc_files_write_binary`. Owner-styrda
+  state-sökvägar släpps igenom som förut. Läsning (`files_read/list/search`) är oförändrad, så gamla
+  filer går att läsa under migreringen. Flaggan utan `files`-resurs gör ingenting (inget projekt kan
+  bli utan skrivplats).
+- **Befintliga projekt:** opt-in. Sätt `single_file_store: true` i `acl.yaml` först *efter* migreringen.
+- **`nc_files_write`:** skapar saknade mappar; ny parameter `create_only` (HTTP `If-None-Match: *`)
+  vägrar skriva över.
+- **Binärt:** `nc_files_write_binary` (base64, `create_only` som standard) och `nc_files_read_binary`
+  (base64 + sha256 för verifierad återläsning). Tak 5 MiB via MCP; större filer via webb-uppladdningen
+  (`/app/api/files/upload`, redan no-overwrite).
+- **Migrering:** `scripts/migrate_vault_files_to_nextcloud.py PROJEKT [--apply]` (`files_migrate.py`).
+  Torrkörning som standard, skriver aldrig över (olika innehåll rapporteras som `conflict`), läser
+  tillbaka och jämför sha256, och raderar aldrig källan.
+- **Ej gjort:** PDF-*generering* sker hos klienten (verktygen sparar färdiga bytes); Nextcloud-versionering
+  är en Nextcloud-inställning som inte kontrolleras av gatewayen.
+
 ---
+
+**Förtydliganden efter granskning (PR #269):**
+
+- `create_only` har olika standard: `nc_files_write` (text) = `false` (skriver över, som tidigare), `nc_files_write_binary` = `true` (skriver aldrig över om man inte uttryckligen anger `false`).
+- `files_write`-spärren undantar bara exakt `memory/`, `backlog/`, `pm/` och `shared/onboarding-interview.md` (skiftlägeskänsligt, exakt). Den kontrolleras mot både den skrivna och den upplösta sökvägen. `vault_fs.is_owner_write_only` används inte för att *tillåta* skrivning eftersom den medvetet över-blockerar (case/unicode-vikning, 8.3-namn).
+- `single_file_store` måste vara en YAML-boolean. Andra värden ("true", 1) ger fel i stället för att tyst stänga av spärren.
+- Migreringen hoppar över owner-state, per-användarprofiler (`shared/om-<user>.md`) och symlänkar. Filer över 50 MiB rapporteras som `too_large` och laddas aldrig upp (de kan inte verifieras via återläsning); använd webbuppladdningen. Ett fel på en fil avbryter inte rapporten.
+- Skrivning går PUT-först; mappar skapas (MKCOL) bara om föräldern saknas (409/404). MKCOL som svarar 423 Locked (race) görs om med kort backoff.
+- `nc_files_read_binary` kontrollerar storlekstaket (5 MiB via MCP) mot Content-Length och under strömningen innan hela filen laddas ned.
+- Känd begränsning: rate limit räknar anrop, inte byte (upp till 60 × 5 MiB per minut och användare).
 
 ## Framtided arbete
 - Nextcloud som SSO/identitetskälla (koppla `oauth_sub` ↔ Nextcloud-användare).
