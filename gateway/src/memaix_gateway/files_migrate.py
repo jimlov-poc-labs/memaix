@@ -21,9 +21,11 @@ import hashlib
 from pathlib import Path
 
 from . import vault_fs
-from .connectors.adapters.files_webdav import FileExists
+from .connectors.adapters.files_webdav import MAX_DOWNLOAD_BYTES, FileExists
 
 _SKIP_NAMES = {".gitkeep"}
+# Larger files cannot be read back for verification, so they are never uploaded.
+MAX_MIGRATE_BYTES = MAX_DOWNLOAD_BYTES
 
 
 def _rel_parts(rel: str) -> tuple[str, ...]:
@@ -34,11 +36,12 @@ def vault_user_files(vault: Path) -> list[str]:
     """Vault-relative paths of the user files (posix style), sorted."""
     out: list[str] = []
     for f in vault_fs.iter_files(vault, vault, recursive=True, user_facing=True):
-        if not f.is_file() or f.name in _SKIP_NAMES:
-            continue
+        if f.is_symlink() or not f.is_file() or f.name in _SKIP_NAMES:
+            continue  # a symlink would migrate as a duplicate of its target
         rel = f.relative_to(vault.resolve()).as_posix()
-        if vault_fs.is_owner_write_only(_rel_parts(rel)):
-            continue
+        parts = _rel_parts(rel)
+        if vault_fs.is_owner_write_only(parts) or vault_fs.is_profile(parts):
+            continue  # owner state and per-user profiles (shared/om-<user>.md) stay in the vault
         out.append(rel)
     return sorted(out)
 
@@ -51,18 +54,23 @@ def migrate(vault: Path, backend, *, apply: bool = False) -> dict:
     """Copy user files to *backend* (a WebDavFilesAdapter). Returns a report:
     {"apply": bool, "files": [{"path","size","status"}], "counts": {status: n}}.
     Statuses: would_migrate (dry run), migrated, already (identical exists),
-    conflict (different content exists, not touched), verify_failed, error."""
+    conflict (different content exists, not touched), too_large, verify_failed, error."""
     vault = Path(vault).resolve()
     results: list[dict] = []
     for rel in vault_user_files(vault):
-        target = vault_fs.check(vault, vault / rel, user_facing=True)
-        data = target.read_bytes()
-        entry = {"path": rel, "size": len(data), "status": ""}
+        entry = {"path": rel, "size": None, "status": ""}
         results.append(entry)
-        if not apply:
-            entry["status"] = "would_migrate"
-            continue
         try:
+            target = vault_fs.check(vault, vault / rel, user_facing=True)
+            size = target.stat().st_size
+            entry["size"] = size
+            if size > MAX_MIGRATE_BYTES:
+                entry["status"] = "too_large"  # cannot be verified by read-back: use the web upload
+                continue
+            if not apply:
+                entry["status"] = "would_migrate"
+                continue
+            data = target.read_bytes()
             try:
                 backend.write_binary("/" + rel, data, create_only=True)
             except FileExists:

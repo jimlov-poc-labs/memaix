@@ -16,7 +16,7 @@ import binascii
 import hashlib
 
 from ..acl import Acl
-from ..connectors.adapters.files_webdav import FileExists
+from ..connectors.adapters.files_webdav import FileExists, FileTooLarge
 
 # Binary payloads travel as base64 inside the MCP call, so they are capped far
 # below the web UI's limits. Larger files go through the web upload.
@@ -62,12 +62,17 @@ def nc_files_write_binary(
     acl.enforce(user_id, project, "collaborator")
     if not isinstance(content_base64, str):
         raise ValueError("content_base64 must be a string")
-    if len(content_base64) > (MAX_MCP_BINARY_BYTES * 4) // 3 + 8:
+    if len(content_base64) > (MAX_MCP_BINARY_BYTES * 4) // 3 + len(content_base64) // 60 + 16:
         raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web upload")
+    compact = "".join(content_base64.split())  # line-wrapped base64 is fine
+    if not compact:
+        raise ValueError("content_base64 is empty")
     try:
-        data = base64.b64decode(content_base64, validate=True)
+        data = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError):
-        raise ValueError("content_base64 is not valid base64") from None
+        raise ValueError(
+            "content_base64 must be standard base64 (RFC 4648 alphabet, with = padding; whitespace is ignored)"
+        ) from None
     if len(data) > MAX_MCP_BINARY_BYTES:
         raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web upload")
     try:
@@ -80,9 +85,10 @@ def nc_files_write_binary(
 def nc_files_read_binary(acl: Acl, user_id: str, project: str, path: str, *, _files) -> dict:
     """Read a file as base64 with size and sha256 (for verified read-back)."""
     acl.enforce(user_id, project, "collaborator")
-    data = _files.read_binary(path)
-    if len(data) > MAX_MCP_BINARY_BYTES:
-        raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web download")
+    try:
+        data = _files.read_binary(path, max_bytes=MAX_MCP_BINARY_BYTES)
+    except FileTooLarge:
+        raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web download") from None
     return {
         "path": path,
         "size": len(data),

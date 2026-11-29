@@ -2395,7 +2395,8 @@ def nc_files_write(project: str, path: str, content: str, create_only: bool = Fa
 @mcp.tool()
 def nc_files_write_binary(project: str, path: str, content_base64: str, create_only: bool = True) -> dict:
     """Write a binary file (e.g. PDF) given as base64 to the project's Nextcloud
-    files (max 5 MB here). Never overwrites unless create_only=false. Returns
+    files (max 5 MB here). Standard base64 with = padding (whitespace ignored). Never
+    overwrites unless create_only=false (nc_files_write defaults to false). Returns
     size and sha256; verify with nc_files_read_binary."""
     user = _user()
     _rl(user, project)

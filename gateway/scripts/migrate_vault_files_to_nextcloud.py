@@ -6,7 +6,7 @@
     python scripts/migrate_vault_files_to_nextcloud.py PROJECT --apply    # copy + verify
 
 Never deletes anything. Run on the host that has MEMAIX_CONFIG_DIR/acl.yaml.
-Exit code 0 only if no file is conflict / verify_failed / error."""
+Exit code 0 only if no file is conflict / verify_failed / error / too_large."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     backend = WebDavFilesAdapter(files["url"], files.get("user", ""), config.secret(files.get("password_ref")) or "")
     report = migrate(Path(vault), backend, apply=args.apply)
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    bad = {"conflict", "verify_failed", "error"} & set(report["counts"])
+    bad = {"conflict", "verify_failed", "error", "too_large"} & set(report["counts"])
     return 1 if bad else 0
 
 

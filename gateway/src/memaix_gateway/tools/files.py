@@ -34,20 +34,48 @@ def _safe(vault: Path, rel: str) -> Path:
     return vault_fs.check(vault, vault / rel.lstrip("/"), user_facing=True)
 
 
+_STATE_DIRS = ("memory", "backlog", "pm")
+_ONBOARDING = ("shared", "onboarding-interview.md")
+
+
 def single_file_store(acl: Acl, project: str) -> bool:
     """True when the project keeps user files only in its linked Nextcloud.
 
-    Needs both the explicit `single_file_store: true` flag and a `files`
-    resource, so a stray flag can never leave a project with nowhere to write."""
-    return acl.resource(project, "single_file_store") is True and bool(acl.resource(project, "files"))
-
-
-def _is_state_path(rel: str) -> bool:
-    """Vault-relative path inside owner-managed state (memory/, backlog/, pm/, ...)."""
-    norm = posixpath.normpath("/".join(c for c in rel.split("/") if c not in ("", ".")))
-    if norm in ("", ".") or norm == ".." or norm.startswith("../"):
+    Needs a `files` resource and `single_file_store: true`. A flag that is not
+    a YAML boolean ("true", 1, ...) fails closed with an error instead of
+    silently leaving the guard off."""
+    if not acl.resource(project, "files"):
+        return False  # nowhere else to write: a stray flag must not block everything
+    flag = acl.resource(project, "single_file_store")
+    if flag is None or flag is False:
         return False
-    return vault_fs.is_owner_write_only(tuple(norm.split("/")))
+    if flag is True:
+        return True
+    raise ValueError("single_file_store in acl.yaml must be a YAML boolean (true or false)")
+
+
+def _is_exact_state(parts: tuple[str, ...]) -> bool:
+    """Exact, case-sensitive match for owner-managed state: memory/, backlog/, pm/
+    and the onboarding prompt. Deliberately narrower than vault_fs.is_owner_write_only,
+    which over-blocks (folding, 8.3 names) and so must never be used to *allow* a write."""
+    if len(parts) >= 2 and parts[0] in _STATE_DIRS:
+        return True
+    return parts == _ONBOARDING
+
+
+def _guard_single_store(acl: Acl, project: str, vault: Path, path: str, target: Path) -> None:
+    """Refuse user files in the vault of a single-store project. The state exception
+    must hold for both the lexical path and the resolved vault-relative path."""
+    if not single_file_store(acl, project):
+        return
+    norm = posixpath.normpath("/".join(c for c in path.split("/") if c not in ("", ".")) or ".")
+    lexical = () if norm in (".", "..") or norm.startswith("../") else tuple(norm.split("/"))
+    resolved = target.relative_to(vault.resolve()).parts
+    if not (_is_exact_state(lexical) and _is_exact_state(resolved)):
+        raise ValueError(
+            "this project keeps its files in Nextcloud only: use nc_files_write "
+            "(text) or nc_files_write_binary (PDF etc.) instead of files_write"
+        )
 
 
 def list_files(acl: Acl, user_id: str, project: str, path: str = "/") -> list[dict]:
@@ -85,13 +113,9 @@ def read_file(acl: Acl, user_id: str, project: str, path: str) -> str:
 def write_file(acl: Acl, user_id: str, project: str, path: str, content: str) -> str:
     """Write text content to a file inside project vault."""
     acl.enforce(user_id, project, "collaborator")
-    if single_file_store(acl, project) and not _is_state_path(path):
-        raise ValueError(
-            "this project keeps its files in Nextcloud only: use nc_files_write "
-            "(text) or nc_files_write_binary (PDF etc.) instead of files_write"
-        )
     vault = _vault(acl, project)
     target = _safe(vault, path)
+    _guard_single_store(acl, project, vault, path, target)
     # Owner-only targets (backlog/, pm/, memory/, the onboarding prompt). The
     # dedicated tools take collaborator but validate their input; a raw write
     # skips that, so files_write is deliberately stricter than they are. Admin

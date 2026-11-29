@@ -221,6 +221,16 @@ roll för minne/backlog/PM (`memory/`, `backlog/`, `pm/`, onboarding), som forts
 
 ---
 
+**Förtydliganden efter granskning (PR #269):**
+
+- `create_only` har olika standard: `nc_files_write` (text) = `false` (skriver över, som tidigare), `nc_files_write_binary` = `true` (skriver aldrig över om man inte uttryckligen anger `false`).
+- `files_write`-spärren undantar bara exakt `memory/`, `backlog/`, `pm/` och `shared/onboarding-interview.md` (skiftlägeskänsligt, exakt). Den kontrolleras mot både den skrivna och den upplösta sökvägen. `vault_fs.is_owner_write_only` används inte för att *tillåta* skrivning eftersom den medvetet över-blockerar (case/unicode-vikning, 8.3-namn).
+- `single_file_store` måste vara en YAML-boolean. Andra värden ("true", 1) ger fel i stället för att tyst stänga av spärren.
+- Migreringen hoppar över owner-state, per-användarprofiler (`shared/om-<user>.md`) och symlänkar. Filer över 50 MiB rapporteras som `too_large` och laddas aldrig upp (de kan inte verifieras via återläsning); använd webbuppladdningen. Ett fel på en fil avbryter inte rapporten.
+- Skrivning går PUT-först; mappar skapas (MKCOL) bara om föräldern saknas (409/404). MKCOL som svarar 423 Locked (race) görs om med kort backoff.
+- `nc_files_read_binary` kontrollerar storlekstaket (5 MiB via MCP) mot Content-Length och under strömningen innan hela filen laddas ned.
+- Känd begränsning: rate limit räknar anrop, inte byte (upp till 60 × 5 MiB per minut och användare).
+
 ## Framtided arbete
 - Nextcloud som SSO/identitetskälla (koppla `oauth_sub` ↔ Nextcloud-användare).
 - Full-text-sök via Nextcloud egna index istället för att dra ner filer.

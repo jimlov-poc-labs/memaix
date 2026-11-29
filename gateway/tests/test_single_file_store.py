@@ -177,10 +177,32 @@ def _guard_acl(tmp_path, *, flag, files=True):
 
 def test_guard_blocks_user_files_when_single_store(tmp_path):
     acl, vault = _guard_acl(tmp_path, flag=True)
-    for path in ("notes.md", "/agent/x.md", "a/../b.md", "../escape.md"):
+    for path in ("notes.md", "/agent/x.md", "a/../b.md"):
         with pytest.raises(ValueError, match="Nextcloud"):
             t_files.write_file(acl, "alice", "p", path, "x")
+    with pytest.raises(ValueError):  # escapes the vault: refused by the path check
+        t_files.write_file(acl, "alice", "p", "../escape.md", "x")
     assert not (vault / "notes.md").exists()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["mem~1/x.pdf", "m~1/x.pdf", "p~1/x.pdf", "\uff4demory/x.pdf", "mem\u200bory/x.pdf",
+     "memory\\x.pdf", "Memory/x.pdf", "MEMORY/x.pdf", "memory", "shared/om-alice.md/../x.pdf"],
+)
+def test_guard_state_exception_is_exact_for_owner(tmp_path, bad):
+    acl, vault = _guard_acl(tmp_path, flag=True)
+    with pytest.raises(ValueError):
+        t_files.write_file(acl, "alice", "p", bad, "x")
+    assert [f for f in vault.rglob("*") if f.is_file()] == []
+
+
+def test_guard_flag_must_be_a_boolean(tmp_path):
+    for i, bad in enumerate(("true", 1, "yes")):
+        acl, _ = _guard_acl(tmp_path / str(i), flag=False)
+        acl.projects["p"]["single_file_store"] = bad
+        with pytest.raises(ValueError, match="boolean"):
+            t_files.write_file(acl, "alice", "p", "x.md", "x")
 
 
 def test_guard_still_allows_owner_state_paths(tmp_path):
@@ -257,9 +279,106 @@ def test_verify_failure_is_reported(tmp_path):
 
     def corrupting(method, url, **kw):
         r = real(method, url, **kw)
-        if method == "PUT":
+        if method == "PUT" and r.status_code < 300:
             dav.files[url.split("/dav/", 1)[1]] = b"corrupt"
         return r
 
     dav.request = corrupting
     assert migrate(v, ad, apply=True)["counts"] == {"verify_failed": 4}
+
+
+def test_plan_excludes_profiles_and_symlinks(tmp_path):
+    v = _vault(tmp_path)
+    (v / "shared").mkdir()
+    (v / "shared" / "om-alice.md").write_text("profile")
+    (v / "link.md").symlink_to(v / "README.md")
+    plan = vault_user_files(v)
+    assert "shared/om-alice.md" not in plan and "link.md" not in plan
+
+
+def test_too_large_file_is_reported_not_uploaded(tmp_path, monkeypatch):
+    from memaix_gateway import files_migrate
+
+    monkeypatch.setattr(files_migrate, "MAX_MIGRATE_BYTES", 3)
+    ad, dav = _adapter()
+    rep = migrate(_vault(tmp_path), ad, apply=True)
+    assert rep["counts"].get("too_large", 0) >= 1
+    assert "README.md" not in dav.files or len(dav.files["README.md"]) <= 3
+
+
+def test_one_failing_file_does_not_abort_report(tmp_path):
+    v = _vault(tmp_path)
+    ad, _ = _adapter()
+    real = ad.write_binary
+
+    def flaky(path, data, **kw):
+        if path.endswith("README.md"):
+            raise RuntimeError("boom")
+        return real(path, data, **kw)
+
+    ad.write_binary = flaky
+    rep = migrate(v, ad, apply=True)
+    assert rep["counts"] == {"error": 1, "migrated": 3}
+
+
+def test_write_into_existing_folder_is_one_request():
+    ad, dav = _adapter()
+    ad.write_file("/d/a.md", "1")
+    dav.calls.clear()
+    ad.write_file("/d/b.md", "2")
+    assert dav.calls == [("PUT", "d/b.md")]
+
+
+def test_mkcol_423_is_retried(monkeypatch):
+    from memaix_gateway.connectors.adapters import files_webdav as fw
+
+    monkeypatch.setattr(fw, "_sleep", lambda _s: None)
+    ad, dav = _adapter()
+    real = dav.request
+    state = {"n": 0}
+
+    def locked_once(method, url, **kw):
+        if method == "MKCOL" and state["n"] == 0:
+            state["n"] += 1
+            return _Resp(423)
+        return real(method, url, **kw)
+
+    dav.request = locked_once
+    ad.write_file("/d/a.md", "1")
+    assert dav.files["d/a.md"] == b"1"
+
+
+def test_parent_is_file_gives_clean_error():
+    ad, dav = _adapter()
+    dav.files["d"] = b"i am a file"
+    dav.dirs.add("d")  # fake answers 405 for MKCOL, then PUT still 409? make PUT 409
+    real = dav.request
+
+    def always_409(method, url, **kw):
+        if method == "PUT":
+            return _Resp(409)
+        return real(method, url, **kw)
+
+    dav.request = always_409
+    with pytest.raises(ValueError) as e:
+        ad.write_file("/d/a.md", "1")
+    assert "dav" not in str(e.value) and "https" not in str(e.value)
+
+
+def test_read_binary_cap_refuses_before_download():
+    ad, dav = _adapter()
+    dav.files["big.bin"] = b"\0" * 10
+    from memaix_gateway.connectors.adapters.files_webdav import FileTooLarge
+
+    with pytest.raises(FileTooLarge):
+        ad.read_binary("/big.bin", max_bytes=5)
+
+
+def test_binary_accepts_wrapped_base64_and_rejects_empty(acl):
+    ad, dav = _adapter()
+    wrapped = base64.encodebytes(b"hello world" * 10).decode()  # contains newlines
+    out = t_nc.nc_files_write_binary(acl, "alice", "p", "/w.bin", wrapped, _files=ad)
+    assert out["size"] == 110
+    for empty in ("", "  \n"):
+        with pytest.raises(ValueError, match="empty"):
+            t_nc.nc_files_write_binary(acl, "alice", "p", "/e.bin", empty, _files=ad)
