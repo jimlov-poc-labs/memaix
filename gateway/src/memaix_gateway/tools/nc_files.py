@@ -12,7 +12,6 @@ built by server.py via the connector registry.
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 
 from ..acl import Acl
@@ -69,7 +68,7 @@ def nc_files_write_binary(
         raise ValueError("content_base64 is empty")
     try:
         data = base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:  # binascii.Error is a ValueError
         raise ValueError(
             "content_base64 must be standard base64 (RFC 4648 alphabet, with = padding; whitespace is ignored)"
         ) from None
