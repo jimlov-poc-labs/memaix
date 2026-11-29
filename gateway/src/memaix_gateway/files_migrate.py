@@ -58,7 +58,7 @@ def migrate(vault: Path, backend, *, apply: bool = False) -> dict:
     vault = Path(vault).resolve()
     results: list[dict] = []
     for rel in vault_user_files(vault):
-        entry = {"path": rel, "size": None, "status": ""}
+        entry: dict[str, object] = {"path": rel, "size": None, "status": ""}
         results.append(entry)
         try:
             target = vault_fs.check(vault, vault / rel, user_facing=True)
