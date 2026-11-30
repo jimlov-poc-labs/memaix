@@ -235,7 +235,7 @@ def register_defaults() -> None:
             summary_key="cap.files.nextcloud.summary",
             tools=(
                 "nc_files_list", "nc_files_read", "nc_files_write", "nc_files_write_binary",
-                "nc_files_read_binary", "nc_files_search", "nc_generate_report",
+                "nc_files_read_binary", "nc_files_search", "nc_generate_report", "nc_share_link",
             ),
             example_prompts_key="cap.files.nextcloud.examples",
             needs_role="collaborator", needs_resource="files",

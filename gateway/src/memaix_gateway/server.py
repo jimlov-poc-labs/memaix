@@ -2435,6 +2435,23 @@ def nc_files_search(project: str, query: str, path: str = "/") -> list:
 
 
 @mcp.tool()
+def nc_share_link(project: str, path: str, expire_days: int = 7, password: str | None = None) -> dict:
+    """Create a public READ-ONLY Nextcloud share link for a file or folder, so
+    an external reader (e.g. another AI, a reviewer) can open it from the
+    internet without an account. Owner only. Always expires (default 7 days,
+    max 90); optionally password-protected. Treat the URL as a secret — anyone
+    with it can read the content."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    backend = _get_nc_files(project, user)
+    return _audited(
+        user, project, "nc_share_link", t_nc_files.nc_share_link, acl, user, project, path, expire_days, password,
+        _files=backend,
+    )
+
+
+@mcp.tool()
 def nc_generate_report(
     project: str, path: str, kind: str = "status", audience: str = "team",
     scenario_id: int | None = None, period_start: str | None = None, period_end: str | None = None,
