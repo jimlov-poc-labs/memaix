@@ -99,3 +99,28 @@ def nc_files_read_binary(acl: Acl, user_id: str, project: str, path: str, *, _fi
 def nc_files_search(acl: Acl, user_id: str, project: str, query: str, path: str = "/", *, _files) -> list[dict]:
     acl.enforce(user_id, project, "collaborator")
     return _files.search_files(query, path)
+
+
+DEFAULT_SHARE_DAYS = 7
+MAX_SHARE_DAYS = 90
+
+
+def nc_share_link(
+    acl: Acl, user_id: str, project: str, path: str, expire_days: int = DEFAULT_SHARE_DAYS,
+    password: str | None = None, *, _files,
+) -> dict:
+    """Create a public, read-only Nextcloud link for a file or folder.
+
+    Anyone holding the URL can read it without signing in, so: owner only,
+    always read-only, always expiring (default 7 days, max 90), optional
+    password. The password is never echoed back."""
+    acl.enforce(user_id, project, "owner")
+    if not isinstance(expire_days, int) or isinstance(expire_days, bool) or not 1 <= expire_days <= MAX_SHARE_DAYS:
+        raise ValueError(f"expire_days must be between 1 and {MAX_SHARE_DAYS}")
+    if not hasattr(_files, "create_share_link"):
+        raise ValueError("this files backend cannot create share links")
+    res = _files.create_share_link(path, expire_days=expire_days, password=password or None)
+    return {
+        "path": path, "url": res["url"], "expires": res["expires"],
+        "read_only": True, "password_protected": bool(password),
+    }

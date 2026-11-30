@@ -17,7 +17,8 @@ be for the local vault.
 from __future__ import annotations
 
 import time
-from urllib.parse import quote, unquote
+from datetime import date, timedelta
+from urllib.parse import quote, unquote, urlsplit
 
 import defusedxml.ElementTree as ET
 
@@ -238,6 +239,50 @@ class WebDavFilesAdapter:
             raise FileExists(rel)
         resp.raise_for_status()
         return f"ok: {path}"
+
+    def _ocs_context(self) -> tuple[str, str]:
+        """(OCS shares endpoint, folder prefix inside the user's Nextcloud root).
+
+        The WebDAV base URL is https://host[/sub]/remote.php/dav/files/<user>[/<folder>]/ —
+        the share API lives at the same origin and addresses paths relative to
+        the user's root, so any configured <folder> must be prepended."""
+        parts = urlsplit(self._base_url)
+        marker = "/remote.php/dav/files/"
+        if marker not in parts.path:
+            raise ValueError("share links need a Nextcloud WebDAV URL (…/remote.php/dav/files/<user>/)")
+        head, tail = parts.path.split(marker, 1)
+        folder = unquote(tail.strip("/").split("/", 1)[1]) if "/" in tail.strip("/") else ""
+        endpoint = f"{parts.scheme}://{parts.netloc}{head}/ocs/v2.php/apps/files_sharing/api/v1/shares"
+        return endpoint, folder
+
+    def create_share_link(self, path: str, *, expire_days: int, password: str | None = None) -> dict:
+        """Create a public, READ-ONLY link share (OCS shareType=3, permissions=1).
+        The permission bits are fixed here on purpose — callers cannot ask for
+        edit/upload. Returns {url, token, expires}."""
+        _safe_rel(path)  # same traversal/forbidden-character rules as every other call
+        if not isinstance(expire_days, int) or not 1 <= expire_days <= 365:
+            raise ValueError("expire_days must be between 1 and 365")
+        endpoint, folder = self._ocs_context()
+        full = "/" + "/".join(x for x in (folder, path.strip("/")) if x)
+        expires = (date.today() + timedelta(days=expire_days)).isoformat()
+        data = {"path": full, "shareType": 3, "permissions": 1, "expireDate": expires}
+        if password:
+            data["password"] = password
+        headers = {"OCS-APIRequest": "true", "Accept": "application/json"}
+        if self._http is not None:
+            resp = self._http.request("POST", endpoint, data=data, headers=headers)
+        else:
+            import requests
+
+            resp = requests.post(endpoint, data=data, headers=headers, auth=(self._username, self._password), timeout=15)
+        if resp.status_code == 404:
+            raise ValueError(f"not found: {path}")
+        resp.raise_for_status()
+        meta = resp.json().get("ocs", {}).get("meta", {})
+        if meta.get("statuscode") not in (100, 200):
+            raise ValueError(f"share refused by Nextcloud: {meta.get('message') or 'unknown error'}")
+        out = resp.json()["ocs"]["data"]
+        return {"url": out["url"], "token": out.get("token"), "expires": expires}
 
     def _walk(self, path: str):
         try:

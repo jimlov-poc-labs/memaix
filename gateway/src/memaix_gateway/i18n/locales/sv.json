@@ -154,7 +154,8 @@
   "cap.files.nextcloud.summary": "Lista, läs, sök och skriv filer i projektets länkade Nextcloud — separat från projektvaulten, användbart när kundens filer finns där.",
   "cap.files.nextcloud.examples": [
     "Lista filerna i den delade Nextcloud-mappen",
-    "Sök våra Nextcloud-filer efter 'avtal'"
+    "Sök våra Nextcloud-filer efter 'avtal'",
+    "Skapa en skrivskyddad delningslänk till manusmappen som gäller i 7 dagar"
   ],
   "cap.tasks.nextcloud.title": "Håll koll på uppgifter i Nextcloud",
   "cap.tasks.nextcloud.summary": "Lista, lägg till och slutför uppgifter i projektets länkade Nextcloud-uppgiftslista.",

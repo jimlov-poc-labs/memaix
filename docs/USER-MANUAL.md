@@ -304,6 +304,9 @@ linje, slack och risker. `plan_commit` (owner) fryser baseline för senare `pm_v
 **"Statusrapport som dokument till styrgruppen."**
 `nc_generate_report(project, "reports/status.odt", audience="leadership")` → en `.odt` i Nextcloud.
 
+**"Ge Gemini en länk till manuset."**
+`nc_share_link(project, "stories/book-0001/manuscript", expire_days=7, password="…")` → en publik, *skrivskyddad* Nextcloud-länk som slutar gälla (standard 7 dagar, max 90). Endast projektägare. Alla som har länken kan läsa innehållet utan inloggning — behandla URL:en som en hemlighet och använd lösenord för opublicerat material.
+
 ---
 
 ## 8. Drift
