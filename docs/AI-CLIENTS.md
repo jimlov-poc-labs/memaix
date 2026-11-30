@@ -131,6 +131,9 @@ utan att lägga pengar på ett Pro-konto.
 > **Not:** ChatGPT kräver att servern stöder OAuth 2.0 med PKCE — vilket Memaix gör.
 > UI:t för MCP-connectors varierar beroende på din plan och region.
 
+> **Efter en uppdatering av Memaix:** ChatGPT sparar verktygslistan per koppling och uppdaterar den inte
+> själv. Nya verktyg syns först när listan hämtas om, se [Nya verktyg efter en uppdatering](#nya-verktyg-efter-en-uppdatering).
+
 ---
 
 ## Cursor
@@ -209,6 +212,10 @@ Experimentellt stöd för MCP-servrar under Tools. Flödet liknar ChatGPT ovan.
 
 > Gemini-appens inbyggda MCP-stöd för OAuth remote-connectors är under aktiv utveckling (2026).
 > Kolla Googles release notes för senaste status.
+
+> **Delningslänkar:** Gemini-appen (iPhone, 2026-11-30) kunde inte öppna en publik Nextcloud-länk
+> (`/s/<token>/download`), trots att länken svarade 200 och `robots.txt` släppte in `/s/`. Räkna inte
+> med att Gemini kan läsa länkar. Bifoga filen i chatten i stället (se [Filer i Nextcloud](#filer-i-nextcloud-struktur-skriva-och-dela)).
 
 ---
 
@@ -386,6 +393,49 @@ Hjälphuvudet `If-None-Match: *` är valfritt (servern skriver aldrig över i al
 Felkoder: 400 `bad_path`/`empty_file`/`bad_length`, 401, 403, 404 `no_files` (projektet saknar filarea),
 409 `exists`, 411, 413, 415 `bad_content`, 408 `timeout`, 429, 502 `upstream_error`, 503 `busy`.
 Caddy stoppar kroppar över 11 MB på `/api/files/*` innan de når gatewayn.
+
+---
+
+## Nya verktyg efter en uppdatering
+
+När Memaix får nya verktyg (eller ändrade) ser en klient som redan är uppkopplad dem inte
+automatiskt. Servern kan inte tvinga fram det: den annonserar inte `listChanged`, och sessionerna
+ligger i minnet och försvinner vid varje omstart (klienten får då "Session not found" och måste
+starta en ny). Klienterna cachar dessutom listan.
+
+| Klient | Vad som behövs |
+|---|---|
+| Claude (Code, claude.ai, Desktop) | Ny session eller ny konversation räcker oftast. Hjälper inte: ta bort och lägg till kopplingen på nytt. |
+| ChatGPT | Settings → Connectors → Memaix → **Refresh** (menynamn och plats varierar med plan och version, ej verifierat av oss). Hjälper inte: ta bort och lägg till kopplingen och logga in igen. En ny konversation räcker inte. |
+| Gemini, Cursor, övriga | Starta om klienten eller koppla från och till. Ej verifierat per klient. |
+
+Så vet du att listan är gammal: `whoami` och `capabilities` fungerar, men ett verktyg som står i
+[USER-MANUAL.md](USER-MANUAL.md) saknas i klientens lista. Fråga då klienten vilka verktyg den ser.
+
+---
+
+## Filer i Nextcloud: struktur, skriva och dela
+
+Varje projekt har ett eget Nextcloud-konto (`memaix-<projekt>`). Projektets filer ligger i en
+huvudmapp som heter **Memaix – <projekt>** och som delas med ägaren, så den dyker upp i
+Nextcloud-appen med underkategorierna i sig (till exempel `production`, `review`). Verktygens
+sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <projekt>/production/fil.md`.
+
+- **Text:** `nc_files_write(project, path, content, create_only)`. Saknade mappar skapas.
+  `create_only=true` vägrar skriva över en befintlig fil.
+- **Binärt (PDF, EPUB, bilder):** `nc_files_write_binary(project, path, content_base64)`. Standard-
+  base64 med `=`-padding (blanksteg ignoreras), högst 5 MB per anrop, skriver aldrig över om inte
+  `create_only=false`. Svaret ger `size` och `sha256`; kontrollera med `nc_files_read_binary`.
+  Större filer går via webbuppladdningen eller läggs dit av driften.
+- **Publik länk:** `nc_files_write` skapar ingen länk. Anropa `nc_share_link(project, path, expire_days)`
+  efteråt med samma sökväg. Alltid skrivskyddad, alltid utgångsdatum (standard 7 dagar, högst 90),
+  bara projektägare. Alla med länken kan läsa innehållet, så skapa en bara när ägaren ber om det,
+  använd kortast möjliga giltighetstid och lägg den aldrig i manus, beslutsfiler eller commits.
+- **AI-klienter och länkar:** en länk fungerar i webbläsare och med `curl`. Det är inte säkert att en
+  AI-klients webbläsning kan läsa den (Gemini-appen kunde det inte). Det pålitliga är att klienten
+  läser filen via MCP (`nc_files_read`) eller att du bifogar filen själv.
+- Nextcloud-webbplatsens `robots.txt` släpper in `/s/` (delningslänkar) men inget annat.
+  Kontrollera den efter varje Nextcloud-uppgradering, den kan återställas.
 
 ---
 
