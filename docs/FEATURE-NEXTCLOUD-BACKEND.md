@@ -260,7 +260,7 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   original_path, kind, file_count, deleted_by, client_id, deleted_at, reason, purge_after, shares_revoked, status).
   `status` är `active`, eller `restoring_stale` för en post vars återställning påbörjades för mer än 5 minuter
   sedan utan att slutföras; den kan återställas på nytt (nya försöket tar över claimen atomärt). Under de första
-  5 minuterna av en pågående återställning syns posten inte. Vid oväntat fel under återställning släpps claimen.
+  5 minuterna av en pågående återställning syns posten inte. Vid ett oväntat fel eller ett misslyckat MOVE släpps claimen direkt; är läget osäkert (storage svarar inte) behålls den medvetet och posten blir `restoring_stale` efter 5 minuter.
   Ett annat projekts soptunna syns aldrig.
 - **`trash_restore(project, trash_id, to_path=null)`** (collaborator): flyttar tillbaka (samma bytes). Nekar om
   målet är upptaget. Delningslänkar återställs inte. Projektägaren (och admin) återställer allt; en collaborator

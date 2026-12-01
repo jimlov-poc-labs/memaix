@@ -340,7 +340,7 @@ def test_trash_never_indexed(monkeypatch):
 
 def test_move_into_itself_and_same_and_root_refused(acl, ad, nc, trash):
     nc.put("d/f.md", b"1")
-    for src, dst in (("d", "d/sub"), ("d", "D/sub"), ("d/f.md", "d/f.md")):
+    for src, dst in (("d", "d/sub"), ("d/f.md", "d/f.md")):
         with pytest.raises(ValueError, match="same|inside"):
             mv(acl, ad, trash, "carl", src, dst)
     for bad in ("", "/", "//"):
@@ -1486,3 +1486,41 @@ def test_deleted_false_only_skips_recording_for_nc_files_delete(monkeypatch):
     res = {"moved": True, "from": "/a.md", "to": "/b.md", "protected": False, "deleted": False}
     server._maybe_record_timeline("u", "p", "nc_files_move", (), {}, res)
     assert len(rec) == 1
+
+
+# Review round 2: undo of a protected folder move, "inside" is case sensitive, rollback with a timeout
+
+def test_protected_folder_move_reports_protected_so_its_undo_passes(acl, ad, nc, trash):
+    nc.put("reports/q1-approved.md", b"x")
+    res = mv(acl, ad, trash, "carl", "reports", "archive/reports", protected=True)
+    assert res["protected"] is True
+    inverse = TOOL_HANDLERS["nc_files_move"][1]((), {}, res)
+    assert inverse["args"]["protected"] is True
+    back = mv(acl, ad, trash, "carl", inverse["args"]["from_path"], inverse["args"]["to_path"], protected=True)
+    assert back["moved"] is True
+    assert "reports/q1-approved.md" in nc.files
+
+
+def test_folder_with_protected_file_inside_a_plain_looking_target_is_still_flagged(acl, ad, nc, trash):
+    nc.put("a/sub/x-approved.md", b"x")
+    res = mv(acl, ad, trash, "carl", "a", "b", protected=True)
+    assert res["protected"] is True
+
+
+def test_folder_move_into_a_differently_cased_folder_is_not_inside_the_source(acl, ad, nc, trash):
+    nc.put("d/f.md", b"1")
+    out = mv(acl, ad, trash, "carl", "d", "D/sub")
+    assert out["moved"] is True
+    assert "D/sub/f.md" in nc.files
+
+
+def test_rollback_move_that_times_out_after_success_is_reported_as_moved_back(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    _late_share(nc)
+    nc.fail_share_delete_after = 0
+    nc.timeout_after_move = "ok"
+    nc.timeout_on_moves = {2}  # 1 = the move to the trash, 2 = the move back
+    with pytest.raises(ValueError, match="moved back and nothing was deleted") as exc:
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "ask an admin" not in str(exc.value)
+    assert "a.md" in nc.files

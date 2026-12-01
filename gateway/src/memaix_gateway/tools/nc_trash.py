@@ -173,7 +173,8 @@ def _move_back(files, trash_path: str, rel: str) -> bool:
         files.restore_from_trash(trash_path, rel)
     except Exception:  # noqa: BLE001
         logger.exception("moving the object back out of the trash failed")
-        return False
+        # A timeout can follow a move that did happen: ask the storage before saying it failed.
+        return _probe_move(lambda: files.stat_trash(trash_path), lambda: files.stat(rel)) == MOVED
     return True
 
 
@@ -357,19 +358,22 @@ def _plan_move(files, src: str, dst: str, overwrite: bool, protected: bool) -> t
     """Validate a move; returns (kind, protected_involved, target_exists)."""
     if _nfc_parts(src) == _nfc_parts(dst):
         raise ValueError("source and destination are the same")  # same object (a unicode-form difference only)
-    # Nextcloud is case sensitive, so "Rapport.md" -> "rapport.md" is a real rename. "Inside" is a real
-    # prefix of WHOLE path components (compared folded, which also keeps "d" -> "D/sub" refused).
-    fs, fd = _folded_parts(src), _folded_parts(dst)
+    # Nextcloud is case sensitive, so "Rapport.md" -> "rapport.md" and "d" -> "D/sub" are real moves.
+    # "Inside" is a real prefix of WHOLE path components (NFC, case kept). On a case-insensitive
+    # storage the server itself refuses a move into its own subtree and the state check sees nothing moved.
+    fs, fd = _nfc_parts(src), _nfc_parts(dst)
     if len(fd) > len(fs) and fd[: len(fs)] == fs:
         raise ValueError("the destination is inside the source folder")
     involved = _require_protected_ok([src, dst], protected)
     src_stat = _storage(files.stat, src)
     if src_stat is None:
         raise ValueError("not found")
-    if src_stat["type"] == "dir" and not protected:
-        # Same rule as delete: a protected file anywhere inside the folder needs the flag.
-        if any(_matches_name_pattern(p) for p in _walk_files(files, src)):
+    if src_stat["type"] == "dir" and any(_matches_name_pattern(p) for p in _walk_files(files, src)):
+        # Same rule as delete: a protected file anywhere inside the folder needs the flag. The result
+        # reports protected=True so the undo (which replays it) carries the flag too.
+        if not protected:
             raise ValueError("protected files inside this folder: pass protected=true to confirm this change")
+        involved = True
     dst_stat = _storage(files.stat, dst)
     if dst_stat is not None:
         if not overwrite:
