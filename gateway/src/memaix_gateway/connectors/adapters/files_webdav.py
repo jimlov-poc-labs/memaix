@@ -60,7 +60,7 @@ MAX_TREE_ENTRIES = 10_000
 MAX_TREE_DEPTH = 64
 
 _SHARE_ID_RE = re.compile(r"\d{1,20}")
-PUBLIC_SHARE_TYPES = frozenset({"3", "4"})  # link, e-mail link (token); 0/1 = user/group are not public
+SHARE_KINDS = {"0": "user", "1": "group", "3": "public", "4": "email"}  # anything else (federated, circle, ...) = "other"
 _MOVE_ATTEMPTS = 5
 # (connect, read): moving a big folder can take far longer than the 15 s default.
 # MOVE only; every other request keeps the default.
@@ -521,16 +521,17 @@ class WebDavFilesAdapter:
             raise AdapterError("share request failed") from None
 
     def list_shares(self, path: str, *, subfiles: bool = False) -> list[dict]:
-        """Public link shares (shareType 3 = link, 4 = e-mail link with a token)
-        on *path*, and with subfiles on everything below it. User and group
-        shares (0/1) are not public and are not listed. Lists the account's own
-        shares and filters by path here: OCS's own subfiles filter is not
-        recursive, so relying on it could miss a link deep in a folder.
-        reshares=true so links made by other users on files in this folder are
-        listed too (to be verified against a real Nextcloud). Paths are compared
-        as NFC with no trailing slash on BOTH sides. Returns {"id", "expires"}
-        -- never the token or URL. Any error raises: a share that might be
-        missed must stop the caller."""
+        """EVERY share on *path* (user 0, group 1, link 3, e-mail link 4,
+        federated/other), and with subfiles on everything below it. A share
+        follows its file into .trash, so a delete must see and revoke all of
+        them, not only the public ones. Shares of a parent folder are not
+        matched. Lists the account's own shares and filters by path here: OCS's
+        own subfiles filter is not recursive, so relying on it could miss a
+        share deep in a folder. reshares=true so shares made by other users on
+        files in this folder are listed too. Paths are compared as NFC with no
+        trailing slash on BOTH sides. Returns {"id", "expires", "kind"} -- never
+        the token or URL. Any error raises: a share that might be missed must
+        stop the caller."""
         return self._shares_at(unquote(_safe_rel(path)), subfiles)
 
     def list_trash_shares(self, trash_path: str, *, subfiles: bool = False) -> list[dict]:
@@ -556,7 +557,7 @@ class WebDavFilesAdapter:
 
     @staticmethod
     def _share_matches(row, base: str, subfiles: bool) -> bool:
-        if not isinstance(row, dict) or str(row.get("share_type")) not in PUBLIC_SHARE_TYPES:
+        if not isinstance(row, dict):
             return False
         shared = _nfc(str(row.get("path") or "")).rstrip("/")
         want = _nfc(base).rstrip("/")
@@ -568,7 +569,10 @@ class WebDavFilesAdapter:
         if not _SHARE_ID_RE.fullmatch(sid):
             raise AdapterError("unreadable share listing")
         expiry = row.get("expiration")
-        return {"id": sid, "expires": expiry[:10] if isinstance(expiry, str) and expiry else None}
+        return {
+            "id": sid, "expires": expiry[:10] if isinstance(expiry, str) and expiry else None,
+            "kind": SHARE_KINDS.get(str(row.get("share_type")), "other"),
+        }
 
     def delete_share(self, share_id: str) -> None:
         """Revoke one share (OCS). This is the only HTTP DELETE the adapter

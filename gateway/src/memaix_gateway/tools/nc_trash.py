@@ -3,7 +3,7 @@
 "deleting" Nextcloud files without ever destroying data (FEATURE-NEXTCLOUD-
 BACKEND.md "Flytt, radering och soptunna", phase 1).
 
-nc_files_delete never deletes: it revokes the public share links, moves the
+nc_files_delete never deletes: it revokes every share on it, moves the
 object to ``.trash/<UTC stamp>-<trash_id>/<original path>`` in the same
 account and records it in the TrashStore. Nothing here (or in the adapter) can
 issue a WebDAV DELETE. Error strings are fixed text: never a path, a reason, a
@@ -111,8 +111,13 @@ def _slash(rel: str) -> str:
     return "/" + rel
 
 
+SHARE_KINDS = ("public", "user", "group", "email", "other")
+
+
 def _share_summary(shares: list[dict]) -> dict:
-    return {"count": len(shares), "expires": sorted({s["expires"] for s in shares if s.get("expires")})}
+    """Counts only (total and per kind) and expiry dates; never a token or URL."""
+    per_kind = {k: sum(1 for s in shares if s.get("kind", "other") == k) for k in SHARE_KINDS}
+    return {"count": len(shares), **per_kind, "expires": sorted({s["expires"] for s in shares if s.get("expires")})}
 
 
 def _clean_reason(reason) -> str:
@@ -133,17 +138,18 @@ def _page_int(value, name: str, low: int, high: int | None) -> int:
 # --------------------------------------------------------------- the trash move
 
 def _revoke_shares(files, rel: str, kind: str) -> list[dict]:
-    """Revoke every public link (link and e-mail link) on the object (and below
-    it, for a folder). Aborts BEFORE anything is moved if the listing fails; if
-    a revocation fails half-way, says exactly how many were revoked. User and
-    group shares are not public and are left alone."""
+    """Revoke EVERY share (public link, e-mail link, user, group, other) on the
+    object and below it, for a folder; a share would otherwise follow the file
+    into .trash and keep it readable. Shares of the parent folder are not
+    touched. Aborts BEFORE anything is moved if the listing fails; if a
+    revocation fails half-way, says exactly how many were revoked."""
     shares = _storage(files.list_shares, rel, subfiles=kind == "dir")
     for done, share in enumerate(shares):
         try:
             files.delete_share(share["id"])
         except Exception:  # noqa: BLE001 - adapter/requests text must not reach the client
             raise ValueError(
-                f"{done} of {len(shares)} public share links were revoked, then revoking failed; "
+                f"{done} of {len(shares)} share links were revoked, then revoking failed; "
                 "nothing was moved or deleted; try again"
             ) from None
     return shares
@@ -159,7 +165,7 @@ def _move_back(files, trash_path: str, rel: str) -> bool:
 
 
 def _recheck_shares(files, rel: str, trash_path: str, kind: str) -> list[dict]:
-    """After the MOVE: list the public links on the object at its new place and
+    """After the MOVE: list every share on the object at its new place and
     revoke any that are left (a link made in the meantime, or one the first
     listing missed). If that cannot be verified or done, the object goes back
     (fail closed) and the delete is refused."""
@@ -168,14 +174,14 @@ def _recheck_shares(files, rel: str, trash_path: str, kind: str) -> list[dict]:
         for share in late:
             files.delete_share(share["id"])
     except Exception:  # noqa: BLE001 - adapter/requests text must not reach the client
-        logger.exception("public share links could not be verified after the move")
+        logger.exception("share links could not be verified after the move")
         if _move_back(files, trash_path, rel):
             raise ValueError(
-                "public share links could not be verified or revoked after the move; "
+                "share links could not be verified or revoked after the move; "
                 "the object was moved back and nothing was deleted; try again"
             ) from None
         raise ValueError(
-            "public share links could not be verified or revoked after the move and the move back failed: "
+            "share links could not be verified or revoked after the move and the move back failed: "
             "the object is in the trash area; ask an admin"
         ) from None
     return late
@@ -465,5 +471,5 @@ def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: 
             _trash.release_restore(project, rec["id"])
     return {
         "restored": True, "trash_id": rec["id"], "path": _slash(dest), "kind": rec["kind"],
-        "shares_restored": False, "note": "public share links are not restored; create new ones with nc_share_link",
+        "shares_restored": False, "note": "share links are not restored; create new ones with nc_share_link",
     }

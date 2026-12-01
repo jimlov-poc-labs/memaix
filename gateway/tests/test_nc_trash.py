@@ -66,6 +66,7 @@ class _Nc:
         self.timeouts: list[tuple[str, object]] = []
         self.timeout_on_moves: set[int] | None = None  # 1-based MOVE numbers that time out (None = all)
         self.move_count = 0
+        self.before_move = None  # callable run before a MOVE is handled (simulates a racing request)
 
     # -- helpers
     def put(self, rel: str, data: bytes = b"x") -> None:
@@ -138,6 +139,8 @@ class _Nc:
         raise AssertionError(f"unexpected {method}")
 
     def _move(self, rel: str, headers: dict) -> _Resp:
+        if self.before_move is not None:
+            self.before_move(rel)
         dst = unquote(headers["Destination"][len(BASE):])
         assert headers["Overwrite"] == "F"
         if self.fail_move:
@@ -395,7 +398,7 @@ def test_move_reports_shares_without_secrets_and_share_follows(acl, ad, nc, tras
     nc.put("a.md", b"1")
     nc.add_share("a.md", "2026-12-24 00:00:00")
     out = mv(acl, ad, trash, "carl", "a.md", "z/a.md")
-    assert out["shares"] == {"count": 1, "expires": ["2026-12-24"]}
+    assert out["shares"] == {"count": 1, "public": 1, "user": 0, "group": 0, "email": 0, "other": 0, "expires": ["2026-12-24"]}
     assert "TOK" not in json.dumps(out)
     assert nc.shares[0]["path"] == "/z/a.md"
     assert "DELETE" not in [m for m, _u, _h in nc.calls]
@@ -504,11 +507,11 @@ def test_delete_revokes_all_public_shares_including_below_folder(acl, ad, nc, tr
     nc.put("keep.md", b"3")
     nc.add_share("d")
     nc.add_share("d/deep/er/b.md", None)
-    nc.add_share("d/a.md", share_type=0)  # a user share is not ours to revoke
+    nc.add_share("d/a.md", share_type=0)
     keep = nc.add_share("keep.md")
     out = rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=2)
-    assert out["shares_revoked"]["count"] == 2
-    assert [s["id"] for s in nc.shares if s["share_type"] == 3] == [keep]
+    assert out["shares_revoked"]["count"] == 3
+    assert [s["id"] for s in nc.shares] == [keep]
     dumped = json.dumps(t.trash_list(acl, "carl", "p", _trash=trash))
     assert "TOK" not in dumped
     assert "https" not in dumped
@@ -527,7 +530,7 @@ def test_share_revoke_failure_aborts_before_move_and_says_state(acl, ad, nc, tra
     nc.add_share("d/a.md")
     nc.add_share("d")
     nc.fail_share_delete_after = 1
-    with pytest.raises(ValueError, match="1 of 2 public share links were revoked"):
+    with pytest.raises(ValueError, match="1 of 2 share links were revoked"):
         rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=1)
     assert "d/a.md" in nc.files
     assert t.trash_list(acl, "carl", "p", _trash=trash) == []
@@ -948,13 +951,11 @@ def test_list_shares_matches_nfd_share_path_and_trailing_slash(ad, nc):
     assert len(found) == 1
 
 
-def test_list_shares_includes_email_links_but_not_user_or_group_shares(ad, nc):
-    nc.add_share("a.md", share_type=3)
-    nc.add_share("a.md", share_type=4)
-    nc.add_share("a.md", share_type=0)
-    nc.add_share("a.md", share_type=1)
+def test_list_shares_lists_every_share_type_with_a_kind(ad, nc):
+    for share_type in (3, 4, 0, 1, 6):
+        nc.add_share("a.md", share_type=share_type)
     found = ad.list_shares("a.md")
-    assert [s["id"] for s in found] == ["100", "101"]
+    assert [s["kind"] for s in found] == ["public", "email", "user", "group", "other"]
 
 
 def test_delete_with_nfd_path_still_revokes_the_share(acl, adu, ncu, trash):
@@ -974,15 +975,33 @@ def test_move_reports_shares_across_unicode_forms(acl, adu, ncu, trash):
     assert out["shares"]["count"] == 1
 
 
-def test_delete_revokes_email_link_but_leaves_user_and_group_shares(acl, ad, nc, trash):
+def test_delete_revokes_every_share_type_and_counts_per_type(acl, ad, nc, trash):
     nc.put("a.md", b"1")
-    nc.add_share("a.md", share_type=3)
-    nc.add_share("a.md", share_type=4)
-    nc.add_share("a.md", share_type=0)
-    nc.add_share("a.md", share_type=1)
+    for share_type in (3, 3, 4, 0, 1, 6):
+        nc.add_share("a.md", share_type=share_type)
     out = rm(acl, ad, trash, "carl", "a.md")
-    assert out["shares_revoked"]["count"] == 2
-    assert sorted(s["share_type"] for s in nc.shares) == [0, 1]
+    summary = out["shares_revoked"]
+    assert summary["count"] == 6
+    assert (summary["public"], summary["email"], summary["user"], summary["group"], summary["other"]) == (2, 1, 1, 1, 1)
+    assert nc.shares == []
+
+
+def test_user_share_on_a_folder_is_revoked_on_delete(acl, ad, nc, trash):
+    nc.put("d/sub/a.md", b"1")
+    nc.add_share("d", share_type=0)
+    nc.add_share("d/sub/a.md", share_type=1)
+    out = rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=1)
+    assert out["shares_revoked"]["user"] == 1
+    assert out["shares_revoked"]["group"] == 1
+    assert nc.shares == []
+
+
+def test_share_of_the_parent_folder_is_not_touched(acl, ad, nc, trash):
+    nc.put("d/a.md", b"1")
+    nc.add_share("d", share_type=0)
+    nc.add_share("d/a.md", share_type=3)
+    rm(acl, ad, trash, "carl", "d/a.md")
+    assert [s["path"] for s in nc.shares] == ["/d"]
 
 
 def _late_share(nc, share_type=3):
@@ -1009,11 +1028,19 @@ def test_late_share_that_cannot_be_revoked_moves_the_object_back(acl, ad, nc, tr
     nc.put("a.md", b"1")
     _late_share(nc)
     nc.fail_share_delete_after = 0
-    with pytest.raises(ValueError, match="public share link") as exc:
+    with pytest.raises(ValueError, match="share links could not be verified") as exc:
         rm(acl, ad, trash, "carl", "a.md")
     assert "a.md" in nc.files
     assert t.trash_list(acl, "carl", "p", _trash=trash) == []
     assert ".trash" not in str(exc.value)
+
+
+def test_late_user_share_is_also_revoked_after_the_move(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    _late_share(nc, share_type=0)
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert nc.shares == []
+    assert out["shares_revoked"]["user"] == 1
 
 
 def test_late_folder_share_below_is_found_with_subfiles(acl, ad, nc, trash):
@@ -1030,7 +1057,7 @@ def test_unverifiable_share_state_after_the_move_moves_the_object_back(acl, ad, 
         raise fw.AdapterError("share listing failed (HTTP 500)")
 
     monkeypatch.setattr(ad, "list_trash_shares", boom)
-    with pytest.raises(ValueError, match="public share link"):
+    with pytest.raises(ValueError, match="share links could not be verified"):
         rm(acl, ad, trash, "carl", "a.md")
     assert "a.md" in nc.files
     assert t.trash_list(acl, "carl", "p", _trash=trash) == []
@@ -1252,3 +1279,35 @@ def test_stale_entry_of_another_project_stays_invisible(acl, ad, nc, trash):
     assert t.trash_list(acl, "qowner", "q", _trash=trash) == []
     with pytest.raises(ValueError, match="no such trash entry"):
         t.trash_restore(acl, "qowner", "q", out["trash_id"], _files=ad, _trash=trash)
+
+
+# D (race): the loser of two deletes of the same file says "not found", not something about shares
+
+def test_racing_delete_loser_says_not_found_and_mentions_no_shares(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.before_move = lambda rel: nc.files.pop(rel, None)  # the winner took the file first
+    with pytest.raises(ValueError, match="^not found$"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+def test_two_deletes_of_the_same_file_one_wins_one_not_found(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    first = rm(acl, ad, trash, "carl", "a.md")
+    with pytest.raises(ValueError, match="^not found$"):
+        rm(acl, ad, trash, "cora", "a.md")
+    assert [i["trash_id"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == [first["trash_id"]]
+
+
+def test_failed_move_without_revoked_shares_does_not_talk_about_shares(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.fail_move = True
+    with pytest.raises(ValueError, match="^the move to the trash failed; nothing was moved$"):
+        rm(acl, ad, trash, "carl", "a.md")
+
+
+def test_racing_plain_move_loser_says_not_found(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.before_move = lambda rel: nc.files.pop(rel, None)
+    with pytest.raises(ValueError, match="^not found$"):
+        mv(acl, ad, trash, "carl", "a.md", "b.md")

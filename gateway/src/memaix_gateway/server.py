@@ -2583,7 +2583,7 @@ def nc_files_delete(
 ) -> dict:
     """"Delete" a Nextcloud file or folder (collaborator). Nothing is destroyed: the
     object moves to the project's trash for 14 days (restore with trash_restore) and
-    its public share links are revoked. reason is required (1-500 chars). A folder
+    all its shares (links, e-mail, user, group) are revoked. reason is required (1-500 chars). A folder
     needs recursive=true AND expected_count=<number of files>; without them the call
     only reports the count and a sample. Paths under decisions/ or agent/ and files
     named *-approved* or *-draft-N* need protected=true."""
