@@ -64,6 +64,8 @@ class _Nc:
         self.propfind_dead = False
         self.after_move = None  # callable run after a successful MOVE (simulates a race)
         self.timeouts: list[tuple[str, object]] = []
+        self.timeout_on_moves: set[int] | None = None  # 1-based MOVE numbers that time out (None = all)
+        self.move_count = 0
 
     # -- helpers
     def put(self, rel: str, data: bytes = b"x") -> None:
@@ -159,7 +161,9 @@ class _Nc:
                 sh["path"] = "/" + dst + sh["path"][len(rel) + 1:]
         if self.after_move is not None:
             self.after_move(dst)
-        if self.timeout_after_move:
+        self.move_count += 1
+        timed_out = self.timeout_on_moves is None or self.move_count in self.timeout_on_moves
+        if self.timeout_after_move and timed_out:
             self.propfind_dead = self.timeout_after_move == "dead"
             raise TimeoutError("timed out https://h/remote.php/dav/files/u/")
         return _Resp(201)
@@ -1035,3 +1039,116 @@ def test_unverifiable_share_state_after_the_move_moves_the_object_back(acl, ad, 
 def test_trash_share_listing_is_only_for_trash_paths(ad):
     with pytest.raises(ValueError):
         ad.list_trash_shares("docs/a.md")
+
+
+# D: a timeout AFTER a successful MOVE must end in the true state, not "nothing was moved"
+
+def test_move_uses_a_long_timeout_for_move_only(acl, ad, nc, trash):
+    nc.put("d/a.md", b"1")
+    mv(acl, ad, trash, "carl", "d", "e")
+    move_timeouts = [to for m, to in nc.timeouts if m == "MOVE"]
+    other = [to for m, to in nc.timeouts if m != "MOVE"]
+    assert move_timeouts == [(10, 120)]
+    assert (10, 120) not in other
+
+
+def test_delete_timeout_after_successful_move_is_recorded(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.timeout_after_move = "ok"
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert out["deleted"] is True
+    assert "a.md" not in nc.files
+    assert [i["trash_id"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == [out["trash_id"]]
+
+
+def test_delete_folder_timeout_after_successful_move_is_recorded(acl, ad, nc, trash):
+    nc.put("d/a.md", b"1")
+    nc.timeout_after_move = "ok"
+    out = rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=1)
+    assert out["deleted"] is True
+    assert len(t.trash_list(acl, "carl", "p", _trash=trash)) == 1
+
+
+def test_delete_with_unknown_state_says_so_and_never_claims_nothing_moved(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.timeout_after_move = "dead"
+    with pytest.raises(ValueError, match="uncertain") as exc:
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "nothing was moved" not in str(exc.value)
+    assert ".trash" not in str(exc.value)
+
+
+def test_delete_failed_move_still_says_nothing_was_moved(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.fail_move = True
+    with pytest.raises(ValueError, match="nothing was moved"):
+        rm(acl, ad, trash, "carl", "a.md")
+
+
+def test_plain_move_timeout_after_success_reports_moved(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.timeout_after_move = "ok"
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md")
+    assert out["moved"] is True
+    assert "b.md" in nc.files
+
+
+def test_plain_move_with_unknown_state_says_uncertain(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.timeout_after_move = "dead"
+    with pytest.raises(ValueError, match="uncertain"):
+        mv(acl, ad, trash, "carl", "a.md", "b.md")
+
+
+def test_plain_move_failure_keeps_its_own_message(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.fail_move = True
+    with pytest.raises(ValueError, match="HTTP 500"):
+        mv(acl, ad, trash, "carl", "a.md", "b.md")
+
+
+def test_overwrite_final_move_timeout_after_success_reports_moved_and_replaced(acl, ad, nc, trash):
+    nc.put("a.md", b"new")
+    nc.put("b.md", b"old")
+    nc.timeout_after_move = "ok"
+    nc.timeout_on_moves = {2}  # 1 = old target to the trash, 2 = the move itself
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md", overwrite=True)
+    assert out["moved"] is True
+    assert out["replaced_trash_id"] is not None
+    assert nc.files["b.md"] == b"new"
+
+
+def test_overwrite_final_move_unknown_state_mentions_the_trashed_old_target(acl, ad, nc, trash):
+    nc.put("a.md", b"new")
+    nc.put("b.md", b"old")
+    nc.timeout_after_move = "dead"
+    nc.timeout_on_moves = {2}
+    with pytest.raises(ValueError, match="uncertain.*trash"):
+        mv(acl, ad, trash, "carl", "a.md", "b.md", overwrite=True)
+
+
+def test_restore_timeout_after_successful_move_finishes_the_restore(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    nc.timeout_after_move = "ok"
+    res = t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert res["restored"] is True
+    assert "a.md" in nc.files
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+def test_restore_with_unknown_state_says_uncertain(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    nc.timeout_after_move = "dead"
+    with pytest.raises(ValueError, match="uncertain"):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+
+
+def test_restore_failed_move_releases_the_entry(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    nc.fail_move = True
+    with pytest.raises(ValueError, match="HTTP 500"):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert [i["trash_id"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == [out["trash_id"]]

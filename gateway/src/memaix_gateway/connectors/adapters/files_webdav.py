@@ -62,6 +62,9 @@ MAX_TREE_DEPTH = 64
 _SHARE_ID_RE = re.compile(r"\d{1,20}")
 PUBLIC_SHARE_TYPES = frozenset({"3", "4"})  # link, e-mail link (token); 0/1 = user/group are not public
 _MOVE_ATTEMPTS = 5
+# (connect, read): moving a big folder can take far longer than the 15 s default.
+# MOVE only; every other request keeps the default.
+MOVE_TIMEOUT = (10, 120)
 
 
 def _nfc(text: str) -> str:
@@ -458,7 +461,7 @@ class WebDavFilesAdapter:
             raise AdapterError("cannot create the destination folders") from None
         headers = {"Destination": self._base_url + dst_rel, "Overwrite": "F"}
         for attempt in range(_MOVE_ATTEMPTS):
-            resp = self._dav("MOVE", src_rel, headers=headers)
+            resp = self._dav("MOVE", src_rel, headers=headers, timeout=MOVE_TIMEOUT)
             if resp.status_code == 423 and attempt < _MOVE_ATTEMPTS - 1:
                 _sleep(0.05 * 2**attempt)
                 continue

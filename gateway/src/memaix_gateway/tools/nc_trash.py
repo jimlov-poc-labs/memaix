@@ -181,12 +181,37 @@ def _recheck_shares(files, rel: str, trash_path: str, kind: str) -> list[dict]:
     return late
 
 
+MOVED, NOT_MOVED, UNKNOWN = "moved", "not_moved", "unknown"
+
+
+def _probe_move(stat_src, stat_dst) -> str:
+    """What a MOVE that ended in an error actually did. A timeout can follow a
+    MOVE the server completed, so the answer comes from the storage itself:
+    source still there -> not moved; source gone and target there -> moved;
+    anything else (both gone, or the storage does not answer) -> unknown."""
+    try:
+        src, dst = stat_src(), stat_dst()
+    except Exception:  # noqa: BLE001
+        return UNKNOWN
+    if src is not None:
+        return NOT_MOVED
+    return MOVED if dst is not None else UNKNOWN
+
+
 def _move_to_trash(files, rel: str, trash_path: str, revoked: int) -> None:
     try:
         files.move_to_trash(rel, trash_path)
     except Exception:  # noqa: BLE001 - fixed message only
+        state = _probe_move(lambda: files.stat(rel), lambda: files.stat_trash(trash_path))
+        if state == MOVED:
+            return  # the move happened despite the error: carry on and record it
+        if state == NOT_MOVED:
+            raise ValueError(
+                f"{revoked} public share links were revoked but the move to the trash failed; nothing was moved"
+            ) from None
         raise ValueError(
-            f"{revoked} public share links were revoked but the move to the trash failed; nothing was moved"
+            f"{revoked} public share links were revoked; the move to the trash may or may not have happened "
+            "(the state is uncertain and nothing was recorded); check the file before trying again, or ask an admin"
         ) from None
 
 
@@ -245,7 +270,7 @@ def nc_files_delete(
     _flag(protected, "protected")
     if expected_count is not None and (not isinstance(expected_count, int) or isinstance(expected_count, bool) or expected_count < 0):
         raise ValueError("expected_count must be a non-negative integer")
-    _supports(_files, "stat", "walk_tree", "list_shares", "list_trash_shares", "delete_share", "move_to_trash", "restore_from_trash")
+    _supports(_files, "stat", "walk_tree", "list_shares", "list_trash_shares", "delete_share", "move_to_trash", "restore_from_trash", "stat_trash")
     rel = clean_path(path)
     _require_protected_ok([rel], protected)
     kind, paths = _count_target(_files, rel)
@@ -321,6 +346,20 @@ def _plan_move(files, src: str, dst: str, overwrite: bool, protected: bool) -> t
     return src_stat["type"], involved, dst_stat is not None
 
 
+def _settle_failed_move(files, src: str, dst: str, exc: ValueError, replaced: str | None) -> None:
+    """The MOVE raised: decide from the storage what really happened. Returns
+    (so the caller reports success) only when the object is at the target."""
+    state = _probe_move(lambda: files.stat(src), lambda: files.stat(dst))
+    if state == MOVED:
+        return
+    note = "; the previous destination is in the trash and can be restored" if replaced else ""
+    if state == NOT_MOVED:
+        raise ValueError(f"{exc}{note}") from None
+    raise ValueError(
+        f"the move may or may not have happened (the state is uncertain); check the files before trying again{note}"
+    ) from None
+
+
 def nc_files_move(
     acl: Acl, user_id: str, project: str, from_path: str, to_path: str, overwrite: bool = False,
     check_references: bool = True, protected: bool = False, *, _files, _trash, _client_id: str = "",
@@ -331,7 +370,7 @@ def nc_files_move(
     _flag(overwrite, "overwrite")
     _flag(check_references, "check_references")
     _flag(protected, "protected")
-    _supports(_files, "stat", "walk_tree", "list_shares", "list_trash_shares", "delete_share", "move", "move_to_trash", "restore_from_trash", "iter_tree")
+    _supports(_files, "stat", "walk_tree", "list_shares", "list_trash_shares", "delete_share", "move", "move_to_trash", "restore_from_trash", "stat_trash", "iter_tree")
     src, dst = clean_path(from_path), clean_path(to_path)
     kind, involved, target_exists = _plan_move(_files, src, dst, overwrite, protected)
     shares = _share_summary(_storage(_files.list_shares, src, subfiles=kind == "dir"))
@@ -345,9 +384,7 @@ def nc_files_move(
     try:
         _storage(_files.move, src, dst)
     except ValueError as exc:
-        if replaced:
-            raise ValueError(f"{exc}; the previous destination is in the trash and can be restored") from None
-        raise
+        _settle_failed_move(_files, src, dst, exc, replaced)
     return {
         "moved": True, "from": _slash(src), "to": _slash(dst), "kind": kind, "protected": involved,
         "shares": shares, "references": refs, "replaced_trash_id": replaced,
@@ -399,8 +436,15 @@ def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: 
     try:
         _storage(_files.restore_from_trash, rec["trash_path"], dest)
     except ValueError:
-        _trash.release_restore(project, rec["id"])
-        raise
+        state = _probe_move(lambda: _files.stat_trash(rec["trash_path"]), lambda: _files.stat(dest))
+        if state == NOT_MOVED:
+            _trash.release_restore(project, rec["id"])
+            raise
+        if state == UNKNOWN:
+            raise ValueError(
+                "the restore may or may not have happened (the state is uncertain); "
+                "check the files before trying again, or ask an admin"
+            ) from None
     _trash.finish_restore(project, rec["id"], user_id)
     return {
         "restored": True, "trash_id": rec["id"], "path": _slash(dest), "kind": rec["kind"],
