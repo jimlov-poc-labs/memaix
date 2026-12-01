@@ -181,21 +181,22 @@ def _recheck_shares(files, rel: str, trash_path: str, kind: str) -> list[dict]:
     return late
 
 
-MOVED, NOT_MOVED, UNKNOWN = "moved", "not_moved", "unknown"
+MOVED, NOT_MOVED, GONE, UNKNOWN = "moved", "not_moved", "gone", "unknown"
 
 
 def _probe_move(stat_src, stat_dst) -> str:
     """What a MOVE that ended in an error actually did. A timeout can follow a
     MOVE the server completed, so the answer comes from the storage itself:
     source still there -> not moved; source gone and target there -> moved;
-    anything else (both gone, or the storage does not answer) -> unknown."""
+    both gone -> the object vanished (another request got it first);
+    the storage does not answer -> unknown."""
     try:
         src, dst = stat_src(), stat_dst()
     except Exception:  # noqa: BLE001
         return UNKNOWN
     if src is not None:
         return NOT_MOVED
-    return MOVED if dst is not None else UNKNOWN
+    return MOVED if dst is not None else GONE
 
 
 def _move_to_trash(files, rel: str, trash_path: str, revoked: int) -> None:
@@ -205,12 +206,13 @@ def _move_to_trash(files, rel: str, trash_path: str, revoked: int) -> None:
         state = _probe_move(lambda: files.stat(rel), lambda: files.stat_trash(trash_path))
         if state == MOVED:
             return  # the move happened despite the error: carry on and record it
+        shares = f"{revoked} share links were revoked; " if revoked else ""
+        if state == GONE:
+            raise ValueError("not found") from None
         if state == NOT_MOVED:
-            raise ValueError(
-                f"{revoked} public share links were revoked but the move to the trash failed; nothing was moved"
-            ) from None
+            raise ValueError(f"{shares}the move to the trash failed; nothing was moved") from None
         raise ValueError(
-            f"{revoked} public share links were revoked; the move to the trash may or may not have happened "
+            f"{shares}the move to the trash may or may not have happened "
             "(the state is uncertain and nothing was recorded); check the file before trying again, or ask an admin"
         ) from None
 
@@ -346,15 +348,22 @@ def _plan_move(files, src: str, dst: str, overwrite: bool, protected: bool) -> t
     return src_stat["type"], involved, dst_stat is not None
 
 
-def _settle_failed_move(files, src: str, dst: str, exc: ValueError, replaced: str | None) -> None:
+def _fixed(exc: Exception, text: str) -> ValueError:
+    """The error to show: our own ValueErrors pass through, anything else becomes fixed text."""
+    return exc if isinstance(exc, ValueError) else ValueError(text)
+
+
+def _settle_failed_move(files, src: str, dst: str, exc: Exception, replaced: str | None) -> None:
     """The MOVE raised: decide from the storage what really happened. Returns
     (so the caller reports success) only when the object is at the target."""
     state = _probe_move(lambda: files.stat(src), lambda: files.stat(dst))
     if state == MOVED:
         return
     note = "; the previous destination is in the trash and can be restored" if replaced else ""
+    if state == GONE:
+        raise ValueError(f"not found{note}") from None
     if state == NOT_MOVED:
-        raise ValueError(f"{exc}{note}") from None
+        raise ValueError(f"{_fixed(exc, 'the move failed')}{note}") from None
     raise ValueError(
         f"the move may or may not have happened (the state is uncertain); check the files before trying again{note}"
     ) from None
@@ -383,7 +392,7 @@ def nc_files_move(
         )["trash_id"]
     try:
         _storage(_files.move, src, dst)
-    except ValueError as exc:
+    except Exception as exc:  # noqa: BLE001 - mapped to fixed text below
         _settle_failed_move(_files, src, dst, exc, replaced)
     return {
         "moved": True, "from": _slash(src), "to": _slash(dst), "kind": kind, "protected": involved,
@@ -433,19 +442,27 @@ def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: 
         raise ValueError("the trashed object is missing from storage")
     if not _trash.claim_restore(project, rec["id"]):
         raise ValueError("no such trash entry")
+    settled = False  # True once the entry's fate is decided; until then the claim is released on ANY exit
     try:
-        _storage(_files.restore_from_trash, rec["trash_path"], dest)
-    except ValueError:
-        state = _probe_move(lambda: _files.stat_trash(rec["trash_path"]), lambda: _files.stat(dest))
-        if state == NOT_MOVED:
+        try:
+            _storage(_files.restore_from_trash, rec["trash_path"], dest)
+        except Exception as exc:  # noqa: BLE001 - mapped to fixed text below
+            state = _probe_move(lambda: _files.stat_trash(rec["trash_path"]), lambda: _files.stat(dest))
+            if state == UNKNOWN:
+                settled = True  # keep the claim: it turns "stale" after 5 minutes and can then be retried
+                raise ValueError(
+                    "the restore may or may not have happened (the state is uncertain); "
+                    "check the files before trying again, or ask an admin"
+                ) from None
+            if state == GONE:
+                raise ValueError("not found") from None
+            if state == NOT_MOVED:
+                raise _fixed(exc, "the restore failed; nothing was moved") from None
+        settled = True
+        _trash.finish_restore(project, rec["id"], user_id)
+    finally:
+        if not settled:
             _trash.release_restore(project, rec["id"])
-            raise
-        if state == UNKNOWN:
-            raise ValueError(
-                "the restore may or may not have happened (the state is uncertain); "
-                "check the files before trying again, or ask an admin"
-            ) from None
-    _trash.finish_restore(project, rec["id"], user_id)
     return {
         "restored": True, "trash_id": rec["id"], "path": _slash(dest), "kind": rec["kind"],
         "shares_restored": False, "note": "public share links are not restored; create new ones with nc_share_link",

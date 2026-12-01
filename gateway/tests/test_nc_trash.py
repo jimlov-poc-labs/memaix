@@ -537,7 +537,7 @@ def test_move_failure_reports_state(acl, ad, nc, trash):
     nc.put("a.md", b"1")
     nc.add_share("a.md")
     nc.fail_move = True
-    with pytest.raises(ValueError, match="1 public share links were revoked but the move"):
+    with pytest.raises(ValueError, match="1 share links were revoked; the move"):
         rm(acl, ad, trash, "carl", "a.md")
     assert "a.md" in nc.files
     assert t.trash_list(acl, "carl", "p", _trash=trash) == []
@@ -1152,3 +1152,103 @@ def test_restore_failed_move_releases_the_entry(acl, ad, nc, trash):
     with pytest.raises(ValueError, match="HTTP 500"):
         t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
     assert [i["trash_id"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == [out["trash_id"]]
+
+
+# E: an entry never stays stuck in "restoring"
+
+def _age_restoring(trash, trash_id, seconds):
+    from memaix_gateway import trash_store as ts
+
+    old = ts._iso(ts._now() - timedelta(seconds=seconds))
+    with trash._connect() as conn:
+        conn.execute("UPDATE trash SET restored_at=? WHERE id=?", (old, trash_id))
+        conn.commit()
+
+
+def test_unexpected_exception_mid_restore_leaves_the_entry_restorable(acl, ad, nc, trash, monkeypatch):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+
+    def boom(*a, **k):
+        raise RuntimeError(f"disk exploded {SECRET}")
+
+    with monkeypatch.context() as m:
+        m.setattr(ad, "restore_from_trash", boom)
+        with pytest.raises(ValueError, match="restore") as exc:
+            t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert SECRET not in str(exc.value)
+    assert [i["status"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == ["active"]
+    res = t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert res["restored"] is True
+
+
+def test_unknown_restore_state_keeps_the_claim_until_it_goes_stale(acl, ad, nc, trash, monkeypatch):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    nc.fail_move = True
+    nc.propfind_dead = False
+    real = ad.stat_trash
+    calls = []
+
+    def flaky(trash_path):
+        calls.append(1)
+        if len(calls) > 1:  # the first call is the pre-claim existence check
+            raise RuntimeError("probe died")
+        return real(trash_path)
+
+    monkeypatch.setattr(ad, "stat_trash", flaky)
+    with pytest.raises(ValueError):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    monkeypatch.setattr(ad, "stat_trash", real)
+    nc.fail_move = False
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+    _age_restoring(trash, out["trash_id"], 301)
+    assert t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)["restored"] is True
+
+
+def test_fresh_restoring_entry_is_hidden_and_not_claimable(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert trash.claim_restore("p", out["trash_id"]) is True
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+    with pytest.raises(ValueError, match="no such trash entry"):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+
+
+def test_stale_restoring_entry_is_listed_and_can_be_taken_over(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert trash.claim_restore("p", out["trash_id"]) is True
+    _age_restoring(trash, out["trash_id"], 301)
+    assert [i["status"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == ["restoring_stale"]
+    res = t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert res["restored"] is True
+    assert "a.md" in nc.files
+
+
+def test_takeover_of_a_stale_claim_is_atomic(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    trash.claim_restore("p", out["trash_id"])
+    _age_restoring(trash, out["trash_id"], 301)
+    assert trash.claim_restore("p", out["trash_id"]) is True
+    assert trash.claim_restore("p", out["trash_id"]) is False
+
+
+def test_restoring_for_under_five_minutes_is_not_stale(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    trash.claim_restore("p", out["trash_id"])
+    _age_restoring(trash, out["trash_id"], 240)
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+    assert trash.claim_restore("p", out["trash_id"]) is False
+
+
+def test_stale_entry_of_another_project_stays_invisible(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    trash.claim_restore("p", out["trash_id"])
+    _age_restoring(trash, out["trash_id"], 400)
+    assert t.trash_list(acl, "qowner", "q", _trash=trash) == []
+    with pytest.raises(ValueError, match="no such trash entry"):
+        t.trash_restore(acl, "qowner", "q", out["trash_id"], _files=ad, _trash=trash)

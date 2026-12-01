@@ -21,6 +21,8 @@ RETENTION_DAYS = 14
 STATUS_ACTIVE = "active"
 STATUS_RESTORING = "restoring"
 STATUS_RESTORED = "restored"
+STATUS_RESTORING_STALE = "restoring_stale"  # shown for a restoring entry whose claim is older than RESTORE_STALE_SECONDS
+RESTORE_STALE_SECONDS = 300
 
 _COLUMNS = (
     "id", "project", "store", "original_path", "trash_path", "kind", "file_count", "deleted_by",
@@ -111,38 +113,50 @@ class TrashStore:
             conn.commit()
         return self._public(row)
 
+    # A record is "available" when it is active, or when a restore claimed it
+    # more than RESTORE_STALE_SECONDS ago and never finished (the claim time is
+    # kept in restored_at while status is 'restoring'; a NULL one is stale too).
+    _AVAILABLE = "(status=? OR (status=? AND (restored_at IS NULL OR restored_at < ?)))"
+
+    @staticmethod
+    def _stale_cutoff() -> str:
+        return _iso(_now() - timedelta(seconds=RESTORE_STALE_SECONDS))
+
     def get_active(self, project: str, trash_id: str) -> dict | None:
-        """The active record for this project and id, or None. A record of
-        another project is indistinguishable from a missing one."""
+        """The active (or stale-restoring) record for this project and id, or
+        None. A record of another project is indistinguishable from a missing one."""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM trash WHERE project=? AND id=? AND status=?", (project, trash_id, STATUS_ACTIVE)
+                f"SELECT * FROM trash WHERE project=? AND id=? AND {self._AVAILABLE}",  # noqa: S608 - fixed text
+                (project, trash_id, STATUS_ACTIVE, STATUS_RESTORING, self._stale_cutoff()),
             ).fetchone()
         return self._full(row) if row else None
 
     def list_active(self, project: str, limit: int, offset: int) -> list[dict]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM trash WHERE project=? AND status=? ORDER BY deleted_at DESC, id LIMIT ? OFFSET ?",
-                (project, STATUS_ACTIVE, limit, offset),
+                f"SELECT * FROM trash WHERE project=? AND {self._AVAILABLE} "  # noqa: S608 - fixed text
+                "ORDER BY deleted_at DESC, id LIMIT ? OFFSET ?",
+                (project, STATUS_ACTIVE, STATUS_RESTORING, self._stale_cutoff(), limit, offset),
             ).fetchall()
         return [self._public(self._full(r)) for r in rows]
 
     def claim_restore(self, project: str, trash_id: str) -> bool:
-        """active -> restoring, atomically; False if someone else got there first."""
+        """active (or stale restoring) -> restoring, atomically, stamping the
+        claim time; False if someone else got there first."""
         with self._lock, self._connect() as conn:
             cur = conn.execute(
-                "UPDATE trash SET status=? WHERE project=? AND id=? AND status=?",
-                (STATUS_RESTORING, project, trash_id, STATUS_ACTIVE),
+                f"UPDATE trash SET status=?, restored_at=? WHERE project=? AND id=? AND {self._AVAILABLE}",  # noqa: S608
+                (STATUS_RESTORING, _iso(_now()), project, trash_id, STATUS_ACTIVE, STATUS_RESTORING, self._stale_cutoff()),
             )
             conn.commit()
             return cur.rowcount == 1
 
     def release_restore(self, project: str, trash_id: str) -> None:
-        """restoring -> active again (the move back failed)."""
+        """restoring -> active again (the move back did not happen)."""
         with self._lock, self._connect() as conn:
             conn.execute(
-                "UPDATE trash SET status=? WHERE project=? AND id=? AND status=?",
+                "UPDATE trash SET status=?, restored_at=NULL WHERE project=? AND id=? AND status=?",
                 (STATUS_ACTIVE, project, trash_id, STATUS_RESTORING),
             )
             conn.commit()
@@ -171,4 +185,5 @@ class TrashStore:
             "file_count": row["file_count"], "deleted_by": row["deleted_by"], "client_id": row["client_id"],
             "deleted_at": row["deleted_at"], "reason": row["reason"], "purge_after": row["purge_after"],
             "shares_revoked": shares,
+            "status": STATUS_RESTORING_STALE if row["status"] == STATUS_RESTORING else STATUS_ACTIVE,
         }
