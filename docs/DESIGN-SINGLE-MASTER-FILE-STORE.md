@@ -611,3 +611,16 @@ omkopplat alla redan flaggade projekt samtidigt utan förkontroll, och de hade t
 | Frysfönster och omkoppling i en process (`vault_lock` når inte andra processer) | medel | frysflagga + enprocess-gateway (som idag); kontrolleras i granskning |
 | Obekräftade NC 32-antaganden (ETag-propagering, `sync-collection`, `.part`-skrivning, webhook-app, Activity) | medel | Wash verifierar *före* PR 6; designen faller tillbaka på full `Depth:1`-trädvandring med sparad markör om propagering saknas |
 | Originalkravet ej läst i fulltext; namnskuggning (NFC/NFD, `memory/` i NC) | låg | stäm R1-R10 mot filen före PR 1; förkontroll (9.2), NFC-uppslag (10.3) |
+
+### 12.3 Beslut (Jimmy, 2026-12-01: "ja till rekommendationerna")
+
+1. Grind (`memaix.file_store_routing`, default av) plus aktiveringsmarkör per projekt (`file_store_active`, skrivs bara av `file_store_switch`). Beslutat.
+2. Schemaändringar godkända: nya tabeller `nc_tree`, `nc_sync_state`, `file_store_health`, `file_events`; inga nya kolumner i `actions`; källtyp `file` för aktiva projekt; `.trash` ligger kvar i projektmappen. Beslutat.
+3. ETag och `cached` exponeras additivt (`files_list`, `files_stat`, valfria argument); `files_read`/`files_write` orörda. Jimmy har informerats om avstegen från kravets ordalydelse (R5: ETag inte i svaret från skriv-/läsverktygen; `files_search("/")` täcker inte `memory/`/`backlog/` i aktiva projekt, de söks via `search_all`) och har inte invänt. Beslutat.
+4. Gamla poster i valvets soptunna i ett aktiverat projekt: återställning nekas med tydligt fel. Beslutat.
+5. Omvänd migrering (Nextcloud till valv) byggs som rollback i PR 8. Beslutat.
+6. Mappning av roller till Nextcloud-rättigheter: reader = 1, collaborator = 15, owner = 31; gatewayn upprätthåller ACL ändå; drift bara rapporterad. Beslutat.
+7. Pollning först; Activity i PR 7 om Wash bekräftar API:t; ingen webhook förrän den behövs. Beslutat.
+8. `untrusted: true` på sökträffar från Nextcloud. Beslutat.
+
+Övrigt beslutat samma dag: backupen av Nextcloud är dagligt med 3 dagars retention (avviker medvetet från R7:s 30 dagar: ingen disk), eget restic-repo på alienqronk; larm via `jimlov-larm` (kräver `installed:true` och `maintenance:false`). Originalkravfilen (`production/MEMAIX-REQ-single-master-file-store-v0.1-proposal.md`) är läst i fulltext mot R1-R10. Flaggan slås inte på för något projekt förrän Jimmy säger till (D3).
