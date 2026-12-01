@@ -119,7 +119,7 @@ class TrashStore:
         cols = ", ".join(_COLUMNS)
         marks = ", ".join("?" for _ in _COLUMNS)
         with self._lock, self._connect() as conn:
-            conn.execute(f"INSERT INTO trash ({cols}) VALUES ({marks})", tuple(row[c] for c in _COLUMNS))  # noqa: S608 - fixed column names
+            conn.execute(f"INSERT INTO trash ({cols}) VALUES ({marks})", tuple(row[c] for c in _COLUMNS))  # noqa: S608 - fixed column names  # nosec B608 - constants only, every value is a bound parameter
             conn.commit()
         return self._public(row)
 
@@ -139,7 +139,7 @@ class TrashStore:
         None. A record of another project is indistinguishable from a missing one."""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                f"SELECT * FROM trash WHERE project=? AND id=? AND {self._AVAILABLE}",  # noqa: S608 - fixed text
+                f"SELECT * FROM trash WHERE project=? AND id=? AND {self._AVAILABLE}",  # noqa: S608 - fixed text  # nosec B608 - constants only, every value is a bound parameter
                 (project, trash_id, *self._available_params()),
             ).fetchone()
         return self._full(row) if row else None
@@ -147,7 +147,7 @@ class TrashStore:
     def list_active(self, project: str, limit: int, offset: int) -> list[dict]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM trash WHERE project=? AND {self._AVAILABLE} "  # noqa: S608 - fixed text
+                f"SELECT * FROM trash WHERE project=? AND {self._AVAILABLE} "  # noqa: S608 - fixed text  # nosec B608 - constants only, every value is a bound parameter
                 "ORDER BY deleted_at DESC, id LIMIT ? OFFSET ?",
                 (project, *self._available_params(), limit, offset),
             ).fetchall()
@@ -158,7 +158,7 @@ class TrashStore:
         the claim time; False if someone else got there first."""
         with self._lock, self._connect() as conn:
             cur = conn.execute(
-                f"UPDATE trash SET status=?, claim_at=? WHERE project=? AND id=? AND {self._AVAILABLE}",  # noqa: S608
+                f"UPDATE trash SET status=?, claim_at=? WHERE project=? AND id=? AND {self._AVAILABLE}",  # noqa: S608  # nosec B608 - constants only, every value is a bound parameter
                 (STATUS_RESTORING, _iso(_now()), project, trash_id, *self._available_params()),
             )
             conn.commit()

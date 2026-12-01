@@ -24,7 +24,7 @@ from memaix_gateway.trash_store import TrashStore
 
 BASE = "https://h/remote.php/dav/files/u/"
 OCS = "https://h/ocs/v2.php/apps/files_sharing/api/v1/shares"
-SECRET = "zq-secret-argument-9137"
+SECRET = "not-a-secret-only-a-marker"  # test marker: must never show up in an error or a log line
 
 
 class _Resp:
