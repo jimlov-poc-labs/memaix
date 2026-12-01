@@ -57,7 +57,8 @@ filflytt (`files_move`, `nc_files_move`) kräver ingen bekräftelse. De kan ång
 (`trash_restore`), är begränsade av samma spärrar som skrivverktygen (state, skyddade sökvägar,
 rekursiv radering kräver antal) och syns i tidslinjen. Verklig radering (`trash_purge`, fas 3) är
 bara tillåten för projektets ägare, tidigast 14 dagar efter raderingen, och kräver godkännande i
-utkorgen. `email_move` räknas som tidigare som destruktiv.
+utkorgen. Undantag: har projektets ägare satt `trash_auto_purge: true` i acl.yaml (av som standard) rensas poster som legat i soptunnan i mer än 14 dagar + 24 timmar automatiskt, högst 50 per timme, utan godkännande per post; beslutet är ägarens förhandsbeslut och loggas i audit som `system:auto-purge`.
+`email_move` räknas som tidigare som destruktiv.
 
 ## 9. MFA för admin & setup
 Setup-UI och admin-åtgärder kräver **MFA** (TOTP/WebAuthn), inte bara engångstoken. En komprometterad
@@ -101,5 +102,5 @@ Vektor-index (om/när) kan bli en lättviktskomponent — deferras tills behovet
 - [ ] Inget verktyg kan bulk-dumpa en hel mapp/inkorg i kontexten.
 - [ ] En persons data kan purgas ur minne + token-store på begäran.
 - [ ] Basal audit finns i kärnan, inte bara enterprise.
-- [ ] Destruktiva åtgärder (radera/flytta mejl, avboka möte, radera fil) kräver mänsklig bekräftelse.
+- [ ] Destruktiva åtgärder (radera/flytta mejl, avboka möte, radera fil) kräver mänsklig bekräftelse. Undantag: har projektets ägare satt `trash_auto_purge: true` i acl.yaml (av som standard) rensas poster som legat i soptunnan i mer än 14 dagar + 24 timmar automatiskt, högst 50 per timme, utan godkännande per post; beslutet är ägarens förhandsbeslut och loggas i audit som `system:auto-purge`.
 - [ ] Setup/admin kräver MFA, inte bara engångstoken.

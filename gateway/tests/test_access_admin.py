@@ -7,6 +7,7 @@ test som bevisar nekandet, inte bara att det lyckade fallet fungerar.
 
 from __future__ import annotations
 
+import ast
 import time
 from pathlib import Path
 
@@ -240,6 +241,41 @@ def test_rollback_leaves_other_projects_and_grants_alone(env):
     acl = env.acl()
     assert set(acl.projects) == {"acme", "beta"}
     assert acl.grants("root") == {"acme": "owner", "beta": "owner"}
+
+
+def test_a_failed_creation_removes_only_the_new_vault_and_leaves_other_vaults_and_files(env):
+    other = env.vaults / "acme"
+    other.mkdir()
+    (other / "keep.md").write_text("keep")
+    (env.vaults / "stray.md").write_text("stray")
+
+    def crash(name):
+        raise OSError("boom")
+
+    with pytest.raises(AccessError):
+        _admin_with(env, crash).create_project(env.acl(), "root", "itsq")
+    assert not (env.vaults / "itsq").exists()
+    assert (other / "keep.md").read_text() == "keep"
+    assert (env.vaults / "stray.md").read_text() == "stray"  # the vault root itself is never removed
+
+
+def test_the_only_rmtree_in_access_admin_can_only_hit_a_vault_it_just_created():
+    """Static lock: one rmtree in the module, inside _rollback_project, applied to its own `vault` argument, and
+    _rollback_project is only called from create_project's failure path, after the 'vault already exists' refusal
+    (test_existing_vault_dir_is_never_reused)."""
+    import memaix_gateway.access_admin as module
+
+    tree = ast.parse(Path(module.__file__).read_text())
+    rmtrees, callers = [], []
+    for func in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+        for call in (c for c in ast.walk(func) if isinstance(c, ast.Call)):
+            name = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", "")
+            if name == "rmtree":
+                rmtrees.append((func.name, ast.unparse(call.args[0])))
+            if name == "_rollback_project":
+                callers.append(func.name)
+    assert rmtrees == [("_rollback_project", "vault")]
+    assert callers == ["create_project"]
 
 
 def test_disabled_admin_cannot_create_project(env):

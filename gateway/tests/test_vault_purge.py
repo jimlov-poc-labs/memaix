@@ -325,6 +325,10 @@ def _delete_calls(path: Path) -> list[str]:
 
 
 def test_only_vault_purge_deletes_user_files():
+    """Scope: the VAULT code only (tools/, vault_fs.py and web/api/files*.py), not the whole source tree. Other removals
+    exist on purpose and are not user files: access_admin.py removes a vault it has just created when project creation
+    fails (tests/test_access_admin.py::test_the_only_rmtree_in_access_admin_can_only_hit_a_vault_it_just_created pins
+    that), and temp and secret files are removed elsewhere."""
     files = sorted(set(SRC.glob("tools/*.py")) | {SRC / "vault_fs.py"} | set(SRC.glob("web/api/files*.py")))
     deleting = {p.relative_to(SRC).as_posix(): sorted(_delete_calls(p)) for p in files if _delete_calls(p)}
     # vault_trash.py: its one os.rmdir of an EMPTY folder it just made under .trash (see its docstring and test_vault_trash.py)

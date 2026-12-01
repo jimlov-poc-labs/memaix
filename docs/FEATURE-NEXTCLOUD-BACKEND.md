@@ -224,7 +224,7 @@ roll för minne/backlog/PM (`memory/`, `backlog/`, `pm/`, onboarding), som forts
 ### Flytt, radering och soptunna (fas 1)
 
 Bakgrund: klienter ska kunna flytta och "radera" filer i Nextcloud utan att något kan gå förlorat. Fas 1
-gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, ingen spegling, ingen automatisk rensning).
+gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; purge och den valfria automatiska rensningen kom i fas 3, nedan; ingen spegling).
 
 - **`nc_files_move(project, from_path, to_path, overwrite=false, check_references=false, protected=false)`**
   (collaborator). Nekar om målet finns; med `overwrite=true` flyttas det gamla målet *först* till soptunnan
@@ -306,7 +306,7 @@ gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, i
   - Efter en flytt av en mapp indexeras högst 200 filer om (`REINDEX_MOVE_MAX`); övriga tas bort ur indexet utan att läsas om och loggas.
   - Kostnadstak: referenssökning och mappträd-räkning har små tak (se ovan); ingen ny kvotinfrastruktur.
 - **Ej gjort:** spegling/`sync_mode`,
-  automatisk rensning, återindexering av återställda filer (kör `search_reindex`-flödet eller skriv filen igen).
+  återindexering av återställda filer (kör `search_reindex`-flödet eller skriv filen igen).
 
 ### Skrivning över skyddade filer (fas 2, del A)
 
@@ -419,7 +419,7 @@ att återställa; purge loggas i audit men registreras aldrig i tidslinjen och k
   `pending_stale`/`purge_incomplete` -> `purging` (atomiskt i SQL, klocktesten ingår i claimen, `claim_at` stämplas).
   `trash_restore` nekas för `purging`, `purged` och `purge_incomplete`. Sedan raderas ENBART mappen `.trash/<stämpel>-<id>`
   (inte `.trash`, inte föräldrar):
-  - **Valvet** (`tools/vault_purge.py`, den enda modulen i valvskoden med `unlink`/`rmdir`; ett test bevisar det): katalogbeskrivare med
+  - **Valvet** (`tools/vault_purge.py`, den enda modulen i *valvskoden* (`tools/`, `vault_fs` och `web/api/files*`) med `unlink`/`rmdir`; ett test bevisar det. Det gäller inte hela `src`: `access_admin.py` tar bort ett nyskapat valv med `rmtree` om projektskapandet misslyckas (ett test låser att det bara kan träffa det nya valvet), och temp- och hemlighetsfiler tas bort på andra ställen): katalogbeskrivare med
     `O_NOFOLLOW|O_DIRECTORY`, `unlink`/`rmdir` med `dir_fd`, aldrig en sökväg. En symlänk inuti tas bort själv, aldrig dess
     mål (utanför valvet, state, `.trash`). Är `.trash` eller `.trash/<unik>` en symlänk eller inte en katalog nekas allt.
     Ett första pass räknar utan att röra något: över taken (10 000 poster, 64 nivåer) svarar `too_large` och inget är raderat;
@@ -434,8 +434,15 @@ att återställa; purge loggas i audit men registreras aldrig i tidslinjen och k
     mappanrop som kan ha varit delvis): `purge_incomplete`. Det syns i `trash_list` för ägaren, kan inte återställas (innehållet
     kan vara ofullständigt) och kan purgas igen med en ny begäran. En `purging` äldre än 5 minuter (processen dog) visas och
     behandlas som `purge_incomplete`. Efter ett fel läser Nextcloud-vägen om objektet finns kvar (`stat_trash`): är det
-    borta räknas purgen som klar. En post som var `pending` (flytten aldrig bekräftad) och vars objekt saknas blir aldrig
-    `purged` (originalet kan ligga kvar på sin gamla plats): posten behålls.
+    borta räknas purgen som klar, men bara om en purge av oss redan hade börjat (föregående status `purging` eller
+    `purge_incomplete`). **"Redan borta" är sanning bara då:** en post som var `active` eller `pending` och vars objekt saknas
+    (ändrat lager, sökväg, konto eller bas-URL, eller en flytt som aldrig kom fram) blir aldrig `purged`: felet "the object is not
+    where the record says it is; nothing was deleted" och posten är kvar som den var. Ett försök där anslutningen aldrig kom fram
+    (`storage unreachable`, inget kan ha skickats) lämnar posten som den var; ett uteblivet svar efter sändning (läs-timeout,
+    avbruten anslutning, 5xx på en mapp) ger `purge_incomplete`. En gammal `purging`-claim som misslyckas utan att något raderats
+    blir `purge_incomplete` (aldrig kvar som `purging` utan claim-tid). Ogiltiga datum i en post ger den fasta texten "the trash
+    record is inconsistent", aldrig databasvärdet. Ett godkänt förslag lever dessutom högst 24 timmar från `created_at`, oavsett
+    lagrad `expires_at` (saknad eller trasig `created_at` nekas). Förhandsvisningen ersätter bidi-kontrolltecken i sökvägen med `<U+XXXX>`.
   - **Felsträngar** och audit innehåller aldrig sökvägar, anledningar, innehåll eller URL:er (fasta texter; detaljerna går till gatewayns logg).
 - **`trash_list`** visar nu `purge_eligible` (sant när 14 dagar gått) och `purge_after`; ägaren ser också `purge_incomplete`
   och med `include_purged=true` de rensade posterna (`purged_at`, `purged_by`). Andra som ber om `include_purged` nekas.
@@ -452,10 +459,14 @@ att återställa; purge loggas i audit men registreras aldrig i tidslinjen och k
   omvalidering, med `purged_by="system:auto-purge"` och en audit-rad per post. Loopen kastar aldrig: en post som fallerar loggas
   och nästa tas. **Ingen utkorg och ingen mänsklig bekräftelse per post**: ägarens förhandsbeslut är flaggan, så sätt den bara
   om ägaren vill att soptunnan tömmer sig själv. Inget mer än flaggan går att styra (marginalen och taket är konstanter).
+  Den försöker också igen på `purge_incomplete`-poster (samma validering, marginal och tak). **Felgräns och backoff:** ett projekts körning
+  avbryts efter 5 misslyckade poster, eller direkt vid första `storage unreachable` (en rad i loggen; ingen backoff, lagringen var felet, inte posterna).
+  En post som fallerat noteras i ett minne i processen (id -> tidigast nästa försök, 6 timmar) och hoppas över under tiden; poster som aldrig
+  fallerat tas före poster vars backoff gått ut, så en trasig post äter inte taket 50 och fyller inte audit med 50 rader i timmen. Minnet
+  är begränsat (2000 poster) och försvinner vid omstart. Nextclouds papperskorg kan behålla kopior av det som raderas (se ovan).
 - **Rate limit, roller, audit:** som övriga verktyg (`_rl`, `_audited`). Begäran loggas som `trash_purge`, utförandet som
   `outbox_execute:trash_purge` (ok, felsträng utan innehåll).
-- **Ej gjort:** städning av tomma `.trash`-mappar efter en återställning; ingen automatisk rensning av `purge_incomplete`
-  (kräver en ny begäran); `purged`-rader rensas aldrig ur databasen.
+- **Ej gjort:** städning av tomma `.trash`-mappar efter en återställning; `purged`-rader rensas aldrig ur databasen.
 
 **Förtydliganden efter granskning (PR #269):**
 
