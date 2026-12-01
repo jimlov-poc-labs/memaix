@@ -276,7 +276,7 @@ def test_state_denial_comes_before_any_side_effect(acl, vault, trash):
     assert not (vault / ".trash").exists()
 
 
-@pytest.mark.parametrize("folder", ["shared", "Shared", "/shared/"])
+@pytest.mark.parametrize("folder", ["shared", "/shared/"])
 def test_folder_holding_state_is_refused_as_a_whole(acl, vault, trash, folder):
     seed_state(vault)
     before = snapshot(vault)

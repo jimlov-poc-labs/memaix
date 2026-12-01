@@ -224,7 +224,7 @@ roll för minne/backlog/PM (`memory/`, `backlog/`, `pm/`, onboarding), som forts
 ### Flytt, radering och soptunna (fas 1)
 
 Bakgrund: klienter ska kunna flytta och "radera" filer i Nextcloud utan att något kan gå förlorat. Fas 1
-gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, ingen automatisk rensning).
+gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, ingen spegling, ingen automatisk rensning).
 
 - **`nc_files_move(project, from_path, to_path, overwrite=false, check_references=false, protected=false)`**
   (collaborator). Nekar om målet finns; med `overwrite=true` flyttas det gamla målet *först* till soptunnan
@@ -261,7 +261,8 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   räknar per typ (`public`, `email`, `user`, `group`, `other`) plus `count` och `expires`. Delningar av
   *föräldramappen* (t.ex. projektets huvudmapp) berörs inte, och `trash_restore` återskapar inga delningar. Adaptern har ingen `DELETE` mot WebDAV; den enda HTTP DELETE som skickas är OCS-återkallelsen
   av en delning.
-- **`trash_list(project, limit=100, offset=0)`** (collaborator): projektets aktiva poster (trash_id,
+- **`trash_list(project, limit=100, offset=0)`** (collaborator): projektets aktiva poster (trash_id, store
+  (`nextcloud` eller `vault`, fas 2),
   original_path, kind, file_count, deleted_by, client_id, deleted_at, reason, purge_after, shares_revoked, status).
   `status` är `active`, `pending_stale` för en radering vars flytt lämnades osäker och är äldre än 5 minuter (posten
   har `original_path`; `trash_restore` återkallar delningar på objektet i `.trash` först; finns objektet inte där behålls

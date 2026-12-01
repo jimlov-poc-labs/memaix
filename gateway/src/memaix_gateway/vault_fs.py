@@ -56,6 +56,10 @@ class VaultPathError(ValueError):
     """A path is outside the vault or names reserved state."""
 
 
+class ExclusiveExists(FileExistsError):
+    """write_text(exclusive=True) found the file already there (not: a parent that is a file)."""
+
+
 # 1 MiB of UTF-8. Notes are text; this stops a collaborator filling the disk.
 MAX_WRITE_BYTES = 1024 * 1024
 
@@ -298,7 +302,12 @@ def write_text(
     resolved.parent.mkdir(parents=True, exist_ok=True)
     check(vault, resolved, user_facing=user_facing)  # parents created: re-validate
     flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(resolved, flags, 0o644)
+    try:
+        fd = os.open(resolved, flags, 0o644)
+    except FileExistsError:
+        if exclusive:
+            raise ExclusiveExists from None
+        raise
     with os.fdopen(fd, "w", encoding=encoding) as fh:
         fh.write(text)
 

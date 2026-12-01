@@ -29,8 +29,10 @@ STATUS_PENDING = "pending"
 STATUS_PENDING_STALE = "pending_stale"
 RESTORE_STALE_SECONDS = 300
 
+_STORE = "store"  # column: which layer the object is in ("nextcloud" or "vault")
+
 _COLUMNS = (
-    "id", "project", "store", "original_path", "trash_path", "kind", "file_count", "deleted_by",
+    "id", "project", _STORE, "original_path", "trash_path", "kind", "file_count", "deleted_by",
     "client_id", "deleted_at", "reason", "purge_after", "shares_revoked", "status", "claim_at", "restored_at", "restored_by",
 )
 
@@ -109,7 +111,7 @@ class TrashStore:
             raise ValueError("a new record is active or pending")
         when = deleted_at or _now()
         row = {
-            "id": trash_id, "project": project, "store": store, "original_path": original_path,
+            "id": trash_id, "project": project, _STORE: store, "original_path": original_path,
             "trash_path": trash_path, "kind": kind, "file_count": file_count, "deleted_by": deleted_by,
             "client_id": client_id, "deleted_at": _iso(when), "reason": reason,
             "purge_after": _iso(when + timedelta(days=RETENTION_DAYS)),
@@ -214,7 +216,7 @@ class TrashStore:
         except (TypeError, ValueError):
             shares = {}
         return {
-            "trash_id": row["id"], "store": row["store"], "original_path": row["original_path"], "kind": row["kind"],
+            "trash_id": row["id"], _STORE: row[_STORE], "original_path": row["original_path"], "kind": row["kind"],
             "file_count": row["file_count"], "deleted_by": row["deleted_by"], "client_id": row["client_id"],
             "deleted_at": row["deleted_at"], "reason": row["reason"], "purge_after": row["purge_after"],
             "shares_revoked": shares,

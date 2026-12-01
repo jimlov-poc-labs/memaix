@@ -240,3 +240,13 @@ def test_nc_error_text_names_the_flag_and_no_path(acl):
     with pytest.raises(ValueError, match="protected=true") as exc:
         _nc_text(acl, store, "decisions/secret-name.md")
     assert "secret-name" not in str(exc.value)
+
+
+def test_vault_a_file_in_the_way_of_a_parent_folder_keeps_its_own_error(acl):
+    _seed(_vault(acl), "docs/a.md", "decisions/a.md")
+    with pytest.raises(OSError) as exc:  # as before the change: an ordinary filesystem error, not the protected-path text
+        t_files.write_file(acl, "carl", "p", "docs/a.md/b.md", "x")
+    assert "protected" not in str(exc.value)
+    with pytest.raises(OSError) as exc2:
+        t_files.write_file(acl, "carl", "p", "decisions/a.md/b.md", "x")
+    assert "protected" not in str(exc2.value)

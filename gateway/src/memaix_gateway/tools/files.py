@@ -140,7 +140,7 @@ def write_file(acl: Acl, user_id: str, project: str, path: str, content: str, pr
     exclusive = not protected and _protected_spelling(vault, path, target)
     try:
         vault_fs.write_text(vault, target, content, user_facing=True, owner=is_owner, exclusive=exclusive)
-    except FileExistsError:
+    except vault_fs.ExclusiveExists:
         raise ValueError(PROTECTED_OVERWRITE_MSG) from None
     return f"ok: {path}"
 

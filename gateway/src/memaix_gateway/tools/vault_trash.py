@@ -57,6 +57,8 @@ from .files import _vault
 logger = logging.getLogger(__name__)
 
 STORE_NAME = "vault"
+_ROLE = "collaborator"
+_PROTECTED = "protected"
 TRASH_DIR = vault_fs.TRASH_DIR
 MAX_FOLDERS = nt.DELETE_MAX_FOLDERS
 _DIR_MODE = 0o755
@@ -102,7 +104,9 @@ def _lock_for(root: Path) -> threading.Lock:
 
 
 # Decided once, at import, from the real functions (not from whatever os.rename is later).
-_DIR_FD_OK = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and all(
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIR_FD_OK = bool(_O_DIRECTORY and _O_NOFOLLOW) and all(
     f in os.supports_dir_fd for f in (os.rename, os.mkdir, os.stat)
 )
 
@@ -163,7 +167,7 @@ def _guard(vault: Path, root: Path, parts: tuple[str, ...]) -> list[str]:
 
 # ------------------------------------------------------------ directory descriptors
 
-_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_DIR_FLAGS = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
 
 
 def _is_link(fd: int, name: str) -> bool:
@@ -215,7 +219,7 @@ def _descend(fd: int, parts: tuple[str, ...], create: bool) -> int:
 @contextlib.contextmanager
 def _open_dir(root: Path, parts: tuple[str, ...], create: bool = False):
     try:
-        rfd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        rfd = os.open(root, os.O_RDONLY | _O_DIRECTORY)
     except OSError:
         raise ValueError(_MSG_NO_VAULT) from None
     try:
@@ -476,10 +480,10 @@ def files_delete(
     expected_count: int | None = None, protected: bool = False, *, _trash, _client_id: str = "",
 ) -> dict:
     """Move a vault file or folder to the project's trash (never a real delete)."""
-    acl.enforce(user_id, project, "collaborator")
+    acl.enforce(user_id, project, _ROLE)
     text = nt._clean_reason(reason)
     nt._flag(recursive, "recursive")
-    nt._flag(protected, "protected")
+    nt._flag(protected, _PROTECTED)
     _expected(expected_count)
     _require_dir_fd()
     vault = _vault(acl, project)
@@ -575,9 +579,9 @@ def files_move(
 ) -> dict:
     """Move or rename a vault file or folder. Never overwrites silently: with
     overwrite=true the old target goes to the trash first."""
-    acl.enforce(user_id, project, "collaborator")
+    acl.enforce(user_id, project, _ROLE)
     nt._flag(overwrite, "overwrite")
-    nt._flag(protected, "protected")
+    nt._flag(protected, _PROTECTED)
     _require_dir_fd()
     vault = _vault(acl, project)
     root = _root(vault)
@@ -591,7 +595,7 @@ def files_move(
         _move_checked(root, src, dst, replaced)
     return {
         "moved": True, "from": nt._slash("/".join(src)), "to": nt._slash("/".join(dst)), "kind": plan.kind,
-        "protected": plan.involved, "replaced_trash_id": replaced,
+        _PROTECTED: plan.involved, "replaced_trash_id": replaced,
     }
 
 
@@ -677,7 +681,7 @@ def _restore_claimed(ctx: _Ctx, rec: dict, src: tuple[str, ...], dest: tuple[str
 def trash_restore_vault(acl: Acl, user_id: str, project: str, trash_id: str, to_path: str | None = None, *, _trash) -> dict:
     """Move a trashed vault object back (same bytes). The project owner may restore
     anything; a collaborator only what they deleted themselves."""
-    acl.enforce(user_id, project, "collaborator")
+    acl.enforce(user_id, project, _ROLE)
     _require_dir_fd()
     rec = nt._owned_record(acl, user_id, project, trash_id, _trash, STORE_NAME)
     vault = _vault(acl, project)
@@ -702,7 +706,7 @@ def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: 
     """trash_restore for both layers: the record says which one it is. *_nc_files* is
     a callable that builds the Nextcloud backend, called only for a Nextcloud entry
     (a vault-only project has none)."""
-    acl.enforce(user_id, project, "collaborator")
+    acl.enforce(user_id, project, _ROLE)
     if not isinstance(trash_id, str) or not nt._TRASH_ID_RE.fullmatch(trash_id):
         raise ValueError(nt._MSG_NO_SUCH_ENTRY)
     rec = _trash.get_active(project, trash_id)
