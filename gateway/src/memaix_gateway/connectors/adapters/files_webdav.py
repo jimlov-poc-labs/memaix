@@ -515,13 +515,15 @@ class WebDavFilesAdapter:
         """Public link shares (shareType 3) on *path*, and with subfiles on
         everything below it. Lists the account's own shares and filters by path
         here: OCS's own subfiles filter is not recursive, so relying on it could
-        miss a link deep in a folder. Returns {"id", "expires"} -- never the
+        miss a link deep in a folder. reshares=true so links made by other
+        users on files in this folder are listed too (to be verified against a
+        real Nextcloud). Returns {"id", "expires"} -- never the
         token or URL. Any error raises: a share that might be missed must stop
         the caller."""
         rel = unquote(_safe_rel(path))
         endpoint, folder = self._ocs_context()
         base = "/" + "/".join(x for x in (folder, rel) if x)
-        resp = self._ocs_request("GET", endpoint)
+        resp = self._ocs_request("GET", endpoint, params={"reshares": "true"})
         if resp.status_code != 200:
             raise AdapterError(f"share listing failed (HTTP {resp.status_code})")
         try:

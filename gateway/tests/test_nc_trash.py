@@ -5,6 +5,7 @@ protected paths, caps, rollback), against an in-memory fake Nextcloud."""
 
 from __future__ import annotations
 
+import io
 import json
 from datetime import datetime, timedelta
 from urllib.parse import quote, unquote
@@ -55,6 +56,7 @@ class _Nc:
         self.dirs: set[str] = set()
         self.shares: list[dict] = []
         self.calls: list[tuple[str, str, dict]] = []
+        self.ocs_params: list[dict | None] = []
         self.fail_move = False
         self.fail_share_delete_after: int | None = None
         self._deleted_shares = 0
@@ -101,6 +103,8 @@ class _Nc:
     def request(self, method, url, **kw):
         self.calls.append((method, url, kw.get("headers", {})))
         if "/ocs/" in url:
+            if method == "GET":
+                self.ocs_params.append(kw.get("params"))
             return self._ocs(method, url)
         rel = unquote(url[len(BASE):]).rstrip("/") if url.startswith(BASE) else None
         assert rel is not None, url
@@ -259,7 +263,7 @@ def test_trash_unreachable_through_every_adapter_method(ad, nc, bad):
     nc.put(".trash/20260101T000000Z-aaaa/x", b"secret")
     calls = [
         lambda: ad.read_file(bad), lambda: ad.read_binary(bad), lambda: ad.write_file(bad, "z"),
-        lambda: ad.write_binary(bad, b"z"), lambda: ad.list_files(bad), lambda: ad.search_files("s", bad),
+        lambda: ad.write_binary(bad, b"z"), lambda: ad.put_stream(bad, io.BytesIO(b"z"), 1), lambda: ad.list_files(bad), lambda: ad.search_files("s", bad),
         lambda: ad.move(bad, "ok.md"), lambda: ad.move("ok.md", bad), lambda: ad.stat(bad), lambda: ad.walk_tree(bad),
         lambda: ad.list_shares(bad), lambda: ad.create_share_link(bad, expire_days=3),
         lambda: ad.move_to_trash(bad, ".trash/s/x"), lambda: ad.restore_from_trash(".trash/s/x", bad),
@@ -787,8 +791,10 @@ def test_undo_delete_and_move_via_timeline(acl, ad, nc, trash, tmp_path, monkeyp
     dres2 = t.nc_files_delete(acl, "carl", "p", "a.md", "r", _files=ad, _trash=trash)
     server._maybe_record_timeline("carl", "p", "nc_files_delete", ("a.md", "r"), {}, dres2)
     dact2 = next(a for a in tl.list(["p"], 10) if a["tool"] == "nc_files_delete" and a["status"] == "done")
-    assert undo(tl, acl, "cora", dact2["id"])["ok"] is False
+    with pytest.raises(AccessDenied):
+        undo(tl, acl, "cora", dact2["id"])
     assert "a.md" not in nc.files
+    assert undo(tl, acl, "carl", dact2["id"])["ok"] is True
 
 
 def test_search_index_follows_move_and_delete(acl, ad, nc, trash, tmp_path, monkeypatch):
@@ -813,3 +819,69 @@ def test_search_index_follows_move_and_delete(acl, ad, nc, trash, tmp_path, monk
 def test_server_registers_tools_and_catalog():
     names = server.all_tool_names()
     assert {"nc_files_move", "nc_files_delete", "trash_list", "trash_restore"} <= names
+
+
+def test_share_listing_asks_for_reshares(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    rm(acl, ad, trash, "carl", "a.md")
+    assert nc.ocs_params == [{"reshares": "true"}]
+
+
+def test_refused_undo_does_not_consume_the_action(acl, ad, nc, trash, tmp_path, monkeypatch):
+    from memaix_gateway.timeline.store import ActionsStore
+    from memaix_gateway.timeline.undo import undo
+
+    tl = ActionsStore.for_path(tmp_path / "tl2.db")
+    monkeypatch.setattr(server, "_get_nc_files", lambda project, user: ad)
+    monkeypatch.setattr(server, "_get_trash", lambda: trash)
+    nc.put("a.md", b"1")
+    dres = t.nc_files_delete(acl, "carl", "p", "a.md", "r", _files=ad, _trash=trash)
+    tl.record("carl", "p", "nc_files_delete", "x", {"tool": "trash_restore", "args": {"trash_id": dres["trash_id"]}})
+    action = tl.list(["p"], 10)[0]
+    with pytest.raises(AccessDenied):
+        undo(tl, acl, "cora", action["id"])
+    assert undo(tl, acl, "carl", action["id"])["ok"] is True
+    assert "a.md" in nc.files
+
+
+def test_through_the_real_server_wrappers(acl, ad, nc, trash, tmp_path, monkeypatch):
+    from memaix_gateway.safety.audit import AuditLog
+    from memaix_gateway.search.index import index_upsert
+    from memaix_gateway.timeline.store import ActionsStore
+
+    AuditLog._clear_instances()
+    store = EmbeddingStore.for_path(tmp_path / "idx2.db")
+    monkeypatch.setattr(server, "_acl", acl)
+    monkeypatch.setattr(server, "_audit", AuditLog.for_path(tmp_path / "audit2.db"))
+    monkeypatch.setattr(server, "_timeline_store", ActionsStore.for_path(tmp_path / "tl3.db"))
+    monkeypatch.setattr(server, "_search_store", store)
+    monkeypatch.setattr(server, "_search_embedder", None)
+    monkeypatch.setattr(server, "_search_embedder_loaded", True)
+    monkeypatch.setattr(server, "_trash_store", trash)
+    monkeypatch.setattr(server, "_get_nc_files", lambda project, user: ad)
+    monkeypatch.setenv("MEMAIX_USER", "carl")
+    server._rate_limiter._windows.clear()
+    nc.put("d/a.md", b"alpha")
+    index_upsert(store, None, "p", "nc_file", "d/a.md", "d/a.md", "alpha")
+
+    moved = server.nc_files_move("p", "d/a.md", "e/a.md")
+    assert moved["moved"] is True
+    assert store.refs("p", "nc_file") == ["e/a.md"]
+    gone = server.nc_files_delete("p", "e/a.md", "not needed")
+    assert gone["deleted"] is True
+    assert store.refs("p", "nc_file") == []
+    assert [i["trash_id"] for i in server.trash_list("p")] == [gone["trash_id"]]
+    tools = [e["tool"] for e in server._get_audit().tail(20)]
+    assert {"nc_files_move", "nc_files_delete", "trash_list"} <= set(tools)
+    actions = server.timeline_list("p")
+    assert {a["tool"] for a in actions} == {"nc_files_move", "nc_files_delete"}
+    assert all(a["reversible"] for a in actions)
+    delete_action = next(a for a in actions if a["tool"] == "nc_files_delete")
+    assert server.timeline_undo(delete_action["id"])["ok"] is True
+    assert "e/a.md" in nc.files
+    assert server.trash_list("p") == []
+    # a reader going through the wrapper is refused
+    monkeypatch.setenv("MEMAIX_USER", "rae")
+    with pytest.raises(AccessDenied):
+        server.nc_files_delete("p", "e/a.md", "nope")
+    assert "e/a.md" in nc.files

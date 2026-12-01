@@ -6,6 +6,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
+from ..acl import AccessDenied
+
 # The role required to undo an action is the role its *original* tool call
 # required — an undo must never be easier to trigger than the action itself.
 _NEED_FOR_TOOL: dict[str, str] = {
@@ -84,6 +86,9 @@ def undo(store, acl, user: str, action_id: str, *, tools: dict[str, Callable] | 
 
     try:
         result = fn(acl, user, action["project"], **inverse["args"])
+    except AccessDenied:
+        store.release_undo(action_id)  # a refused undo must not consume the action
+        raise
     except Exception as exc:  # noqa: BLE001 - surfaced as a result dict
         store.mark_undo_failed(action_id)
         return {"ok": False, "error": str(exc), "action_id": action_id}

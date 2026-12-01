@@ -138,6 +138,15 @@ class ActionsStore:
                 return None
         return self._row_to_dict(row)
 
+    def release_undo(self, action_id: str) -> None:
+        """undone -> done again: the undo was refused before anything ran
+        (e.g. AccessDenied), so the action must stay undoable by someone allowed."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE actions SET status='done', undone_at=NULL WHERE id=? AND status='undone'", (action_id,)
+            )
+            conn.commit()
+
     def mark_undo_failed(self, action_id: str) -> None:
         with self._lock, self._connect() as conn:
             conn.execute(

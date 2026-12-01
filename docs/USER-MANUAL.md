@@ -320,7 +320,7 @@ linje, slack och risker. `plan_commit` (owner) fryser baseline för senare `pm_v
 - **Uppdatering:** [UPDATE.md](UPDATE.md).
 - **Observability/audit:** [OBSERVABILITY.md](OBSERVABILITY.md).
 - **Databaser (env-override):** `MEMAIX_PM_DB`, `MEMAIX_OUTBOX_DB`, `MEMAIX_RULES_DB`,
-  `MEMAIX_NOTIFY_DB`, `MEMAIX_INDEX_DB`, `MEMAIX_ACTIONS_DB`, `MEMAIX_AUDIT_DB`, `MEMAIX_STATE_DB`,
+  `MEMAIX_NOTIFY_DB`, `MEMAIX_INDEX_DB`, `MEMAIX_ACTIONS_DB`, `MEMAIX_AUDIT_DB`, `MEMAIX_STATE_DB`, `MEMAIX_TRASH_DB` (soptunnans poster; ta med den i backup, annars går inget i `.trash` att återställa),
   `TOKEN_MASTER_KEY` (obligatorisk i HTTP-läge).
 
 ---
