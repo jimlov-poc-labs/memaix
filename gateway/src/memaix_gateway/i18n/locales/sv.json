@@ -151,11 +151,13 @@
     "Sök filer efter 'budget'"
   ],
   "cap.files.nextcloud.title": "Jobba med Nextcloud-filer",
-  "cap.files.nextcloud.summary": "Lista, läs, sök och skriv filer i projektets länkade Nextcloud — separat från projektvaulten, användbart när kundens filer finns där.",
+  "cap.files.nextcloud.summary": "Lista, läs, sök, skriv, flytta och \"radera\" filer i projektets länkade Nextcloud — separat från projektvaulten, användbart när kundens filer finns där. Raderade filer hamnar i en soptunna i 14 dagar och kan återställas.",
   "cap.files.nextcloud.examples": [
     "Lista filerna i den delade Nextcloud-mappen",
     "Sök våra Nextcloud-filer efter 'avtal'",
-    "Skapa en skrivskyddad delningslänk till manusmappen som gäller i 7 dagar"
+    "Skapa en skrivskyddad delningslänk till manusmappen som gäller i 7 dagar",
+    "Flytta utkastet till mappen Granskat",
+    "Vad ligger i soptunnan, och kan du återställa den raderade filen?"
   ],
   "cap.tasks.nextcloud.title": "Håll koll på uppgifter i Nextcloud",
   "cap.tasks.nextcloud.summary": "Lista, lägg till och slutför uppgifter i projektets länkade Nextcloud-uppgiftslista.",

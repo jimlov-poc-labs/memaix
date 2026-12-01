@@ -151,11 +151,13 @@
     "Search files for 'budget'"
   ],
   "cap.files.nextcloud.title": "Work with Nextcloud files",
-  "cap.files.nextcloud.summary": "List, read, search and write files in the project's linked Nextcloud — separate from the project vault, useful when the client's files live there.",
+  "cap.files.nextcloud.summary": "List, read, search, write, move and \"delete\" files in the project's linked Nextcloud — separate from the project vault, useful when the client's files live there. Deleted files go to a trash for 14 days and can be restored.",
   "cap.files.nextcloud.examples": [
     "List the files in the shared Nextcloud folder",
     "Search our Nextcloud files for 'contract'",
-    "Create a read-only share link to the manuscript folder, expiring in 7 days"
+    "Create a read-only share link to the manuscript folder, expiring in 7 days",
+    "Move the draft into the Reviewed folder",
+    "What is in the trash, and can you restore the deleted file?"
   ],
   "cap.tasks.nextcloud.title": "Track tasks in Nextcloud",
   "cap.tasks.nextcloud.summary": "List, add, and complete tasks in the project's linked Nextcloud task list.",

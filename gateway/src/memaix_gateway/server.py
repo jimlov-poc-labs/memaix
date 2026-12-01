@@ -41,6 +41,7 @@ from .tools import memory as t_memory
 from .tools import nc_docgen as t_nc_docgen
 from .tools import nc_files as t_nc_files
 from .tools import nc_tasks as t_nc_tasks
+from .tools import nc_trash as t_nc_trash
 from .tools import onboarding as t_onboarding
 from .tools import pm as t_pm
 from .tools import pm_engine as t_pm_engine
@@ -146,6 +147,7 @@ _search_store: "EmbeddingStore | None" = None  # type: ignore[name-defined]
 _search_embedder = None
 _search_embedder_loaded = False
 _notify_store: "NotifyStore | None" = None  # type: ignore[name-defined]
+_trash_store: "TrashStore | None" = None  # type: ignore[name-defined]
 _rules_store: "RulesStore | None" = None  # type: ignore[name-defined]
 _nudge_state: "NudgeState | None" = None  # type: ignore[name-defined]
 _pm_store: "PMStore | None" = None  # type: ignore[name-defined]
@@ -346,6 +348,8 @@ def _maybe_record_timeline(user: str, project: str, tool: str, tail: tuple, kwar
         return
     if isinstance(result, dict) and result.get("pending"):
         return  # queued for outbox approval — nothing actually happened yet
+    if isinstance(result, dict) and result.get("deleted") is False:
+        return  # a dry-run nc_files_delete answered "needs recursive/expected_count" — nothing happened
     try:
         summary_fn, inverse_fn = handler
         summary = summary_fn(tail, kwargs, result)
@@ -389,7 +393,62 @@ def _index_nc_files_write(acl, user, project, tail, kwargs, result):
     # Distinct source_type from local files ("nc_file" vs "file") so a
     # search_all citation tells you unambiguously which backend it lives in.
     path, content = tail[0], tail[1]
+    if _is_nc_trash_ref(path):
+        return None  # .trash is never indexed
     return ("nc_file", path, path, content)
+
+
+def _is_nc_trash_ref(path) -> bool:
+    from .connectors.adapters.files_webdav import is_trash_name
+
+    first = str(path).replace("\\", "/").strip("/").split("/", 1)[0]
+    return is_trash_name(first)
+
+
+def _reindex_nc_move(user, project, tail, kwargs, result) -> None:
+    """After nc_files_move: drop the old nc_file refs (also those below a moved
+    folder) and index the new location -- but only for what was indexed before."""
+    if not isinstance(result, dict) or not result.get("moved"):
+        return
+    from .search.index import index_delete, index_upsert
+
+    store = _get_search_store()
+    old, new = result["from"].strip("/"), result["to"].strip("/")
+    backend = _get_nc_files(project, user)
+    for ref in store.refs(project, "nc_file"):
+        bare = ref.strip("/")
+        if bare != old and not bare.startswith(old + "/"):
+            continue
+        index_delete(store, project, "nc_file", ref)
+        new_bare = new + bare[len(old):]
+        new_ref = ("/" + new_bare) if ref.startswith("/") else new_bare
+        try:
+            text = backend.read_file("/" + new_bare)
+        except Exception:
+            logger.warning("search reindex after move could not read the new file", exc_info=True)
+            continue
+        index_upsert(store, _get_search_embedder(), project, "nc_file", new_ref, new_ref, text)
+
+
+def _reindex_nc_delete(user, project, tail, kwargs, result) -> None:
+    """After nc_files_delete: remove the object (and anything below it) from the index."""
+    if not isinstance(result, dict) or result.get("deleted") is not True:
+        return
+    from .search.index import index_delete
+
+    store = _get_search_store()
+    old = result["original_path"].strip("/")
+    for ref in store.refs(project, "nc_file"):
+        bare = ref.strip("/")
+        if bare == old or bare.startswith(old + "/"):
+            index_delete(store, project, "nc_file", ref)
+
+
+# Tools whose search-index effect is more than one upsert (best effort, same guard).
+SEARCH_REINDEX_HOOKS = {
+    "nc_files_move": _reindex_nc_move,
+    "nc_files_delete": _reindex_nc_delete,
+}
 
 
 # Search-index coverage is intentionally scoped to the writes named in
@@ -434,6 +493,43 @@ def _get_notify():
         db_path = Path(os.environ.get("MEMAIX_NOTIFY_DB", str(_data_dir() / "memaix-notify.db")))
         _notify_store = NotifyStore.for_path(db_path)
     return _notify_store
+
+
+def _undo_nc_files_move(acl, user, project, **args):
+    """timeline_undo executor: the inverse move, through the same tool (so the
+    role, protected-path and .trash checks apply), plus the search-index update."""
+    result = t_nc_trash.nc_files_move(
+        acl, user, project, args["from_path"], args["to_path"], False, False, bool(args.get("protected")),
+        _files=_get_nc_files(project, user), _trash=_get_trash(), _client_id=_caller_client_id(),
+    )
+    _maybe_index_for_search(user, project, "nc_files_move", (), {}, result)
+    return result
+
+
+def _undo_trash_restore(acl, user, project, **args):
+    return t_nc_trash.trash_restore(
+        acl, user, project, args["trash_id"], None, _files=_get_nc_files(project, user), _trash=_get_trash(),
+    )
+
+
+def _get_trash():
+    global _trash_store
+    if _trash_store is None:
+        from .trash_store import TrashStore
+        db_path = Path(os.environ.get("MEMAIX_TRASH_DB", str(_data_dir() / "memaix-trash.db")))
+        _trash_store = TrashStore.for_path(db_path)
+    return _trash_store
+
+
+def _caller_client_id() -> str:
+    """OAuth client id of the current request's verified token ("" on stdio).
+    Taken from the token, never from a tool argument, so it can't be forged."""
+    try:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+    except ImportError:  # pragma: no cover - mcp always ships it
+        return ""
+    token = get_access_token()
+    return str(token.client_id) if token is not None and token.client_id else ""
 
 
 def _extract_email_body(payload: dict, max_chars: int = 800) -> str:
@@ -720,6 +816,13 @@ def _maybe_publish_internal_event(project: str, tool: str, tail: tuple, kwargs: 
 
 def _maybe_index_for_search(user: str, project: str, tool: str, tail: tuple, kwargs: dict, result) -> None:
     """Best-effort search-index update — must never break the tool call itself."""
+    hook = SEARCH_REINDEX_HOOKS.get(tool)
+    if hook is not None:
+        try:
+            hook(user, project, tail, kwargs, result)
+        except Exception:
+            logger.warning("search reindex hook failed for tool %r", tool, exc_info=True)
+        return
     handler = SEARCH_INDEX_HANDLERS.get(tool)
     if handler is None:
         return
@@ -2448,6 +2551,76 @@ def nc_share_link(project: str, path: str, expire_days: int = 7, password: str |
     return _audited(
         user, project, "nc_share_link", t_nc_files.nc_share_link, acl, user, project, path, expire_days, password,
         _files=backend,
+    )
+
+
+@mcp.tool()
+def nc_files_move(
+    project: str, from_path: str, to_path: str, overwrite: bool = False, check_references: bool = True,
+    protected: bool = False,
+) -> dict:
+    """Move or rename a file or folder in the project's Nextcloud files (collaborator).
+    Refuses if the destination exists unless overwrite=true, in which case the old
+    destination goes to the trash first (see trash_list). Creates missing folders.
+    Public share links follow the file; the answer says how many (count and expiry,
+    never the URL) and, best effort, which text files mention the old path
+    (partial=true if the scan hit its cap). Paths under decisions/ or agent/ and
+    files named *-approved* or *-draft-N* need protected=true. `.trash` is reserved."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    backend = _get_nc_files(project, user)
+    return _audited(
+        user, project, "nc_files_move", t_nc_trash.nc_files_move, acl, user, project, from_path, to_path, overwrite,
+        check_references, protected, _files=backend, _trash=_get_trash(), _client_id=_caller_client_id(),
+    )
+
+
+@mcp.tool()
+def nc_files_delete(
+    project: str, path: str, reason: str, recursive: bool = False, expected_count: int | None = None,
+    protected: bool = False,
+) -> dict:
+    """"Delete" a Nextcloud file or folder (collaborator). Nothing is destroyed: the
+    object moves to the project's trash for 14 days (restore with trash_restore) and
+    its public share links are revoked. reason is required (1-500 chars). A folder
+    needs recursive=true AND expected_count=<number of files>; without them the call
+    only reports the count and a sample. Paths under decisions/ or agent/ and files
+    named *-approved* or *-draft-N* need protected=true."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    backend = _get_nc_files(project, user)
+    return _audited(
+        user, project, "nc_files_delete", t_nc_trash.nc_files_delete, acl, user, project, path, reason, recursive,
+        expected_count, protected, _files=backend, _trash=_get_trash(), _client_id=_caller_client_id(),
+    )
+
+
+@mcp.tool()
+def trash_list(project: str, limit: int = 100, offset: int = 0) -> list:
+    """List what is in this project's trash (collaborator): trash_id, original_path,
+    kind, file_count, who deleted it and when, reason, purge_after, shares_revoked.
+    Other projects' trash is never shown."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    return _audited(user, project, "trash_list", t_nc_trash.trash_list, acl, user, project, limit, offset, _trash=_get_trash())
+
+
+@mcp.tool()
+def trash_restore(project: str, trash_id: str, to_path: str | None = None) -> dict:
+    """Restore a trashed file or folder (same bytes) to its original path, or to
+    to_path. Refuses if the destination is occupied. The project owner may restore
+    anything; a collaborator only what they deleted themselves. Public share links
+    are not restored."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    backend = _get_nc_files(project, user)
+    return _audited(
+        user, project, "trash_restore", t_nc_trash.trash_restore, acl, user, project, trash_id, to_path,
+        _files=backend, _trash=_get_trash(),
     )
 
 

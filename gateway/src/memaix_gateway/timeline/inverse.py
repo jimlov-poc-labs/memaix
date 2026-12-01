@@ -101,6 +101,38 @@ def _backlog_add_inverse(tail: tuple, kwargs: dict, result: dict) -> dict | None
 
 
 # ------------------------------------------------------------------
+# nc_files_move / nc_files_delete (Nextcloud files, trash phase 1)
+# ------------------------------------------------------------------
+
+
+def _nc_move_summary(tail: tuple, kwargs: dict, result: dict) -> str:
+    res = result if _is_dict(result) else {}
+    return f"Flyttade {res.get('from', '?')} till {res.get('to', '?')}"
+
+
+def _nc_move_inverse(tail: tuple, kwargs: dict, result: dict) -> dict | None:
+    if not _is_dict(result) or result.get("moved") is not True:
+        return None
+    old, new = result.get("from"), result.get("to")
+    if not old or not new:
+        return None
+    # Moving back needs the same protected=true if either path was protected.
+    # (An overwrite-move's old target stays in the trash: restore it from there.)
+    return {"tool": "nc_files_move", "args": {"from_path": new, "to_path": old, "protected": bool(result.get("protected"))}}
+
+
+def _nc_delete_summary(tail: tuple, kwargs: dict, result: dict) -> str:
+    res = result if _is_dict(result) else {}
+    return f"Flyttade {res.get('original_path', '?')} till soptunnan"
+
+
+def _nc_delete_inverse(tail: tuple, kwargs: dict, result: dict) -> dict | None:
+    if not _is_dict(result) or result.get("deleted") is not True or not result.get("trash_id"):
+        return None
+    return {"tool": "trash_restore", "args": {"trash_id": result["trash_id"]}}
+
+
+# ------------------------------------------------------------------
 # Outgoing mail — logged, never undoable (a sent mail can't be recalled)
 # ------------------------------------------------------------------
 
@@ -129,6 +161,8 @@ TOOL_HANDLERS: dict[str, tuple[SummaryBuilder, InverseBuilder]] = {
     "memory_append": (_memory_summary("La till i"), _memory_inverse),
     "calendar_create": (_calendar_create_summary, _calendar_create_inverse),
     "backlog_add": (_backlog_add_summary, _backlog_add_inverse),
+    "nc_files_move": (_nc_move_summary, _nc_move_inverse),
+    "nc_files_delete": (_nc_delete_summary, _nc_delete_inverse),
     "email_send": (_mail_summary("Skickade"), _no_inverse),
     "email_forward": (_mail_summary("Vidarebefordrade"), _no_inverse),
     "email_reply": (_mail_summary("Svarade på"), _no_inverse),
