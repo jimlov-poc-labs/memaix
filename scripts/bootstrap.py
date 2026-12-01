@@ -475,6 +475,7 @@ _DB_DEFAULTS = {
     "MEMAIX_CONSENT_DB":      "/data/memaix-consent.db",
     "MEMAIX_RATELIMIT_DB":    "/data/memaix-ratelimit.db",
     "MEMAIX_STATE_DB":        "/data/memaix-state.db",
+    "MEMAIX_TRASH_DB":        "/data/memaix-trash.db",
 }
 
 

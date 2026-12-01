@@ -6,6 +6,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
+from ..acl import AccessDenied
+
 # The role required to undo an action is the role its *original* tool call
 # required — an undo must never be easier to trigger than the action itself.
 _NEED_FOR_TOOL: dict[str, str] = {
@@ -13,6 +15,8 @@ _NEED_FOR_TOOL: dict[str, str] = {
     "memory_append": "collaborator",
     "calendar_create": "collaborator",
     "backlog_add": "collaborator",
+    "nc_files_move": "collaborator",
+    "nc_files_delete": "collaborator",  # trash_restore itself limits a collaborator to their own deletions
     "board_move": "owner",  # matches board/routes.py:api_item_patch's acl.enforce
 }
 
@@ -33,11 +37,14 @@ def _default_dispatch() -> dict[str, Callable]:
     # Imported lazily — tools.memory/tools.calendar/tools.backlog don't import
     # timeline.undo, so this isn't strictly required for cycle-safety, but it
     # matches the pattern used by outbox.execute and keeps import cost lazy.
+    from .. import server
     from ..tools import backlog as t_backlog
     from ..tools import calendar as t_calendar
     from ..tools import memory as t_memory
 
     return {
+        "nc_files_move": server._undo_nc_files_move,
+        "trash_restore": server._undo_trash_restore,
         "memory_revert": t_memory.memory_revert,
         "calendar_delete": t_calendar.calendar_delete,
         "backlog_set_status": t_backlog.backlog_set_status,
@@ -79,6 +86,9 @@ def undo(store, acl, user: str, action_id: str, *, tools: dict[str, Callable] | 
 
     try:
         result = fn(acl, user, action["project"], **inverse["args"])
+    except AccessDenied:
+        store.release_undo(action_id)  # a refused undo must not consume the action
+        raise
     except Exception as exc:  # noqa: BLE001 - surfaced as a result dict
         store.mark_undo_failed(action_id)
         return {"ok": False, "error": str(exc), "action_id": action_id}
