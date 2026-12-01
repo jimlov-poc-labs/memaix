@@ -10,18 +10,18 @@ from io import BytesIO
 
 import pytest
 
+import memaix_gateway.connectors.registry as registry_mod
 from memaix_gateway import server
 from memaix_gateway.acl import AccessDenied, Acl
-from memaix_gateway.outbox.queue import ActionQueue
-from memaix_gateway.pm.store import PMStore
-from memaix_gateway.safety.audit import AuditLog
-from memaix_gateway.notify.store import NotifyStore
-from memaix_gateway.rules.store import RulesStore
-from memaix_gateway.search.store import EmbeddingStore
-from memaix_gateway.timeline.store import ActionsStore
-import memaix_gateway.connectors.registry as registry_mod
 from memaix_gateway.connectors.adapters.files_webdav import FileExists
 from memaix_gateway.connectors.registry import ConnectorRegistry, ConnectorSpec
+from memaix_gateway.notify.store import NotifyStore
+from memaix_gateway.outbox.queue import ActionQueue
+from memaix_gateway.pm.store import PMStore
+from memaix_gateway.rules.store import RulesStore
+from memaix_gateway.safety.audit import AuditLog
+from memaix_gateway.search.store import EmbeddingStore
+from memaix_gateway.timeline.store import ActionsStore
 
 
 class _FakeFilesBackend:
