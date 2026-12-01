@@ -92,6 +92,10 @@ class TargetExists(AdapterError):
     """The destination already exists (a MOVE never overwrites)."""
 
 
+class Redirected(AdapterError):
+    """The storage answered a request with a redirect (never followed for a DELETE): nothing was done."""
+
+
 class TreeTooLarge(AdapterError):
     """A folder holds more entries than MAX_TREE_ENTRIES (or is too deep)."""
 
@@ -116,7 +120,8 @@ PUT_STREAM_TIMEOUT = (10, 120)
 MAX_PATH_CHARS = 1024
 # The only path purge_trash deletes: ".trash/<UTC stamp>-<16 hex>" (the entry folder the server built in
 # nc_files_delete). [0-9], not \d: unicode digits must not match.
-_PURGE_PATH_RE = re.compile(r"\.trash/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}")
+# \d with re.ASCII is [0-9]: unicode digits must not match.
+_PURGE_PATH_RE = re.compile(r"\.trash/\d{8}T\d{6}Z-[0-9a-f]{16}", re.ASCII)
 
 
 def _safe_rel(path: str, *, allow_root: bool = False, allow_trash: bool = False) -> str:
@@ -596,11 +601,14 @@ class WebDavFilesAdapter:
         rel = _safe_rel(trash_path, allow_trash=True)  # the same validation as every path; the pattern above is the real gate
         if rel != trash_path:
             raise ValueError("invalid trash path")
-        code = self._dav("DELETE", rel, timeout=MOVE_TIMEOUT).status_code
+        # allow_redirects=False: a 301/307/308 must never make requests send this DELETE to another URL.
+        code = self._dav("DELETE", rel, timeout=MOVE_TIMEOUT, allow_redirects=False).status_code
         if code in (200, 202, 204):
             return True
         if code == 404:
             return False
+        if 300 <= code < 400:
+            raise Redirected("cannot delete: the storage redirected the request")  # a redirect is an answer: nothing was deleted
         if code in (408, 502, 503, 504) or code >= 520:
             raise TransportError(f"storage returned HTTP {code}")  # may have been carried out: uncertain
         if code == 423:

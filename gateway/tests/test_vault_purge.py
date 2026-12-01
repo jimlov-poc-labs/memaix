@@ -61,7 +61,8 @@ def untouched(vault):
 def test_purge_removes_only_the_entry(vault):
     fill(vault)
     out = vp.purge_entry(vault, UNIQUE)
-    assert out.deleted == 5 and out.already_gone is False  # 3 files + 2 folders
+    assert out.deleted == 5
+    assert out.already_gone is False
     assert not entry(vault).exists()
     untouched(vault)
 
@@ -92,7 +93,8 @@ def test_symlinks_inside_the_entry_are_removed_and_never_followed(vault, outside
     os.symlink("/nonexistent/anywhere", entry(vault) / "dangling")
     vp.purge_entry(vault, UNIQUE)
     assert not entry(vault).exists()
-    assert (outside / "sub" / "precious.md").read_text() == "precious" and (outside / "file.md").read_text() == "precious"
+    assert (outside / "sub" / "precious.md").read_text() == "precious"
+    assert (outside / "file.md").read_text() == "precious"
     untouched(vault)
 
 
@@ -110,7 +112,8 @@ def test_entry_that_is_a_symlink_is_refused_and_nothing_is_deleted(vault, outsid
     with pytest.raises(vp.PurgeError) as exc:
         vp.purge_entry(vault, UNIQUE)
     assert exc.value.deleted == 0
-    assert (outside / "sub" / "precious.md").exists() and os.path.islink(entry(vault))
+    assert (outside / "sub" / "precious.md").exists()
+    assert os.path.islink(entry(vault))
     untouched(vault)
 
 
@@ -179,7 +182,8 @@ def test_the_cap_is_enforced_again_during_the_delete(vault, monkeypatch):
     monkeypatch.setattr(vp, "MAX_ENTRIES", 5)
     with pytest.raises(vp.PurgeError, match="too_large") as exc:
         vp.purge_entry(vault, UNIQUE)
-    assert exc.value.deleted == 6 - len(list(entry(vault).iterdir())) and exc.value.deleted >= 5
+    assert exc.value.deleted == 6 - len(list(entry(vault).iterdir()))
+    assert exc.value.deleted >= 5
 
 
 def test_a_special_file_is_refused_before_anything_is_deleted(vault):
@@ -188,7 +192,8 @@ def test_a_special_file_is_refused_before_anything_is_deleted(vault):
     with pytest.raises(vp.PurgeError, match="not a file") as exc:
         vp.purge_entry(vault, UNIQUE)
     assert exc.value.deleted == 0
-    assert (entry(vault) / "a.md").exists() and (entry(vault) / "d" / "b.md").exists()
+    assert (entry(vault) / "a.md").exists()
+    assert (entry(vault) / "d" / "b.md").exists()
 
 
 def test_a_special_file_appearing_after_the_count_stops_the_purge(vault, monkeypatch):
@@ -240,8 +245,11 @@ def test_a_failure_half_way_reports_how_much_was_deleted_in_fixed_text(vault, mo
         vp.purge_entry(vault, UNIQUE)
     assert exc.value.deleted == 2
     text = str(exc.value)
-    assert text == "the purge failed" and "secret" not in text and str(vault) not in text
-    assert exc.value.__cause__ is None and exc.value.__suppress_context__ is True
+    assert text == "the purge failed"
+    assert "secret" not in text
+    assert str(vault) not in text
+    assert exc.value.__cause__ is None
+    assert exc.value.__suppress_context__ is True
 
 
 def test_a_failure_before_anything_is_removed_says_zero(vault, monkeypatch):
@@ -249,7 +257,8 @@ def test_a_failure_before_anything_is_removed_says_zero(vault, monkeypatch):
     monkeypatch.setattr(os, "unlink", lambda *a, **k: (_ for _ in ()).throw(PermissionError(13, "denied")))
     with pytest.raises(vp.PurgeError) as exc:
         vp.purge_entry(vault, UNIQUE)
-    assert exc.value.deleted == 0 and (entry(vault) / "a.md").exists()
+    assert exc.value.deleted == 0
+    assert (entry(vault) / "a.md").exists()
 
 
 def test_failure_to_remove_the_entry_folder_itself_counts_what_went_before(vault, monkeypatch):
@@ -264,7 +273,9 @@ def test_failure_to_remove_the_entry_folder_itself_counts_what_went_before(vault
     monkeypatch.setattr(os, "rmdir", deny_entry)
     with pytest.raises(vp.PurgeError) as exc:
         vp.purge_entry(vault, UNIQUE)
-    assert exc.value.deleted == 1 and entry(vault).is_dir() and not any(entry(vault).iterdir())
+    assert exc.value.deleted == 1
+    assert entry(vault).is_dir()
+    assert not any(entry(vault).iterdir())
 
 
 def test_the_vault_root_missing_is_an_error(tmp_path):

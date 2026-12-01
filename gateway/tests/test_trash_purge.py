@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -22,7 +23,9 @@ from memaix_gateway.acl import AccessDenied, Acl
 from memaix_gateway.connectors.adapters.files_webdav import WebDavFilesAdapter
 from memaix_gateway.outbox.queue import ActionQueue
 from memaix_gateway.safety.audit import AuditLog
+from memaix_gateway.search.store import EmbeddingStore
 from memaix_gateway.timeline.inverse import TOOL_HANDLERS
+from memaix_gateway.timeline.store import ActionsStore
 from memaix_gateway.tools import nc_trash as nt
 from memaix_gateway.tools import trash_purge as tp
 from memaix_gateway.tools import vault_purge as vp
@@ -66,6 +69,10 @@ class Rig:
         monkeypatch.setattr(server, "_acl", self.acl)
         monkeypatch.setattr(server, "_audit", self.audit)
         monkeypatch.setattr(server, "_trash_store", self.trash)
+        monkeypatch.setattr(server, "_timeline_store", ActionsStore.for_path(tmp_path / "timeline.db"))
+        monkeypatch.setattr(server, "_search_store", EmbeddingStore.for_path(tmp_path / "index.db"))
+        monkeypatch.setattr(server, "_search_embedder", None)
+        monkeypatch.setattr(server, "_search_embedder_loaded", True)
         monkeypatch.setattr(server, "_outbox_queue", self.queue)
         monkeypatch.setattr(server, "_get_nc_files", lambda project, user: self.ad)
         monkeypatch.setenv("MEMAIX_USER", "alice")
@@ -164,12 +171,17 @@ def audit_rows(rig, tool=None):
 def test_purge_request_queues_an_action_and_deletes_nothing(rig):
     tid = rig.vault_entry()
     out = rig.ask(tid)
-    assert out["pending"] is True and out["action_id"]
-    assert out["preview"]["original_path"] == "/docs/a.md" and out["preview"]["kind"] == "file" and out["preview"]["store"] == "vault"
-    assert out["preview"]["file_count"] == 1 and out["preview"]["deleted_by"] == "carl"
+    assert out["pending"] is True
+    assert out["action_id"]
+    assert out["preview"]["original_path"] == "/docs/a.md"
+    assert out["preview"]["kind"] == "file"
+    assert out["preview"]["store"] == "vault"
+    assert out["preview"]["file_count"] == 1
+    assert out["preview"]["deleted_by"] == "carl"
     assert out["preview"]["warning"] == "Detta tar bort objektet permanent"
     assert {"deleted_at", "purge_after"} <= set(out["preview"])
-    assert rig.in_trash(tid) and rig.row(tid)["status"] == "active"  # nothing deleted
+    assert rig.in_trash(tid)
+    assert rig.row(tid)["status"] == "active"
     action = rig.queue.get(out["action_id"])
     assert (action["tool"], action["args"], action["project"], action["status"]) == ("trash_purge", {"trash_id": tid}, "p", "pending")
     assert action["memaix_user"] == "alice"
@@ -181,15 +193,19 @@ def test_preview_has_the_identity_and_the_warning_but_never_content(rig):
     tid = rig.vault_entry(data=MARK)
     out = rig.ask(tid)
     text = rig.queue.get(out["action_id"])["preview"]
-    assert "/docs/a.md" in text and "Detta tar bort objektet permanent" in text and "carl" in text
-    assert MARK not in text and MARK not in json.dumps(out)
+    assert "/docs/a.md" in text
+    assert "Detta tar bort objektet permanent" in text
+    assert "carl" in text
+    assert MARK not in text
+    assert MARK not in json.dumps(out)
     assert nt.is_protected("x") is False  # (smoke: module imported)
 
 
 def test_nextcloud_entry_preview_and_request(rig):
     tid = rig.nc_entry("docs/b.md")
     out = rig.ask(tid)
-    assert out["preview"]["store"] == "nextcloud" and out["preview"]["original_path"] == "/docs/b.md"
+    assert out["preview"]["store"] == "nextcloud"
+    assert out["preview"]["original_path"] == "/docs/b.md"
     assert [c for c in rig.nc.calls if c[0] == "DELETE" and "/ocs/" not in c[1]] == []
 
 
@@ -238,7 +254,8 @@ def test_only_an_owner_may_ask_for_a_purge(rig, user):
     tid = rig.vault_entry(user="carl")  # carl deleted it himself, and still may not purge it
     with pytest.raises(AccessDenied):
         rig.ask(tid, user=user)
-    assert rig.queue.list(["p"]) == [] and rig.in_trash(tid)
+    assert rig.queue.list(["p"]) == []
+    assert rig.in_trash(tid)
 
 
 def test_an_admin_counts_as_owner(rig):
@@ -284,7 +301,8 @@ def test_a_second_request_returns_the_waiting_action(rig):
     tid = rig.vault_entry()
     first = rig.ask(tid)
     second = rig.ask(tid)
-    assert first["action_id"] == second["action_id"] and len(rig.queue.list(["p"], "pending")) == 1
+    assert first["action_id"] == second["action_id"]
+    assert len(rig.queue.list(["p"], "pending")) == 1
 
 
 def test_an_expired_waiting_request_is_not_reused(rig):
@@ -300,7 +318,8 @@ def test_a_request_queues_even_when_the_project_outbox_is_auto(rig):
     rig.projects["p"]["outbox"] = "auto"
     tid = rig.vault_entry()
     out = rig.ask(tid)
-    assert out["pending"] is True and rig.in_trash(tid)
+    assert out["pending"] is True
+    assert rig.in_trash(tid)
 
 
 def test_the_request_is_rate_limited_and_audited(rig, monkeypatch):
@@ -321,7 +340,9 @@ def test_a_refused_request_audits_fixed_text_without_content(rig):
     with pytest.raises(ValueError):
         rig.ask(tid)
     detail = audit_rows(rig, "trash_purge")[0]["detail"]
-    assert detail.startswith("too early") and MARK not in detail and str(rig.tmp) not in detail
+    assert detail.startswith("too early")
+    assert MARK not in detail
+    assert str(rig.tmp) not in detail
 
 
 # =================================================================== human-only approval
@@ -331,9 +352,12 @@ def test_approval_over_mcp_is_refused_and_the_action_stays_pending(rig):
     action = rig.ask(tid)["action_id"]
     with pytest.raises(PermissionError, match="approval_web_only"):
         server.outbox_approve(action, ctx=None)
-    assert rig.queue.get(action)["status"] == "pending" and rig.in_trash(tid) and rig.row(tid)["status"] == "active"
+    assert rig.queue.get(action)["status"] == "pending"
+    assert rig.in_trash(tid)
+    assert rig.row(tid)["status"] == "active"
     refused = [r for r in audit_rows(rig, "outbox_approve") if not r["ok"]]
-    assert refused and "approval_web_only" in refused[0]["detail"]
+    assert refused
+    assert "approval_web_only" in refused[0]["detail"]
 
 
 def test_the_approval_path_used_by_elicitation_is_closed_too(rig):
@@ -341,7 +365,8 @@ def test_the_approval_path_used_by_elicitation_is_closed_too(rig):
     action = rig.ask(tid)["action_id"]
     with pytest.raises(PermissionError, match="approval_web_only"):
         server._approve_action("alice", action)
-    assert rig.in_trash(tid) and rig.queue.get(action)["status"] == "pending"
+    assert rig.in_trash(tid)
+    assert rig.queue.get(action)["status"] == "pending"
 
 
 def test_elicitation_never_shows_a_dialog_for_a_purge(rig, monkeypatch):
@@ -357,13 +382,15 @@ def test_elicitation_never_shows_a_dialog_for_a_purge(rig, monkeypatch):
     class Ctx:
         session = Session()
 
-        async def elicit(self, message, schema):
+        def elicit(self, message, schema):  # not async: it must never be reached, and there is nothing to await
             asked.append(message)
             raise AssertionError("an approval dialog was shown for a purge")
 
     out = asyncio.run(server._maybe_elicit_approval(Ctx(), "alice", result))
-    assert out == result and asked == []
-    assert rig.queue.get(result["action_id"])["status"] == "pending" and rig.in_trash(tid)
+    assert out == result
+    assert asked == []
+    assert rig.queue.get(result["action_id"])["status"] == "pending"
+    assert rig.in_trash(tid)
 
 
 def test_the_trash_purge_tool_does_not_go_through_elicitation():
@@ -385,7 +412,8 @@ def test_reject_over_mcp_still_works_and_deletes_nothing(rig):
     tid = rig.vault_entry()
     action = rig.ask(tid)["action_id"]
     assert server.outbox_reject(action, "nej")["status"] == "rejected"
-    assert rig.queue.get(action)["status"] == "rejected" and rig.in_trash(tid)
+    assert rig.queue.get(action)["status"] == "rejected"
+    assert rig.in_trash(tid)
     assert rig.approve(action).status_code == 409
 
 
@@ -393,15 +421,22 @@ def test_web_approval_by_an_owner_purges_the_vault_entry(rig):
     keep = rig.vault_entry("keep/other.md", age_days=15)
     tid = rig.vault_dir_entry()
     action, resp = rig.request_and_approve(tid)
-    assert resp.status_code == 200 and resp.json()["ok"] is True
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
     assert resp.json()["result"] == {"purged": True, "trash_id": tid, "store": "vault", "kind": "dir", "file_count": 2}
-    assert not rig.in_trash(tid) and rig.in_trash(keep)
+    assert not rig.in_trash(tid)
+    assert rig.in_trash(keep)
     row = rig.row(tid)
-    assert row["status"] == "purged" and row["purged_by"] == "alice" and row["purged_at"] and row["original_path"] == "/d"  # the row is KEPT
+    assert row["status"] == "purged"
+    assert row["purged_by"] == "alice"
+    assert row["purged_at"]
+    assert row["original_path"] == "/d"
     assert rig.queue.get(action)["status"] == "executed"
     assert (rig.vault / ".trash").is_dir()
     executed = audit_rows(rig, "outbox_execute:trash_purge")
-    assert executed and executed[0]["ok"] == 1 and executed[0]["project"] == "p"
+    assert executed
+    assert executed[0]["ok"] == 1
+    assert executed[0]["project"] == "p"
 
 
 def test_purged_by_is_the_approver_not_the_requester(rig):
@@ -409,13 +444,15 @@ def test_purged_by_is_the_approver_not_the_requester(rig):
     action = rig.ask(tid, user="alice")["action_id"]
     assert rig.approve(action, user="olga").status_code == 200
     row = rig.row(tid)
-    assert row["purged_by"] == "olga" and rig.queue.get(action)["memaix_user"] == "alice"
+    assert row["purged_by"] == "olga"
+    assert rig.queue.get(action)["memaix_user"] == "alice"
 
 
 def test_web_approval_by_an_admin_is_allowed(rig):
     tid = rig.vault_entry()
     _action, resp = rig.request_and_approve(tid, approver="root")
-    assert resp.status_code == 200 and rig.row(tid)["purged_by"] == "root"
+    assert resp.status_code == 200
+    assert rig.row(tid)["purged_by"] == "root"
 
 
 @pytest.mark.parametrize("approver", ["carl", "rae", "qowner", "nobody"])
@@ -423,7 +460,9 @@ def test_web_approval_by_anyone_but_an_owner_is_refused(rig, approver):
     tid = rig.vault_entry()
     action = rig.ask(tid)["action_id"]
     assert rig.approve(action, approver).status_code == 403
-    assert rig.in_trash(tid) and rig.queue.get(action)["status"] == "pending" and rig.row(tid)["status"] == "active"
+    assert rig.in_trash(tid)
+    assert rig.queue.get(action)["status"] == "pending"
+    assert rig.row(tid)["status"] == "active"
 
 
 def test_a_double_approval_deletes_once(rig):
@@ -451,8 +490,10 @@ def test_the_board_api_is_the_other_human_path_and_needs_an_owner_cookie_too(rig
     assert rig.in_trash(tid)
     who["name"] = "olga"
     resp = client.post(f"/board/api/outbox/{action}", json={"decision": "approve"})
-    assert resp.status_code == 200 and resp.json()["ok"] is True
-    assert rig.row(tid)["purged_by"] == "olga" and not rig.in_trash(tid)
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert rig.row(tid)["purged_by"] == "olga"
+    assert not rig.in_trash(tid)
 
 
 def test_the_web_session_is_a_signed_cookie_never_a_bearer_token():
@@ -463,7 +504,9 @@ def test_the_web_session_is_a_signed_cookie_never_a_bearer_token():
     from memaix_gateway.board import routes as board
 
     source = _inspect.getsource(board._check_cookie)
-    assert "cookie" in source.lower() and "authorization" not in source.lower() and "bearer" not in source.lower()
+    assert "cookie" in source.lower()
+    assert "authorization" not in source.lower()
+    assert "bearer" not in source.lower()
     assert "_check_cookie" in _inspect.getsource(web_routes_mod._require_user)
 
 
@@ -472,7 +515,8 @@ def test_web_reject_never_deletes(rig):
     action = rig.ask(tid)["action_id"]
     rig.web_user["name"] = "alice"
     assert rig.client.post(f"/app/api/outbox/{action}/reject", json={"reason": "nej"}).json()["status"] == "rejected"
-    assert rig.in_trash(tid) and rig.row(tid)["status"] == "active"
+    assert rig.in_trash(tid)
+    assert rig.row(tid)["status"] == "active"
 
 
 def test_the_web_list_shows_the_purge_preview_to_an_owner_only(rig):
@@ -481,8 +525,10 @@ def test_the_web_list_shows_the_purge_preview_to_an_owner_only(rig):
     rig.web_user["name"] = "olga"
     listed = rig.client.get("/app/api/outbox").json()
     assert [a["id"] for a in listed] == [action]
-    assert listed[0]["tool"] == "trash_purge" and "Detta tar bort objektet permanent" in listed[0]["preview"]
-    assert "/docs/a.md" in listed[0]["preview"] and MARK not in json.dumps(listed)
+    assert listed[0]["tool"] == "trash_purge"
+    assert "Detta tar bort objektet permanent" in listed[0]["preview"]
+    assert "/docs/a.md" in listed[0]["preview"]
+    assert MARK not in json.dumps(listed)
     for name in ("carl", "rae"):
         rig.web_user["name"] = name
         assert rig.client.get("/app/api/outbox").json() == []
@@ -493,7 +539,8 @@ def test_the_outbox_page_renders_the_preview_as_text_not_html():
     from pathlib import Path
 
     js = (Path(server.__file__).parent / "web/static/outbox.js").read_text()
-    assert "pre.textContent = action.preview" in js and "prev.textContent = action.preview" in js
+    assert "pre.textContent = action.preview" in js
+    assert "prev.textContent = action.preview" in js
     assert "innerHTML" not in js
 
 
@@ -505,8 +552,11 @@ def test_an_unapproved_request_expires_after_24_hours(rig):
     with sqlite3.connect(rig.queue._path) as conn:
         conn.execute("UPDATE pending_actions SET expires_at=?", ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),))
     resp = rig.approve(action)
-    assert resp.json()["ok"] is False and "expired" in resp.json()["result"]["error"]
-    assert rig.in_trash(tid) and rig.row(tid)["status"] == "active" and rig.queue.get(action)["status"] == "failed"
+    assert resp.json()["ok"] is False
+    assert "expired" in resp.json()["result"]["error"]
+    assert rig.in_trash(tid)
+    assert rig.row(tid)["status"] == "active"
+    assert rig.queue.get(action)["status"] == "failed"
 
 
 @pytest.mark.parametrize("expires", [None, "", "not a date", "2026-01-01T00:00:00"])
@@ -527,7 +577,8 @@ def test_the_executor_needs_a_real_owner_approver(rig, approver):
         tp.execute_trash_purge(
             rig.acl, "p", tid, approved_by=approver, expires_at=future, trash=rig.trash, vault_root=lambda: rig.vault, nc_files=lambda: rig.ad,
         )
-    assert rig.in_trash(tid) and rig.row(tid)["status"] == "active"
+    assert rig.in_trash(tid)
+    assert rig.row(tid)["status"] == "active"
 
 
 def test_the_server_executor_refuses_to_run_unconfirmed():
@@ -563,7 +614,8 @@ def test_state_changes_between_request_and_approval_are_caught(rig):
     action = rig.ask(tid)["action_id"]
     vt.trash_restore(rig.acl, "alice", "p", tid, None, _trash=rig.trash, _nc_files=lambda: pytest.fail("nc"))
     resp = rig.approve(action)
-    assert resp.json()["ok"] is False and resp.json()["result"]["error"] == "no such trash entry"
+    assert resp.json()["ok"] is False
+    assert resp.json()["result"]["error"] == "no such trash entry"
     assert (rig.vault / "docs/a.md").read_text() == MARK  # restored and untouched
 
 
@@ -572,8 +624,10 @@ def test_the_age_is_checked_again_at_approval(rig):
     action = rig.ask(tid)["action_id"]
     rig.set_row(tid, deleted_at=trash_store._iso(UTC_NOW()), purge_after=trash_store._iso(UTC_NOW()))
     resp = rig.approve(action)
-    assert resp.json()["ok"] is False and "too early" in resp.json()["result"]["error"]
-    assert rig.in_trash(tid) and rig.row(tid)["status"] == "active"
+    assert resp.json()["ok"] is False
+    assert "too early" in resp.json()["result"]["error"]
+    assert rig.in_trash(tid)
+    assert rig.row(tid)["status"] == "active"
 
 
 GOOD_STAMP = "20260101T120000Z"
@@ -616,7 +670,9 @@ def test_a_manipulated_record_is_refused_before_anything_is_deleted(rig, mutate,
     resp = rig.approve(action)
     assert resp.json()["ok"] is False
     assert resp.json()["result"]["error"] in ("the trash record is inconsistent; nothing was deleted", "no such trash entry")
-    assert rig.vault_files() == before_files and rig.nc.files == before_nc and rig.row(tid)["status"] == "active"
+    assert rig.vault_files() == before_files
+    assert rig.nc.files == before_nc
+    assert rig.row(tid)["status"] == "active"
     assert not [c for c in rig.nc.calls if c[0] == "DELETE" and "/ocs/" not in c[1]]
     assert sibling is None or rig.in_trash(sibling)
 
@@ -629,9 +685,12 @@ def test_purge_removes_only_the_entry_folder_and_keeps_the_row(rig):
     (rig.vault / "live.md").write_text("live")
     out = tp.purge_trash_entry(rig.trash, "p", a, purged_by="alice", vault_root=lambda: rig.vault, nc_files=lambda: pytest.fail("nc"))
     assert out == {"purged": True, "trash_id": a, "store": "vault", "kind": "file", "file_count": 1}
-    assert not rig.in_trash(a) and rig.in_trash(b) and (rig.vault / "live.md").read_text() == "live"
+    assert not rig.in_trash(a)
+    assert rig.in_trash(b)
+    assert (rig.vault / "live.md").read_text() == "live"
     assert (rig.vault / ".trash").is_dir()
-    assert rig.row(a)["status"] == "purged" and rig.row(b)["status"] == "active"
+    assert rig.row(a)["status"] == "purged"
+    assert rig.row(b)["status"] == "active"
 
 
 def test_symlinks_inside_a_trashed_folder_are_removed_and_their_targets_survive(rig):
@@ -647,8 +706,10 @@ def test_symlinks_inside_a_trashed_folder_are_removed_and_their_targets_survive(
     os.symlink(state, unique / "to-state")
     os.symlink(rig.vault / ".trash", unique / "to-trash")
     _action, resp = rig.request_and_approve(tid)
-    assert resp.json()["ok"] is True and not rig.in_trash(tid)
-    assert (outside / "precious.md").read_text() == "precious" and (state / "m.md").read_text() == "state"
+    assert resp.json()["ok"] is True
+    assert not rig.in_trash(tid)
+    assert (outside / "precious.md").read_text() == "precious"
+    assert (state / "m.md").read_text() == "state"
     assert (rig.vault / ".trash").is_dir()
 
 
@@ -663,8 +724,10 @@ def test_an_entry_folder_that_became_a_symlink_is_refused(rig):
     os.symlink(outside, entry)
     action = rig.ask(tid)["action_id"]
     resp = rig.approve(action)
-    assert resp.json()["ok"] is False and "symbolic link" in resp.json()["result"]["error"]
-    assert (outside / "precious.md").read_text() == "precious" and os.path.islink(entry)
+    assert resp.json()["ok"] is False
+    assert "symbolic link" in resp.json()["result"]["error"]
+    assert (outside / "precious.md").read_text() == "precious"
+    assert os.path.islink(entry)
     assert rig.row(tid)["status"] == "active"  # nothing was deleted: back to active, not "incomplete"
 
 
@@ -673,8 +736,10 @@ def test_a_folder_over_the_cap_is_too_large_and_nothing_is_deleted(rig, monkeypa
     monkeypatch.setattr(vp, "MAX_ENTRIES", 5)
     action = rig.ask(tid)["action_id"]
     resp = rig.approve(action)
-    assert resp.json()["ok"] is False and resp.json()["result"]["error"].startswith("too_large")
-    assert len([p for p in rig.vault_files() if p.startswith(".trash/")]) == 6 and rig.row(tid)["status"] == "active"
+    assert resp.json()["ok"] is False
+    assert resp.json()["result"]["error"].startswith("too_large")
+    assert len([p for p in rig.vault_files() if p.startswith(".trash/")]) == 6
+    assert rig.row(tid)["status"] == "active"
 
 
 def test_a_failure_half_way_makes_the_entry_incomplete_and_unrestorable_and_a_new_purge_finishes_it(rig, monkeypatch):
@@ -692,7 +757,10 @@ def test_a_failure_half_way_makes_the_entry_incomplete_and_unrestorable_and_a_ne
     action = rig.ask(tid)["action_id"]
     resp = rig.approve(action)
     error = resp.json()["result"]["error"]
-    assert resp.json()["ok"] is False and "half way" in error and MARK not in error and str(rig.tmp) not in error
+    assert resp.json()["ok"] is False
+    assert "half way" in error
+    assert MARK not in error
+    assert str(rig.tmp) not in error
     assert rig.row(tid)["status"] == "purge_incomplete"
     left = [p for p in rig.vault_files() if p.startswith(".trash/")]
     assert 0 < len(left) < 4
@@ -706,13 +774,16 @@ def test_a_failure_half_way_makes_the_entry_incomplete_and_unrestorable_and_a_ne
     # a new purge request is allowed and completes it
     monkeypatch.setattr(os, "unlink", real)
     _again, resp = rig.request_and_approve(tid)
-    assert resp.json()["ok"] is True and rig.row(tid)["status"] == "purged" and not rig.in_trash(tid)
+    assert resp.json()["ok"] is True
+    assert rig.row(tid)["status"] == "purged"
+    assert not rig.in_trash(tid)
 
 
 def test_a_crashed_purge_is_purgeable_again_after_five_minutes_but_never_restorable(rig):
     tid = rig.vault_entry()
     claimed = rig.trash.claim_purge("p", tid, UTC_NOW())  # the process died right after the claim
-    assert claimed is not None and rig.row(tid)["status"] == "purging"
+    assert claimed is not None
+    assert rig.row(tid)["status"] == "purging"
     with pytest.raises(ValueError, match="no such trash entry"):  # a fresh claim: someone may be deleting right now
         rig.ask(tid)
     for age in (0, 400):
@@ -721,7 +792,8 @@ def test_a_crashed_purge_is_purgeable_again_after_five_minutes_but_never_restora
             vt.trash_restore(rig.acl, "alice", "p", tid, None, _trash=rig.trash, _nc_files=lambda: pytest.fail("nc"))
     assert [r["status"] for r in nt.trash_list(rig.acl, "alice", "p", _trash=rig.trash)] == ["purge_incomplete"]
     _action, resp = rig.request_and_approve(tid)
-    assert resp.json()["ok"] is True and rig.row(tid)["status"] == "purged"
+    assert resp.json()["ok"] is True
+    assert rig.row(tid)["status"] == "purged"
 
 
 def test_an_interrupt_during_the_deletion_leaves_the_entry_incomplete(rig, monkeypatch):
@@ -745,7 +817,8 @@ def test_an_unexpected_error_is_logged_and_the_client_gets_fixed_text(rig, monke
     monkeypatch.setattr(vp, "purge_entry", bug)
     with pytest.raises(ValueError) as raised:
         tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: rig.vault, nc_files=lambda: None)
-    assert MARK not in str(raised.value) and "half way" in str(raised.value)
+    assert MARK not in str(raised.value)
+    assert "half way" in str(raised.value)
     assert rig.row(tid)["status"] == "purge_incomplete"
 
 
@@ -753,7 +826,8 @@ def test_a_missing_vault_is_nothing_deleted_and_active_again(rig):
     tid = rig.vault_entry()
     with pytest.raises(ValueError, match="the vault is not available"):
         tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: rig.tmp / "gone", nc_files=lambda: None)
-    assert rig.row(tid)["status"] == "active" and rig.in_trash(tid)
+    assert rig.row(tid)["status"] == "active"
+    assert rig.in_trash(tid)
 
 
 def test_an_entry_that_is_already_gone_is_recorded_as_purged(rig):
@@ -824,15 +898,18 @@ def test_two_purges_at_once_delete_once(rig, monkeypatch):
 
     threads = [threading.Thread(target=run) for _ in range(2)]
     threads[0].start()
-    while not calls:
-        pass
+    deadline = time.monotonic() + 5
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert calls, "the first purge never started"
     threads[1].start()
     threads[1].join(timeout=5)
     gate.set()
     threads[0].join(timeout=5)
     assert len(calls) == 1
     assert sorted(map(str, results), key=len)[0].startswith("the entry is being processed") or "no such trash entry" in str(results)
-    assert sum(isinstance(r, dict) for r in results) == 1 and rig.row(tid)["status"] == "purged"
+    assert sum(isinstance(r, dict) for r in results) == 1
+    assert rig.row(tid)["status"] == "purged"
 
 
 # =================================================================== the deletion: Nextcloud
@@ -846,14 +923,17 @@ def test_nextcloud_purge_sends_one_delete_on_the_entry_folder_only(rig):
     other = rig.nc_entry("docs/b.md")
     tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: pytest.fail("vault"), nc_files=lambda: rig.ad)
     assert [c[1] for c in delete_calls(rig)] == [BASE + ".trash/" + rig.unique_dir(tid)]
-    assert rig.row(tid)["status"] == "purged" and rig.row(other)["status"] == "active"
-    assert any(k.startswith(".trash/" + rig.unique_dir(other)) for k in rig.nc.files) and rig.nc.files["keep/live.md"] == b"live"
+    assert rig.row(tid)["status"] == "purged"
+    assert rig.row(other)["status"] == "active"
+    assert any(k.startswith(".trash/" + rig.unique_dir(other)) for k in rig.nc.files)
+    assert rig.nc.files["keep/live.md"] == b"live"
 
 
 def test_nextcloud_purge_through_the_web_approval(rig):
     tid = rig.nc_entry("docs/z.md", kind="dir")
     _action, resp = rig.request_and_approve(tid)
-    assert resp.json()["ok"] is True and resp.json()["result"]["store"] == "nextcloud"
+    assert resp.json()["ok"] is True
+    assert resp.json()["result"]["store"] == "nextcloud"
     assert not any(k.startswith(".trash/" + rig.unique_dir(tid)) for k in rig.nc.files)
     assert rig.row(tid)["purged_by"] == "alice"
 
@@ -868,7 +948,9 @@ def test_a_refused_nextcloud_delete(rig, kind, status, expect):
     with pytest.raises(ValueError) as raised:
         tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: None, nc_files=lambda: rig.ad)
     assert rig.row(tid)["status"] == expect
-    assert "http" not in str(raised.value).lower() and "remote.php" not in str(raised.value) and "500" not in str(raised.value)
+    assert "http" not in str(raised.value).lower()
+    assert "remote.php" not in str(raised.value)
+    assert "500" not in str(raised.value)
 
 
 def test_a_nextcloud_timeout_is_incomplete_unless_the_content_turns_out_to_be_gone(rig):
@@ -899,7 +981,8 @@ def test_a_nextcloud_backend_that_cannot_be_built_leaves_the_entry_active(rig):
 
     with pytest.raises(ValueError) as raised:
         tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: None, nc_files=broken)
-    assert str(raised.value) == "the purge failed; nothing was deleted" and rig.row(tid)["status"] == "active"
+    assert str(raised.value) == "the purge failed; nothing was deleted"
+    assert rig.row(tid)["status"] == "active"
     with pytest.raises(ValueError, match="cannot purge"):
         tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: None, nc_files=lambda: object())
     assert rig.row(tid)["status"] == "active"
@@ -926,8 +1009,10 @@ def test_trash_list_shows_purge_eligible_and_purge_after(rig):
     young = rig.vault_entry("y.md", age_days=3)
     old = rig.vault_entry("o.md", age_days=15)
     shown = {r["trash_id"]: r for r in nt.trash_list(rig.acl, "carl", "p", _trash=rig.trash)}
-    assert shown[young]["purge_eligible"] is False and shown[old]["purge_eligible"] is True
-    assert shown[old]["purge_after"] and "trash_path" not in shown[old]
+    assert shown[young]["purge_eligible"] is False
+    assert shown[old]["purge_eligible"] is True
+    assert shown[old]["purge_after"]
+    assert "trash_path" not in shown[old]
 
 
 def test_purged_entries_are_hidden_unless_the_owner_asks(rig):
@@ -956,7 +1041,8 @@ def test_purge_is_not_recorded_in_the_timeline_and_cannot_be_undone(rig):
     assert "trash_purge" not in TOOL_HANDLERS
     from memaix_gateway.timeline import undo
 
-    assert "trash_purge" not in vars(undo).get("_ROLES", {}) and "trash_purge" not in inspect.getsource(undo)
+    assert "trash_purge" not in vars(undo).get("_ROLES", {})
+    assert "trash_purge" not in inspect.getsource(undo)
     recorded = []
     original = server._maybe_record_timeline
 
@@ -970,7 +1056,8 @@ def test_purge_is_not_recorded_in_the_timeline_and_cannot_be_undone(rig):
         _action, resp = rig.request_and_approve(tid)
     finally:
         server._maybe_record_timeline = original
-    assert resp.json()["ok"] is True and "trash_purge" in recorded
+    assert resp.json()["ok"] is True
+    assert "trash_purge" in recorded
     rows = server._get_timeline().list(["p"], 50)
     assert [r for r in rows if "purge" in str(r.get("tool", ""))] == []
     assert not any(r.get("reversible") for r in rows if r.get("tool") == "trash_purge")
@@ -995,5 +1082,30 @@ def test_nothing_leaks_into_audit_outbox_or_answers(rig, monkeypatch, caplog):
     assert MARK not in blob
     for needle in (str(rig.tmp), "/srv/", "Errno", "https://"):
         assert needle not in blob
-    assert MARK not in resp.json()["result"]["error"] and MARK not in json.dumps(rig.queue.get(action)["result"])
+    assert MARK not in resp.json()["result"]["error"]
+    assert MARK not in json.dumps(rig.queue.get(action)["result"])
     assert MARK not in " ".join(r.getMessage() for r in caplog.records)
+
+
+def test_a_redirect_on_a_folder_purge_is_nothing_deleted_not_incomplete(rig):
+    tid = rig.nc_entry(kind="dir")
+    rig.nc.delete_status = 307
+    with pytest.raises(ValueError, match="nothing was deleted"):
+        tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: None, nc_files=lambda: rig.ad)
+    assert rig.row(tid)["status"] == "active"
+    assert len([c for c in rig.nc.calls if c[0] == "DELETE" and "/ocs/" not in c[1]]) == 1
+
+
+def test_undoing_the_original_delete_after_a_purge_fails(rig):
+    """timeline_undo of the files_delete would call trash_restore: after a purge the entry is gone for good."""
+    from memaix_gateway.timeline.inverse import TOOL_HANDLERS as handlers
+
+    tid = rig.vault_entry()
+    _summary, inverse = handlers["files_delete"]
+    undo = inverse((), {}, {"deleted": True, "trash_id": tid, "original_path": "/docs/a.md"})
+    assert undo == {"tool": "trash_restore", "args": {"trash_id": tid}}
+    _action, resp = rig.request_and_approve(tid)
+    assert resp.json()["ok"] is True
+    with pytest.raises(ValueError, match="no such trash entry"):
+        server._undo_trash_restore(rig.acl, "alice", "p", **undo["args"])
+    assert not (rig.vault / "docs/a.md").exists()

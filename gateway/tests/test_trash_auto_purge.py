@@ -51,7 +51,9 @@ def age_hours(rig_, tid, hours):
 def test_it_is_off_by_default(rig):
     tid = rig.vault_entry(age_days=400)
     assert run(rig) == 0
-    assert rig.in_trash(tid) and rig.row(tid)["status"] == "active" and audit_rows(rig, "trash_purge") == []
+    assert rig.in_trash(tid)
+    assert rig.row(tid)["status"] == "active"
+    assert audit_rows(rig, "trash_purge") == []
 
 
 @pytest.mark.parametrize("value", [False, None, "true", "True", "yes", "on", 1, 1.0, "1", [True], {"a": 1}, [], "", 0])
@@ -59,14 +61,16 @@ def test_anything_but_a_real_true_is_off(rig, value):
     flag(rig, value)
     tid = rig.vault_entry(age_days=400)
     assert tp.auto_purge_enabled(rig.acl, "p") is False
-    assert run(rig) == 0 and rig.in_trash(tid)
+    assert run(rig) == 0
+    assert rig.in_trash(tid)
 
 
 def test_a_real_true_switches_it_on(rig):
     flag(rig, True)
     assert tp.auto_purge_enabled(rig.acl, "p") is True
     tid = rig.vault_entry(age_days=400)
-    assert run(rig) == 1 and not rig.in_trash(tid)
+    assert run(rig) == 1
+    assert not rig.in_trash(tid)
 
 
 def test_a_flag_of_the_wrong_type_is_logged_at_start_and_stays_off(rig, caplog):
@@ -77,7 +81,8 @@ def test_a_flag_of_the_wrong_type_is_logged_at_start_and_stays_off(rig, caplog):
     assert any("trash_auto_purge" in r.getMessage() and "OFF" in r.getMessage() and " p " in r.getMessage() for r in caplog.records)
     caplog.clear()
     flag(rig, True)
-    assert tp.warn_about_bad_flags(rig.acl) == [] and not caplog.records  # true, false and missing are fine
+    assert tp.warn_about_bad_flags(rig.acl) == []
+    assert not caplog.records
 
 
 def test_it_waits_14_days_plus_24_hours(rig):
@@ -90,7 +95,9 @@ def test_it_waits_14_days_plus_24_hours(rig):
     age_hours(rig, edge, 14 * 24 + 24)  # due for exactly 24 h
     age_hours(rig, late, 14 * 24 + 25)
     assert run(rig, now) == 2
-    assert rig.in_trash(early) and not rig.in_trash(edge) and not rig.in_trash(late)
+    assert rig.in_trash(early)
+    assert not rig.in_trash(edge)
+    assert not rig.in_trash(late)
     assert rig.row(early)["status"] == "active"
 
 
@@ -98,7 +105,8 @@ def test_a_shortened_purge_after_is_not_trusted_by_auto_purge_either(rig):
     flag(rig, True)
     tid = rig.vault_entry(age_days=5)
     rig.set_row(tid, purge_after=trash_store._iso(UTC_NOW() - 30 * 24 * HOUR))
-    assert run(rig) == 0 and rig.in_trash(tid)
+    assert run(rig) == 0
+    assert rig.in_trash(tid)
 
 
 def test_it_purges_at_most_50_per_run(rig):
@@ -124,7 +132,8 @@ def test_a_project_without_the_flag_is_not_touched(rig):
     other = rig.vault_entry("o.md", user="alice", project="q")
     mine = rig.vault_entry("m.md")
     assert run(rig) == 1
-    assert rig.row(other)["status"] == "active" and (rig.tmp / "w" / ".trash" / rig.unique_dir(other)).exists()
+    assert rig.row(other)["status"] == "active"
+    assert (rig.tmp / "w" / ".trash" / rig.unique_dir(other)).exists()
     assert rig.row(mine)["status"] == "purged"
 
 
@@ -144,7 +153,8 @@ def test_a_purge_that_raises_does_not_stop_the_run(rig, monkeypatch):
     assert run(rig) == 2
     assert [rig.row(t)["status"] for t in (first, second, third)] == ["purge_incomplete", "purged", "purged"]
     rows = audit_rows(rig, "trash_purge")
-    assert sorted(r["ok"] for r in rows) == [False, True, True] and all(r["user"] == "system:auto-purge" for r in rows)
+    assert sorted(r["ok"] for r in rows) == [False, True, True]
+    assert all(r["user"] == "system:auto-purge" for r in rows)
     assert all(MARK not in r["detail"] and "/srv" not in r["detail"] for r in rows)
 
 
@@ -171,7 +181,8 @@ def test_purged_by_audit_and_the_row(rig):
     tid = rig.vault_entry()
     run(rig)
     row = rig.row(tid)
-    assert (row["status"], row["purged_by"]) == ("purged", "system:auto-purge") and row["purged_at"]
+    assert (row["status"], row["purged_by"]) == ("purged", "system:auto-purge")
+    assert row["purged_at"]
     audited = audit_rows(rig, "trash_purge")
     assert [(r["user"], r["project"], r["ok"], r["detail"]) for r in audited] == [("system:auto-purge", "p", True, "")]
 
@@ -198,7 +209,8 @@ def test_it_re_validates_like_a_manual_purge(rig):
     flag(rig, True)
     tid = rig.vault_entry(age_days=40)
     rig.set_row(tid, trash_path=".trash/../../x")
-    assert run(rig) == 0 and rig.row(tid)["status"] == "active"
+    assert run(rig) == 0
+    assert rig.row(tid)["status"] == "active"
     assert [r["detail"] for r in audit_rows(rig, "trash_purge")] == ["the trash record is inconsistent; nothing was deleted"]
 
 
@@ -261,14 +273,16 @@ def test_the_loop_purges_and_warns_once(rig, caplog):
         task.cancel()
 
     asyncio.run(go())
-    assert rig.row(tid)["status"] == "purged" and rig.row(other)["status"] == "active"
+    assert rig.row(tid)["status"] == "purged"
+    assert rig.row(other)["status"] == "active"
     assert len([r for r in caplog.records if "trash_auto_purge" in r.getMessage()]) == 1
 
 
 def test_the_loop_is_installed_and_every_hour(rig):
     assert ("trash", "auto_purge_enabled", server_http._trash_auto_purge_loop) in server_http._BACKGROUND_LOOPS
     assert tp.DEFAULT_TICK_SECONDS == 3600
-    assert tp.AUTO_MARGIN == timedelta(hours=24) and tp.SYSTEM_PURGER == "system:auto-purge"
+    assert tp.AUTO_MARGIN == timedelta(hours=24)
+    assert tp.SYSTEM_PURGER == "system:auto-purge"
 
 
 def test_the_loop_factory_builds_a_coroutine(rig, monkeypatch):
@@ -282,4 +296,5 @@ def test_the_example_config_documents_the_flag():
     from pathlib import Path
 
     text = (Path(__file__).resolve().parents[2] / "config" / "acl.example.yaml").read_text()
-    assert "#   trash_auto_purge: true" in text and "AV om raden saknas" in text
+    assert "#   trash_auto_purge: true" in text
+    assert "AV om raden saknas" in text

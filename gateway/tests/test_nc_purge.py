@@ -25,6 +25,7 @@ class _PurgeNc(_Nc):
         super().__init__()
         self.delete_status: int | None = None
         self.delete_raises: Exception | None = None
+        self.delete_kwargs: list[dict] = []
 
     def request(self, method, url, **kw):
         if method != "DELETE" or "/ocs/" in url:
@@ -32,6 +33,7 @@ class _PurgeNc(_Nc):
         from urllib.parse import unquote
 
         self.calls.append((method, url, kw.get("headers", {})))
+        self.delete_kwargs.append(kw)
         rel = unquote(url[len(self.base):]).rstrip("/")
         if self.delete_raises is not None:
             raise self.delete_raises
@@ -68,7 +70,9 @@ def test_purge_deletes_exactly_the_entry_folder(ad, nc):
     assert ad.purge_trash(UNIQUE) is True
     assert deletes(nc) == [("DELETE", BASE + UNIQUE)]
     assert not any(k.startswith(UNIQUE) for k in [*nc.files, *nc.dirs])
-    assert nc.files[f"{OTHER}/keep.md"] == b"keep" and nc.files["docs/live.md"] == b"live" and ".trash" in nc.dirs
+    assert nc.files[f"{OTHER}/keep.md"] == b"keep"
+    assert nc.files["docs/live.md"] == b"live"
+    assert ".trash" in nc.dirs
 
 
 def test_an_entry_that_is_already_gone_is_false(ad, nc):
@@ -112,7 +116,8 @@ def test_http_failures_are_fixed_text_and_typed(ad, nc, code, exc):
     nc.delete_status = code
     with pytest.raises(exc) as raised:
         ad.purge_trash(UNIQUE)
-    assert "remote.php" not in str(raised.value) and "0123456789abcdef" not in str(raised.value)
+    assert "remote.php" not in str(raised.value)
+    assert "0123456789abcdef" not in str(raised.value)
 
 
 @pytest.mark.parametrize("boom", [OSError("connection reset https://h/remote.php/dav/files/u/.trash/x"), TimeoutError("timed out https://h/remote.php/dav/")])
@@ -121,6 +126,16 @@ def test_a_transport_failure_is_fixed_text_without_the_url(ad, nc, boom):
     with pytest.raises(TransportError) as raised:
         ad.purge_trash(UNIQUE)
     assert str(raised.value) == "storage request failed"
+
+
+@pytest.mark.parametrize("code", [301, 302, 307, 308])
+def test_a_redirect_is_never_followed_and_is_a_definite_refusal(ad, nc, code):
+    nc.delete_status = code
+    with pytest.raises(fw.Redirected, match="redirected the request") as raised:
+        ad.purge_trash(UNIQUE)
+    assert "remote.php" not in str(raised.value)
+    assert len(deletes(nc)) == 1  # one request, no second DELETE at another URL
+    assert nc.delete_kwargs[-1]["allow_redirects"] is False
 
 
 def test_the_two_204_like_answers_count_as_deleted(ad, nc):
@@ -149,7 +164,8 @@ def test_no_other_http_delete_exists_in_the_adapter():
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "WebDavFilesAdapter")
     methods = {n.name for n in cls.body if isinstance(n, ast.FunctionDef)}
     assert not [m for m in methods if re.search(r"delete|remove|rmdir|unlink|purge", m) and m not in ("delete_share", "purge_trash")]
-    assert not hasattr(WebDavFilesAdapter, "delete") and not hasattr(WebDavFilesAdapter, "delete_file")
+    assert not hasattr(WebDavFilesAdapter, "delete")
+    assert not hasattr(WebDavFilesAdapter, "delete_file")
 
 
 def test_purge_trash_is_the_only_method_that_sends_a_dav_delete():

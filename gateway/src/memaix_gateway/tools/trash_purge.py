@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..acl import AccessDenied, Acl
-from ..connectors.adapters.files_webdav import TransportError
+from ..connectors.adapters.files_webdav import Redirected, TransportError
 from ..trash_store import PURGE_MIN_DAYS, TrashStore
 from . import nc_trash as nt
 from . import vault_purge
@@ -55,7 +55,7 @@ SYSTEM_PURGER = "system:auto-purge"
 AUTO_FLAG = "trash_auto_purge"
 
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
-_TRASH_PATH_RE = re.compile(r"\.trash/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{16})/(.+)", re.DOTALL)
+_TRASH_PATH_RE = re.compile(r"\.trash/(\d{8}T\d{6}Z-[0-9a-f]{16})/(.+)", re.DOTALL | re.ASCII)  # ASCII: \d is [0-9]
 _STAMP_LEN = 16  # YYYYMMDDTHHMMSSZ
 
 WARNING = "Detta tar bort objektet permanent"
@@ -220,9 +220,9 @@ def _nc_backend(nc_files: Callable[[], object]):
 
 
 def _delete_may_have_happened(exc: Exception, rec: dict) -> bool:
-    """After a failed DELETE: False when nothing can have been removed (refused before any request, or an HTTP refusal
-    of a single FILE, which is atomic); True otherwise (no answer, or a refused FOLDER delete that may have been partial)."""
-    if isinstance(exc, ValueError):
+    """After a failed DELETE: False when nothing can have been removed (refused before any request, a redirect that was
+    not followed, or an HTTP refusal of a single FILE, which is atomic); True otherwise (no answer, or a refused FOLDER delete that may have been partial)."""
+    if isinstance(exc, (ValueError, Redirected)):
         return False
     if isinstance(exc, (TransportError, OSError)):
         return True

@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 MAX_ENTRIES = MAX_TREE_ENTRIES
 MAX_DEPTH = MAX_TREE_DEPTH
-UNIQUE_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}")
+UNIQUE_RE = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{16}", re.ASCII)  # re.ASCII: \d is [0-9], never a unicode digit
 
 _MSG_PLATFORM = "this platform cannot purge files safely (no directory file descriptors)"
 _MSG_NO_VAULT = "the vault is not available"

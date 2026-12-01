@@ -78,7 +78,8 @@ def test_migration_adds_columns_to_an_old_database_and_keeps_every_row(tmp_path)
     with sqlite3.connect(path) as conn:
         cols = [r[1] for r in conn.execute("PRAGMA table_info(trash)")]
         rows = conn.execute("SELECT id, status, restored_by, purged_at, purged_by FROM trash ORDER BY id").fetchall()
-    assert cols.count("purged_at") == 1 and cols.count("purged_by") == 1
+    assert cols.count("purged_at") == 1
+    assert cols.count("purged_by") == 1
     assert rows == [("aaaaaaaaaaaaaaaa", "active", None, None, None), ("bbbbbbbbbbbbbbbb", "restored", "c", None, None)]
     migrated = TrashStore(path)
     assert [r["trash_id"] for r in migrated.list_active("p", 10, 0)] == ["aaaaaaaaaaaaaaaa"]  # the old row works
@@ -173,7 +174,8 @@ def test_stale_purging_claim(store):
     add(store)
     store.claim_purge("p", H16, T0 + 14 * DAY)
     later = T0 + 14 * DAY + timedelta(hours=1)  # the claim (T0 + 14 d) is far older than 5 minutes
-    assert store.get_active("p", H16) is None and store.claim_restore("p", H16) is False
+    assert store.get_active("p", H16) is None
+    assert store.claim_restore("p", H16) is False
     assert store.get_for_purge("p", H16, later) is not None
     assert [r["status"] for r in store.list_active("p", 10, 0, include_incomplete=True)] == ["purge_incomplete"]
     assert store.claim_purge("p", H16, later) == ("purging", ts._iso(later))
@@ -196,10 +198,16 @@ def test_finish_purge_keeps_the_row_and_records_who(store):
     assert store.finish_purge("p", H16, stamp, "alice") is True
     with sqlite3.connect(store._path) as conn:
         row = conn.execute("SELECT status, purged_by, purged_at, original_path, trash_path FROM trash").fetchone()
-    assert row[0] == "purged" and row[1] == "alice" and row[2] and row[3] == "/a.md" and row[4].startswith(".trash/")
+    assert row[0] == "purged"
+    assert row[1] == "alice"
+    assert row[2]
+    assert row[3] == "/a.md"
+    assert row[4].startswith(".trash/")
     assert store.list_active("p", 10, 0, include_incomplete=True) == []
     shown = store.list_active("p", 10, 0, include_purged=True)
-    assert shown[0]["status"] == "purged" and shown[0]["purged_by"] == "alice" and shown[0]["purge_eligible"] is False
+    assert shown[0]["status"] == "purged"
+    assert shown[0]["purged_by"] == "alice"
+    assert shown[0]["purge_eligible"] is False
 
 
 def test_finish_with_a_stale_stamp_does_not_overwrite_a_newer_claim(store):

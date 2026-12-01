@@ -281,7 +281,7 @@ gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, i
 - **`.trash/` är reserverat:** en sökvägskomponent som är exakt det normaliserade namnet `.trash`, på VILKET djup som helst, nekas (skiftläge, unicode-former, nollbredd,
   efterföljande punkt/blank, backslash, `..`, `//`) i *adaptern* (`_safe_rel`), så läsning, skrivning, sök, delning,
   uppladdning, rapportgenerering, flytt och radering alla stoppas av samma kod. Rotlistan och sök-/walk-vandringen
-  döljer mappen och sökindexet indexerar den aldrig. Bara `trash_restore` (via adapterns privata trash-metoder) når den.
+  döljer mappen och sökindexet indexerar den aldrig. Bara `trash_restore` och `trash_purge` (via adapterns privata trash-metoder `restore_from_trash`, `stat_trash`, `purge_trash`) når den.
 - **Skyddade sökvägar (en regel Mal antog utifrån specens punkt 4 och 7):** första komponenten `decisions` eller
   `agent`, eller ett filnamn (valfri komponent) som matchar `-approved` eller `-draft-<siffra>`, kräver
   `protected=true`. Gäller både flytt och radering, både källa och mål, och vid mapp-radering även filer inuti.

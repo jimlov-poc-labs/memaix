@@ -46,7 +46,7 @@ grå, `expired` = grå med linje genom, `failed` = röd.
 > implementeras.
 >
 > Godkännanderollen är per verktyg (`_OUTBOX_APPROVAL_ROLE` i `server.py`):
-> `email_send` → `owner`, `calendar_create`/`calendar_update` → `collaborator`,
+> `email_send` → `owner`, `trash_purge` → `owner` (godkänns bara här, aldrig över MCP), `calendar_create`/`calendar_update` → `collaborator`,
 > övrigt → `owner` (default). Client-side är knapp-döljningen bara kosmetik ovanpå
 > det som redan filtrerats bort server-side — rita det listan faktiskt returnerar.
 

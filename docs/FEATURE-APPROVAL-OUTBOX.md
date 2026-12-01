@@ -118,6 +118,7 @@ Gatade verktyg och deras "mottagare" för allowlist-koll:
 |------|--------------------|
 | `email_send` | `to` + `cc` (e-postdomän/adress) |
 | `calendar_create`/`calendar_update` | `attendees` (om några) |
+| `trash_purge` | (ingen mottagare; köas alltid, oavsett `outbox`-läge: verklig radering ur soptunnan, owner, bara i webben) |
 | (framtid) `webhook_call` | mål-URL:s host |
 
 ---
@@ -188,7 +189,7 @@ Nya verktyg i `server.py` (via `_tool_call`, projekt-scope från argument):
 |---------|----------|------|
 | `outbox_list` | `(project: str\|None=None, status: str="pending")` | reader ser sina synliga projekt |
 | `outbox_get` | `(action_id: str)` | som list |
-| `outbox_approve` | `(action_id: str)` | roll som gatade verktyget kräver (t.ex. owner för email_send). **Mejlundantag:** köade `email_send`/`email_forward`/`email_reply` nekas alltid över MCP (`approval_web_only`); de godkänns bara i webben (sessionscookie). Elicitation (`elicit_approval`) gäller inte mejl: de ligger kvar som `pending` oavsett klientens svar |
+| `outbox_approve` | `(action_id: str)` | roll som gatade verktyget kräver (t.ex. owner för email_send). **Mejlundantag:** köade `email_send`/`email_forward`/`email_reply` nekas alltid över MCP (`approval_web_only`); de godkänns bara i webben (sessionscookie). Samma regel gäller `trash_purge` (verklig radering ur soptunnan, owner, 24 h giltighet; se FEATURE-NEXTCLOUD-BACKEND.md "Rensa soptunnan"). Elicitation (`elicit_approval`) gäller inte mejl: de ligger kvar som `pending` oavsett klientens svar |
 | `outbox_reject` | `(action_id: str, reason: str="")` | samma |
 
 `approve` gör: `claim_for_decision(id, 'approved', user)` → om None: returnera

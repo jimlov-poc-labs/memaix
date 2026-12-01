@@ -96,7 +96,7 @@ Vad rollerna får göra (sammanfattning — enforce sker på varje verktygsanrop
 |---|---|
 | `reader` | Läsa: `*_list/read/search`, `pm_variance/utilization/report`, `timeline_list`, `outbox_list/get`. |
 | `collaborator` | Skriva innehåll: `backlog_add/score/comment`, `memory_write/append`, `task_add`, `email_create_draft`, `files_write`, `files_move`, `files_delete`, `trash_restore`, `whatif` … |
-| `owner` | Ändra planer/tillstånd: `backlog_set_status`, `resource_add`, `pm_allocate`, `plan_commit`, `email_send`, `deck_sync`, `notes_sync`, godkänna utkorgen. |
+| `owner` | Ändra planer/tillstånd: `backlog_set_status`, `resource_add`, `pm_allocate`, `plan_commit`, `email_send`, `trash_purge` (begära permanent radering; godkänns bara i webben), `deck_sync`, `notes_sync`, godkänna utkorgen. |
 
 **Minst privilegium:** en extern medarbetare bör ha exakt ett projekt. Verifiera isoleringen efter
 varje ACL-ändring (`make doctor` kontrollerar detta).
