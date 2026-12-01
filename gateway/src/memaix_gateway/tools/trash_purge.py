@@ -210,7 +210,7 @@ def request_purge(
 
 # ------------------------------------------------------------------ the deletion
 
-def _vault_purge(rec: dict, unique: str, vault_root: Callable[[], Path]) -> bool:
+def _vault_purge(unique: str, vault_root: Callable[[], Path]) -> bool:
     """True when the entry was deleted, False when it was already gone."""
     try:
         root = vault_root()
@@ -235,7 +235,8 @@ def _nc_backend(nc_files: Callable[[], object]):
     """The Nextcloud backend, or PurgeFailed (nothing was sent)."""
     try:
         files = nc_files()
-    except Exception:  # noqa: BLE001 - no backend (not linked, credentials): the text may name accounts
+    # No backend (not linked, no credentials): the error text may name accounts, so it is not passed on.
+    except Exception:  # noqa: BLE001
         logger.warning("trash purge: the Nextcloud backend could not be built")
         raise PurgeFailed(_MSG_NOTHING, False) from None
     if not hasattr(files, "purge_trash") or not hasattr(files, "stat_trash"):
@@ -277,10 +278,11 @@ def _nc_purge(rec: dict, unique: str, previous: str, nc_files: Callable[[], obje
 def _delete(rec: dict, unique: str, previous: str, vault_root: Callable[[], Path], nc_files: Callable[[], object]) -> None:
     """Delete the entry's folder in its store; PurgeFailed says whether something may be gone."""
     try:
-        deleted = _vault_purge(rec, unique, vault_root) if rec[_STORE] == STORE_VAULT else _nc_purge(rec, unique, previous, nc_files)
+        deleted = _vault_purge(unique, vault_root) if rec[_STORE] == STORE_VAULT else _nc_purge(rec, unique, previous, nc_files)
     except PurgeFailed:
         raise
-    except Exception:  # noqa: BLE001 - a bug must not leave the claim hanging, and says nothing about paths
+    # A bug must not leave the claim hanging, and the reply says nothing about paths.
+    except Exception:  # noqa: BLE001
         logger.exception("trash purge: unexpected error")
         raise PurgeFailed(_MSG_INCOMPLETE, True) from None
     if not deleted and previous not in _OURS:

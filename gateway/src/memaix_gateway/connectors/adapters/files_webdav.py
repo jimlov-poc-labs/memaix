@@ -181,6 +181,7 @@ MAX_PATH_CHARS = 1024
 # The only path purge_trash deletes: ".trash/<UTC stamp>-<16 hex>" (the entry folder the server built in
 # nc_files_delete). [0-9], not \d: unicode digits must not match.
 # \d with re.ASCII is [0-9]: unicode digits must not match.
+_MSG_INVALID_TRASH_PATH = "invalid trash path"
 _PURGE_PATH_RE = re.compile(r"\.trash/\d{8}T\d{6}Z-[0-9a-f]{16}", re.ASCII)
 
 
@@ -618,7 +619,7 @@ class WebDavFilesAdapter:
         # Exactly ".trash/<stamp-id>/<original path...>": the server builds this
         # string; anything else (other casing, no entry folder) is refused.
         if len(parts) < 3 or parts[0] != TRASH_DIR:
-            raise ValueError("invalid trash path")
+            raise ValueError(_MSG_INVALID_TRASH_PATH)
         return rel
 
     def prepare_trash_move(self, path: str, trash_path: str) -> None:
@@ -659,10 +660,10 @@ class WebDavFilesAdapter:
         copy of what a DELETE removes, depending on Nextcloud's settings; the gateway does not control that.
         Errors are fixed text, and a gateway/proxy timeout is a TransportError: the outcome is uncertain."""
         if not isinstance(trash_path, str) or not _PURGE_PATH_RE.fullmatch(trash_path):
-            raise ValueError("invalid trash path")
+            raise ValueError(_MSG_INVALID_TRASH_PATH)
         rel = _safe_rel(trash_path, allow_trash=True)  # the same validation as every path; the pattern above is the real gate
         if rel != trash_path:
-            raise ValueError("invalid trash path")
+            raise ValueError(_MSG_INVALID_TRASH_PATH)
         # allow_redirects=False: a 301/307/308 must never make requests send this DELETE to another URL.
         code = self._dav("DELETE", rel, timeout=MOVE_TIMEOUT, allow_redirects=False).status_code
         if code in (200, 202, 204):
