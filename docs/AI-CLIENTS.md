@@ -431,6 +431,13 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   efteråt med samma sökväg. Alltid skrivskyddad, alltid utgångsdatum (standard 7 dagar, högst 90),
   bara projektägare. Alla med länken kan läsa innehållet, så skapa en bara när ägaren ber om det,
   använd kortast möjliga giltighetstid och lägg den aldrig i manus, beslutsfiler eller commits.
+- **Flytta och radera:** `nc_files_move(project, from_path, to_path)` flyttar/döper om (nekar om målet finns,
+  `overwrite=true` lägger det gamla målet i soptunnan först). `nc_files_delete(project, path, reason)` raderar
+  aldrig på riktigt: filen hamnar i soptunnan i 14 dagar och dess publika länkar återkallas. En mapp kräver
+  `recursive=true` och `expected_count=<antal filer>`; utan dem får du bara antal och urval. `trash_list` visar
+  soptunnan, `trash_restore(project, trash_id)` återställer. Sökvägar under `decisions/` eller `agent/` och filer
+  som heter `*-approved*` eller `*-draft-N*` kräver `protected=true`; fråga användaren först. `.trash` går inte att
+  nå med andra verktyg.
 - **AI-klienter och länkar:** en länk fungerar i webbläsare och med `curl`. Det är inte säkert att en
   AI-klients webbläsning kan läsa den (Gemini-appen kunde det inte). Det pålitliga är att klienten
   läser filen via MCP (`nc_files_read`) eller att du bifogar filen själv.

@@ -307,6 +307,9 @@ linje, slack och risker. `plan_commit` (owner) fryser baseline för senare `pm_v
 **"Ge Gemini en länk till manuset."**
 `nc_share_link(project, "stories/book-0001/manuscript", expire_days=7, password="…")` → en publik, *skrivskyddad* Nextcloud-länk som slutar gälla (standard 7 dagar, max 90). Endast projektägare. Alla som har länken kan läsa innehållet utan inloggning — behandla URL:en som en hemlighet och använd lösenord för opublicerat material.
 
+**"Flytta eller radera en fil."**
+`nc_files_move(project, "utkast/kap1.md", "granskat/kap1.md")` flyttar (och döper om). `nc_files_delete(project, "gammalt/rapport.md", reason="ersatt av ny version")` raderar inte på riktigt: filen ligger kvar i projektets soptunna i 14 dagar och dess publika delningslänkar slutar gälla direkt. `trash_list(project)` visar soptunnan och `trash_restore(project, trash_id)` tar tillbaka filen. En hel mapp kräver att man anger `recursive=true` och exakt antal filer (`expected_count`), så att inget försvinner av misstag. Ägare återställer allt, medarbetare bara det de själva raderat.
+
 ---
 
 ## 8. Drift
