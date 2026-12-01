@@ -243,13 +243,18 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   sökväg>` i samma konto. `reason` krävs (1-500 tecken). En mapp kräver `recursive=true` *och* `expected_count`
   lika med det verkliga antalet filer; annars returneras `{deleted: false, count, sample (högst 20), needs}` och
   inget händer. Trädet räknas med Depth-1-PROPFIND, tak 10 000 poster och 500 listade mappar (felet börjar med
-  `too_large`; ta mappen i mindre delar); över taket nekas anropet (fail closed). Sökvägen i soptunnan får inte
+  `too_large`; ta mappen i mindre delar; vid en flytt: flytta innehållet i delar eller be en ägare höja taket); över taket nekas anropet (fail closed). Sökvägen i soptunnan får inte
   överstiga 1 024 tecken; kontrolleras *före* delningar återkallas eller något flyttas.
-  Ordning: (1) räkna och validera, (2) återkalla ALLA delningar (OCS: användare 0, grupp 1, länk 3, e-postlänk 4,
-  övriga) på objektet och allt under det, (3) MOVE till `.trash`, (4) lista delningar på den nya platsen igen och
-  återkalla det som finns kvar; går det inte att verifiera eller återkalla flyttas objektet tillbaka och anropet
-  nekas (fail closed), (5) skriv soptunnans post. Misslyckas (5) flyttas objektet tillbaka;
-  misslyckas (3) ligger delningarna kvar återkallade och felet anger hur många. Efter ett fel i MOVE (t.ex. timeout
+  Ordning: (1) räkna och validera; MOVE:ens Destination byggs och kontrolleras och `.trash`-mapparna skapas redan här,
+  före allt som ändrar något, (2) återkalla ALLA delningar (OCS: användare 0, grupp 1, länk 3, e-postlänk 4,
+  övriga) på objektet och allt under det, (2b) skriv soptunnans post som `pending`, (3) MOVE till `.trash`, (4) lista delningar på den nya
+  platsen igen och återkalla det som finns kvar; går det inte att verifiera eller återkalla flyttas objektet tillbaka
+  och anropet nekas (fail closed), (5) gör posten `active`. Misslyckas (5) flyttas objektet tillbaka;
+  misslyckas (3) ligger delningarna kvar återkallade och felet anger hur många. Posten är alltså skriven *före* MOVE:
+  en flytt som servern slutför efter klientens timeout lämnar aldrig ett objekt i `.trash` utan post. `pending`
+  tas bort bara när flytten säkert inte skett (HTTP-svar, källan kvar, målet saknas) eller har flyttats tillbaka;
+  efter ett transportfel/timeout är "källan finns kvar" *inte* bevis (läget är osäkert och posten behålls). Finns det
+  unika målet i `.trash` har flytten skett. Efter ett fel i MOVE (t.ex. timeout
   efter lyckad flytt) läses faktiskt läge från lagringen (källa och mål) innan felet väljs: flytten slutförs om den
   skett, "not found" om källan försvunnit (t.ex. en kapplöpande radering), och ett fast fel som säger att läget är
   osäkert om det inte går att avgöra. Utan (2) skulle en raderad fil förbli läsbar för mottagarna; `shares_revoked`
@@ -258,12 +263,15 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   av en delning.
 - **`trash_list(project, limit=100, offset=0)`** (collaborator): projektets aktiva poster (trash_id,
   original_path, kind, file_count, deleted_by, client_id, deleted_at, reason, purge_after, shares_revoked, status).
-  `status` är `active`, eller `restoring_stale` för en post vars återställning påbörjades för mer än 5 minuter
+  `status` är `active`, `pending_stale` för en radering vars flytt lämnades osäker och är äldre än 5 minuter (posten
+  har `original_path`; `trash_restore` kontrollerar delningar på objektet i `.trash` först och städar bort posten om
+  objektet aldrig flyttades), eller `restoring_stale` för en post vars återställning påbörjades för mer än 5 minuter
   sedan utan att slutföras; den kan återställas på nytt (nya försöket tar över claimen atomärt). Under de första
   5 minuterna av en pågående återställning syns posten inte. Vid ett oväntat fel eller ett misslyckat MOVE släpps claimen direkt; är läget osäkert (storage svarar inte) behålls den medvetet och posten blir `restoring_stale` efter 5 minuter.
   Ett annat projekts soptunna syns aldrig.
 - **`trash_restore(project, trash_id, to_path=null)`** (collaborator): flyttar tillbaka (samma bytes). Nekar om
-  målet är upptaget. Delningslänkar återställs inte. Projektägaren (och admin) återställer allt; en collaborator
+  målet är upptaget. Inga delningar återställs. Är soptunneobjektet borta men målet finns och posten står som
+  `restoring_stale` slutförs återställningen (en tidigare `to_path` sparas inte; kontrollen gäller bara den nuvarande). Projektägaren (och admin) återställer allt; en collaborator
   bara sina egna raderingar. Okänt id och en annan projekts id ger samma svar ("no such trash entry").
 - **Poster:** egen SQLite-fil (`MEMAIX_TRASH_DB`, standard `memaix-trash.db` i datakatalogen), tabellen `trash`
   med index på `(project, status)`. `purge_after = deleted_at + 14 dagar` räknas av servern; klienten kan inte
@@ -289,10 +297,12 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   - Återställda filer indexeras inte om (kör `search_reindex` eller skriv filen igen).
   - Att ångra en överskrivande flytt för inte tillbaka det gamla målet; ta det ur soptunnan.
   - `nc_files_write` och `nc_files_write_binary(create_only=false)` kan fortfarande skriva över skyddade filer. Känt glapp utanför fas 1 (noterat i backlog).
-  - Alla delningar på ett raderat objekt tas bort och återskapas inte vid restore. Delningar av föräldramappen berörs inte.
+  - Alla delningar på ett raderat objekt tas bort och inga delningar återställs vid restore.
+  - `.Trash`, `.TRASH` och andra skrivningar av `.trash` nekas som reserverat namn (skiftlägesokänsligt, på alla djup). Delningar av föräldramappen berörs inte.
   - Procent-kodade varianter som `%2etrash` behandlas som literalt namn och blir en vanlig mapp (de nekas inte, men når aldrig `.trash`).
   - Omförsöket vid 423 Locked är bara testat mot fejken; Nextcloud gav inget 423 i parallella prov.
-  - Claim-tiden för en återställning lagras i kolumnen `restored_at` medan status är `restoring` (ingen schemaändring).
+  - Claim-tiden för en återställning lagras i kolumnen `claim_at`; `restored_at` är bara den verkliga återställningstiden. Kolumnen finns i det nya schemat (fas 1 är osläppt, ingen migrering): en äldre `trash.db` från ett tidigare bygge måste tas bort.
+  - Efter en flytt av en mapp indexeras högst 200 filer om (`REINDEX_MOVE_MAX`); övriga tas bort ur indexet utan att läsas om och loggas.
   - Kostnadstak: referenssökning och mappträd-räkning har små tak (se ovan); ingen ny kvotinfrastruktur.
 - **Ej gjort (fas 2+):** valvsverktyg (`files_move/delete`), riktig rensning efter `purge_after`, spegling/`sync_mode`,
   automatisk rensning, återindexering av återställda filer (kör `search_reindex`-flödet eller skriv filen igen).

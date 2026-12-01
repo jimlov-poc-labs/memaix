@@ -435,8 +435,8 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   `overwrite=true` lägger det gamla målet i soptunnan först). `nc_files_delete(project, path, reason)` raderar
   aldrig på riktigt: filen hamnar i soptunnan i 14 dagar och alla delningar på den (länkar, e-post, användare, grupper) återkallas. En mapp kräver
   `recursive=true` och `expected_count=<antal filer>`; utan dem får du bara antal och urval. `trash_list` visar
-  soptunnan, `trash_restore(project, trash_id)` återställer. Sökvägar under `decisions/` eller `agent/` och filer
-  som heter `*-approved*` eller `*-draft-N*` kräver `protected=true`; fråga användaren först. `.trash` går inte att
+  soptunnan (`pending_stale` = en radering vars flytt blev osäker), `trash_restore(project, trash_id)` återställer; inga delningar återställs. Sökvägar under `decisions/` eller `agent/` och filer
+  som heter `*-approved*` eller `*-draft-N*` kräver `protected=true`; fråga användaren först. `.trash` (även `.Trash`/`.TRASH`) går inte att
   nå med andra verktyg.
 - **AI-klienter och länkar:** en länk fungerar i webbläsare och med `curl`. Det är inte säkert att en
   AI-klients webbläsning kan läsa den (Gemini-appen kunde det inte). Det pålitliga är att klienten
