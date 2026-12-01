@@ -33,6 +33,27 @@ SEARCH_MAX_BYTES = 200_000
 
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+# nc_files_read refuses anything larger (binary content goes through nc_files_read_binary);
+# a text write is capped like the vault's files_write (vault_fs.MAX_WRITE_BYTES), counted in bytes.
+MAX_TEXT_READ_BYTES = 5 * 1024 * 1024
+MAX_TEXT_WRITE_BYTES = vault_fs.MAX_WRITE_BYTES
+
+# files_search caps: a search walks one folder per PROPFIND and reads one file per GET, so a big tree must
+# be refused (never a silent partial result). Reads stay sequential on purpose: they are the rate limit.
+SEARCH_MAX_FOLDERS = 200
+SEARCH_MAX_FILES = 500
+SEARCH_MAX_SECONDS = 30.0
+MAX_QUERY_CHARS = 200
+_MSG_TOO_LARGE = "too_large: narrow the path"
+
+# (connect, read) seconds. Every request carries one; a PUT body gets longer to be sent.
+DEFAULT_TIMEOUT = (10, 15)
+WRITE_TIMEOUT = (10, 120)
+# Idempotent calls (GET/PROPFIND) are retried this many times in total, with exponential backoff.
+RETRY_ATTEMPTS = 3
+_RETRY_BASE_DELAY = 0.2
+_RETRY_STATUS = frozenset({429, 502, 503, 504})
+_IDEMPOTENT = frozenset({"GET", "PROPFIND", "HEAD"})
 
 # MKCOL on a folder another request is creating right now answers 423 Locked on
 # Nextcloud; retry briefly (the next MKCOL then reports 405 = exists).
@@ -42,7 +63,7 @@ _sleep = time.sleep
 
 
 class FileTooLarge(ValueError):
-    """Download exceeds MAX_DOWNLOAD_BYTES."""
+    """Download exceeds MAX_DOWNLOAD_BYTES (or the cap the caller passed)."""
 
 
 class FileExists(Exception):
@@ -102,6 +123,14 @@ class Redirected(AdapterError):
 
 class TreeTooLarge(AdapterError):
     """A folder holds more entries than MAX_TREE_ENTRIES (or is too deep)."""
+
+
+class NotText(AdapterError):
+    """The file is not valid UTF-8 text (read it with nc_files_read_binary)."""
+
+
+class SearchTooLarge(AdapterError):
+    """A search would walk more folders/files/time than the caps allow."""
 
 
 class ReservedPath(ValueError):
@@ -255,6 +284,20 @@ def _tree_entry(path: str, is_dir: bool, size: int | None) -> dict:
     return {"path": path, "type": "dir" if is_dir else "file", "size": None if is_dir else size}
 
 
+def encode_text(content: str) -> bytes:
+    """*content* as UTF-8 bytes, refused (fail closed) when it is not a string, cannot be encoded or is
+    larger than MAX_TEXT_WRITE_BYTES. The size is the encoded one: characters are not bytes."""
+    if not isinstance(content, str):
+        raise ValueError("content must be a string")
+    try:
+        data = content.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("content is not valid text") from None
+    if len(data) > MAX_TEXT_WRITE_BYTES:
+        raise ValueError(f"content exceeds {MAX_TEXT_WRITE_BYTES} bytes")
+    return data
+
+
 class WebDavFilesAdapter:
     """Implements connectors.base.FilesBackend against a WebDAV collection."""
 
@@ -267,53 +310,90 @@ class WebDavFilesAdapter:
 
     def _request(self, method: str, path: str = "", **kwargs):
         url = self._base_url + path if path else self._base_url
+        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
         if self._http is not None:
             return self._http.request(method, url, **kwargs)
         import requests
 
-        kwargs.setdefault("timeout", 15)
         return requests.request(method, url, auth=(self._username, self._password), **kwargs)
+
+    @staticmethod
+    def _fail_status(code: int):
+        """The fixed-text error for an unusable HTTP status (a requests HTTPError text carries the URL)."""
+        if code == 404:
+            return NotFound("not found")
+        if code in (401, 403):
+            return AdapterError("storage refused the request")
+        if code == 423:
+            return AdapterError("the file is locked, try again")
+        if code == 507:
+            return AdapterError("storage is full")
+        if code in (408, 429, 502, 503, 504) or code >= 520:
+            return TransportError(f"storage returned HTTP {code}")  # the outcome of a write may be uncertain
+        return AdapterError(f"storage returned HTTP {code}")
+
+    def _expect(self, resp, ok: tuple[int, ...]) -> None:
+        """Raise the fixed-text error unless the status is one of *ok* (anything unexpected, 3xx included, fails closed)."""
+        if resp.status_code not in ok:
+            self._close(resp)
+            raise self._fail_status(resp.status_code)
+
+    @staticmethod
+    def _close(resp) -> None:
+        close = getattr(resp, "close", None)
+        if close is not None:
+            close()
+
+    def _dav_retry(self, method: str, rel: str, **kwargs):
+        """_dav with bounded retry and backoff. GET/PROPFIND are idempotent: a transport error or a
+        429/502/503/504 answer is retried. Any other method (PUT) is retried ONLY when the request provably never
+        left (Unreachable): after an ambiguous outcome a repeat could double-write or report a false 412."""
+        idempotent = method in _IDEMPOTENT
+        for attempt in range(RETRY_ATTEMPTS):
+            last = attempt == RETRY_ATTEMPTS - 1
+            try:
+                resp = self._dav(method, rel, **kwargs)
+            except Unreachable:
+                if last:
+                    raise
+            except TransportError:
+                if last or not idempotent:
+                    raise
+            else:
+                if last or not idempotent or resp.status_code not in _RETRY_STATUS:
+                    return resp
+                self._close(resp)
+            _sleep(_RETRY_BASE_DELAY * 2**attempt)
+        raise TransportError("storage request failed")  # unreachable: the last attempt returns or raises
+
+    def _get_bytes(self, rel: str, cap: int) -> bytes:
+        """GET a file's bytes: Content-Length is checked before the body is read and the stream again while reading."""
+        resp = self._dav_retry("GET", rel, stream=True)
+        try:
+            self._expect(resp, (200,))
+            declared = resp.headers.get("Content-Length")
+            if declared and declared.isdigit() and int(declared) > cap:
+                raise FileTooLarge("file too large")
+            return b"".join(self._chunks(resp, cap))
+        finally:
+            self._close(resp)
 
     def list_files(self, path: str = "/") -> list[dict]:
         rel = _safe_rel(path, allow_root=True)
-        body = (
-            '<?xml version="1.0"?><d:propfind xmlns:d="DAV:">'
-            "<d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"
-        )
-        resp = self._request("PROPFIND", rel, headers={"Depth": "1", "Content-Type": "application/xml"}, data=body)
-        resp.raise_for_status()
-        root = ET.fromstring(resp.text)
-
-        parsed = []
-        for response in root:
-            if not response.tag.endswith("response"):
-                continue
-            href_el = next((e for e in response.iter() if e.tag.endswith("href")), None)
-            if href_el is None or not href_el.text:
-                continue
-            href = unquote(href_el.text.rstrip("/"))
-            is_dir = any(e.tag.endswith("collection") for e in response.iter())
-            size_el = next((e for e in response.iter() if e.tag.endswith("getcontentlength")), None)
-            size = int(size_el.text) if size_el is not None and size_el.text else None
-            parsed.append((href, is_dir, size))
-
-        if not parsed:
-            return []
-        # Depth:1 always returns the collection itself plus its direct
-        # children; the collection is the shortest href (fewest segments).
-        self_href = min(parsed, key=lambda t: t[0].count("/"))[0]
         entries = [
-            {"name": href.rsplit("/", 1)[-1], "type": "dir" if is_dir else "file", "size": None if is_dir else size}
-            for href, is_dir, size in parsed
-            if href != self_href and not (rel == "" and is_trash_name(href.rsplit("/", 1)[-1]))
+            {"name": name, "type": "dir" if is_dir else "file", "size": None if is_dir else size}
+            for name, is_dir, size in self._children(rel)
         ]
         return sorted(entries, key=lambda e: (e["type"] == "file", e["name"]))
 
     def read_file(self, path: str) -> str:
-        rel = _safe_rel(path)
-        resp = self._request("GET", rel)
-        resp.raise_for_status()
-        return resp.text
+        """The file as text: strict UTF-8, at most MAX_TEXT_READ_BYTES. Anything else is refused with a
+        pointer to read_binary (a looser decode would hand the caller silently altered text)."""
+        data = self._get_bytes(_safe_rel(path), MAX_TEXT_READ_BYTES)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise NotText("file is not valid UTF-8 text; use nc_files_read_binary") from None
 
     def read_binary(self, path: str, max_bytes: int | None = None) -> bytes:
         """Raw bytes of a file — read_file's text decode would corrupt
@@ -321,17 +401,7 @@ class WebDavFilesAdapter:
         against Content-Length before the body is read and again while
         streaming, so an oversized file is refused without being downloaded."""
         cap = MAX_DOWNLOAD_BYTES if max_bytes is None else min(max_bytes, MAX_DOWNLOAD_BYTES)
-        rel = _safe_rel(path)
-        resp = self._request("GET", rel, stream=True)
-        try:
-            resp.raise_for_status()
-            declared = resp.headers.get("Content-Length")
-            if declared and declared.isdigit() and int(declared) > cap:
-                raise FileTooLarge(rel)
-            data = b"".join(self._chunks(resp, cap))
-        finally:
-            resp.close()
-        return data
+        return self._get_bytes(_safe_rel(path), cap)
 
     @staticmethod
     def _chunks(resp, cap: int = MAX_DOWNLOAD_BYTES):
@@ -339,7 +409,7 @@ class WebDavFilesAdapter:
         for chunk in resp.iter_content(65536):
             total += len(chunk)
             if total > cap:
-                raise FileTooLarge("download")
+                raise FileTooLarge("file too large")
             yield chunk
 
     def _mkcol(self, rel: str, **extra) -> None:
@@ -361,36 +431,45 @@ class WebDavFilesAdapter:
 
     def _put(self, rel: str, data: bytes, path: str, create_only: bool) -> str:
         """PUT first; only when the parent folder is missing (409/404) create the
-        folders and retry once, so a write into an existing folder is one request."""
+        folders and retry once, so a write into an existing folder is one request.
+        Errors are fixed text: no server URL, account name or path."""
+        headers = {"If-None-Match": "*"} if create_only else {}
 
         def attempt():
-            if create_only:
-                return self._request("PUT", rel, data=data, headers={"If-None-Match": "*"})
-            return self._request("PUT", rel, data=data)
+            return self._dav_retry("PUT", rel, data=data, headers=headers, timeout=WRITE_TIMEOUT)
 
         resp = attempt()
         if resp.status_code in (404, 409) and "/" in rel:
-            self._ensure_parents(rel)
+            self._prepare_parents(rel)
             resp = attempt()
         if create_only and resp.status_code == 412:
             raise FileExists(rel)
         if resp.status_code in (404, 409):
-            # No server URL or account name: the message reaches the client and the audit log.
-            raise ValueError(f"cannot write {path}: a parent folder is missing or a file is in the way")
-        resp.raise_for_status()
+            raise ValueError("cannot write: a parent folder is missing or a file is in the way")
+        self._expect(resp, (200, 201, 204))
         return f"ok: {path}"
 
+    def _prepare_parents(self, rel: str) -> None:
+        try:
+            self._ensure_parents(rel)
+        except Exception:  # noqa: BLE001 - requests errors embed the server URL
+            raise AdapterError("cannot create the destination folders") from None
+
     def write_file(self, path: str, content: str, *, create_only: bool = False) -> str:
-        """Write text. Missing parent folders are created. With create_only the
-        PUT carries If-None-Match: * and an existing file raises FileExists."""
-        return self._put(_safe_rel(path), content.encode("utf-8"), path, create_only)
+        """Write text (at most MAX_TEXT_WRITE_BYTES, counted in UTF-8 bytes). Missing parent folders are
+        created. With create_only the PUT carries If-None-Match: * and an existing file raises FileExists."""
+        return self._put(_safe_rel(path), encode_text(content), path, create_only)
 
     def write_binary(self, path: str, data: bytes, *, create_only: bool = False) -> str:
         """Same as write_file but for raw bytes (e.g. a generated .odt or a PDF) —
         write_file's `content: str` would corrupt non-text data by forcing
         a UTF-8 encode. The default overwrites; nc_files_write_binary and docgen pass
-        create_only=True for a protected path unless the caller confirmed it."""
-        return self._put(_safe_rel(path), data, path, create_only)
+        create_only=True for a protected path unless the caller confirmed it. Capped at MAX_DOWNLOAD_BYTES."""
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError("data must be bytes")
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise ValueError("content too large")
+        return self._put(_safe_rel(path), bytes(data), path, create_only)
 
     def put_stream(self, path: str, fileobj, size: int) -> str:
         """Create a new file from a seekable binary file object, never
@@ -478,11 +557,8 @@ class WebDavFilesAdapter:
             '<?xml version="1.0"?><d:propfind xmlns:d="DAV:">'
             "<d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"
         )
-        resp = self._dav("PROPFIND", rel, headers={"Depth": depth, "Content-Type": "application/xml"}, data=body)
-        if resp.status_code == 404:
-            raise NotFound("not found")
-        if resp.status_code not in (200, 207):
-            raise AdapterError(f"storage returned HTTP {resp.status_code}")
+        resp = self._dav_retry("PROPFIND", rel, headers={"Depth": depth, "Content-Type": "application/xml"}, data=body)
+        self._expect(resp, (200, 207))
         try:
             root = ET.fromstring(resp.text)
         except ET.ParseError:
@@ -758,34 +834,43 @@ class WebDavFilesAdapter:
         if resp.status_code != 200:
             raise AdapterError(f"share revoke failed (HTTP {resp.status_code})")
 
-    def _walk(self, path: str):
+    def _grep(self, path: str, lowered_query: str) -> list[dict]:
+        """The matching lines of one file, or [] for a file that is not searchable text (binary, gone since the
+        listing, or a name no tool could open). Any other error (transport, HTTP) propagates."""
         try:
-            entries = self.list_files(path)
-        except Exception:
-            return  # one unreadable/invalid directory never kills the search
-        for entry in entries:
-            child = f"{path.rstrip('/')}/{entry['name']}" if path not in ("", "/") else f"/{entry['name']}"
-            if entry["type"] == "dir":
-                yield from self._walk(child)
-            else:
-                yield {"path": child, "size": entry["size"]}
+            text = self.read_file(path)
+        except (NotText, NotFound, ValueError):  # ValueError: FileTooLarge, an unopenable name
+            return []
+        return [
+            {"line": i + 1, "text": line}
+            for i, line in enumerate(text.splitlines())
+            if lowered_query in line.lower()
+        ]
 
     def search_files(self, query: str, path: str = "/") -> list[dict]:
+        """Case-insensitive line search below *path*. Errors are never swallowed: a listing or read that fails
+        raises, and a tree beyond SEARCH_MAX_FOLDERS / SEARCH_MAX_FILES / SEARCH_MAX_SECONDS is refused with
+        "too_large: narrow the path" (a partial result would look complete). Files over SEARCH_MAX_BYTES are
+        skipped by their declared size, as are files that are not UTF-8 text."""
+        if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY_CHARS:
+            raise ValueError(f"query must be 1-{MAX_QUERY_CHARS} characters")
         _safe_rel(path, allow_root=True)  # bad start path fails loudly
-        lq = query.lower()
-        results = []
-        for entry in self._walk(path):
-            if entry["size"] is not None and entry["size"] > SEARCH_MAX_BYTES:
-                continue
-            try:
-                text = self.read_file(entry["path"])
-            except Exception:
-                continue
-            hits = [
-                {"line": i + 1, "text": line}
-                for i, line in enumerate(text.splitlines())
-                if lq in line.lower()
-            ]
-            if hits:
-                results.append({"path": entry["path"], "matches": hits})
+        lowered = query.lower()
+        deadline = time.monotonic() + SEARCH_MAX_SECONDS
+        results: list[dict] = []
+        read = 0
+        try:
+            for entry in self.iter_tree(path, allow_root=True, max_folders=SEARCH_MAX_FOLDERS):
+                if time.monotonic() > deadline:
+                    raise SearchTooLarge(_MSG_TOO_LARGE)
+                if entry["type"] != "file" or (entry["size"] is not None and entry["size"] > SEARCH_MAX_BYTES):
+                    continue
+                read += 1
+                if read > SEARCH_MAX_FILES:
+                    raise SearchTooLarge(_MSG_TOO_LARGE)
+                hits = self._grep("/" + entry["path"], lowered)
+                if hits:
+                    results.append({"path": "/" + entry["path"], "matches": hits})
+        except TreeTooLarge:
+            raise SearchTooLarge(_MSG_TOO_LARGE) from None
         return results

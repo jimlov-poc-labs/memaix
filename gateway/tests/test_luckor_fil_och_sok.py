@@ -6,13 +6,12 @@ from __future__ import annotations
 import pytest
 
 from memaix_gateway.acl import AccessDenied, Acl
-from memaix_gateway.connectors.adapters.files_webdav import WebDavFilesAdapter
+from memaix_gateway.connectors.adapters.files_webdav import AdapterError, WebDavFilesAdapter
 from memaix_gateway.search.embedder import FakeEmbedder
 from memaix_gateway.search.index import index_upsert, reindex_project
 from memaix_gateway.search.query import search_all
 from memaix_gateway.search.store import EmbeddingStore
 from memaix_gateway.tools import files
-
 
 # ---- 1. disabled user on every search path --------------------------------
 
@@ -97,6 +96,13 @@ class _Resp:
     text = "ok"
     status_code = 200
     content = b""
+    headers: dict = {}
+
+    def iter_content(self, size):
+        yield self.content or self.text.encode()
+
+    def close(self):
+        pass
 
     def raise_for_status(self):
         pass
@@ -194,7 +200,7 @@ class _FakeDav:
         resp = _Resp()
         if method == "PROPFIND":
             if key not in self.listings:
-                raise ValueError("server error")  # an unreadable directory
+                raise OSError("server error")  # an unreadable directory
             resp.text = self.listings[key]
         elif method == "MKCOL":
             resp.status_code = 405  # the collection already exists
@@ -216,9 +222,9 @@ def test_webdav_roundtrip_literal_specials_list_read_write_search():
     assert ad.read_file("/100% done/a#b?.md") == "hello needle"
     ad.write_file("/100% done/new#.md", "x")
     assert "100%25%20done/new%23.md" in dav.files
-    # _walk: the unreadable 'broken' dir is skipped, the rest is still searched
-    hits = ad.search_files("needle", "/")
-    assert [h["path"] for h in hits] == ["/100% done/a#b?.md"]
+    # an unreadable 'broken' dir is an error that shows (it used to be skipped silently, which hid missing hits)
+    with pytest.raises(AdapterError):
+        ad.search_files("needle", "/")
 
 
 def test_webdav_search_bad_start_path_raises():

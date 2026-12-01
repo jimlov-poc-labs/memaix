@@ -15,7 +15,13 @@ import base64
 import hashlib
 
 from ..acl import Acl
-from ..connectors.adapters.files_webdav import FileExists, FileTooLarge, clean_path
+from ..connectors.adapters.files_webdav import (
+    MAX_TEXT_READ_BYTES,
+    FileExists,
+    FileTooLarge,
+    clean_path,
+    encode_text,
+)
 from .nc_trash import PROTECTED_OVERWRITE_MSG, is_protected
 
 # Binary payloads travel as base64 inside the MCP call, so they are capped far
@@ -45,7 +51,12 @@ def nc_files_list(acl: Acl, user_id: str, project: str, path: str = "/", *, _fil
 
 def nc_files_read(acl: Acl, user_id: str, project: str, path: str, *, _files) -> str:
     acl.enforce(user_id, project, "collaborator")
-    return _files.read_file(path)
+    try:
+        return _files.read_file(path)
+    except FileTooLarge:
+        raise ValueError(
+            f"file too large for nc_files_read (max {MAX_TEXT_READ_BYTES} bytes); use nc_files_read_binary"
+        ) from None
 
 
 def nc_files_download(acl: Acl, user_id: str, project: str, path: str, *, _files) -> bytes:
@@ -68,6 +79,7 @@ def nc_files_write(
     """Write text. create_only refuses to overwrite an existing file; so does a
     protected path (decisions/, agent/, *-approved*, *-draft-N*) unless protected=true."""
     acl.enforce(user_id, project, "collaborator")
+    encode_text(content)  # fail closed on non-text or oversized content before anything else happens
     must_create = _must_create(path, create_only, protected)
     try:
         if must_create:

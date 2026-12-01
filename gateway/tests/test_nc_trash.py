@@ -331,7 +331,7 @@ def test_trash_hidden_from_root_listing_walk_and_search(ad, nc):
     nc.put("a.md", b"needle")
     nc.put(".trash/20260101T000000Z-aaaa/b.md", b"needle")
     assert [e["name"] for e in ad.list_files("/")] == ["a.md"]
-    assert [e["path"] for e in ad._walk("/")] == ["/a.md"]
+    assert [e["path"] for e in ad.iter_tree("/", allow_root=True)] == ["a.md"]
     assert [r["path"] for r in ad.search_files("needle")] == ["/a.md"]
     assert [e["path"] for e in ad.walk_tree("/", allow_root=True)] == ["a.md"]
 

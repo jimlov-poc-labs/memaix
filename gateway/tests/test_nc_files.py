@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from memaix_gateway.connectors.adapters.files_webdav import WebDavFilesAdapter
+from memaix_gateway.connectors.adapters.files_webdav import NotFound, WebDavFilesAdapter
 
 ROOT_PROPFIND = """<?xml version="1.0"?>
 <d:multistatus xmlns:d="DAV:">
@@ -43,7 +43,7 @@ class _FakeResponse:
         self.text = text
         self.status_code = status_code
         self.headers = {}
-        self.content = b""
+        self.content = text.encode()
 
     def iter_content(self, size):
         yield self.content
@@ -183,7 +183,7 @@ def test_read_binary_returns_raw_bytes_unchanged():
 def test_read_binary_rejects_traversal_and_http_errors():
     with pytest.raises(ValueError):
         _binary_adapter(_BinaryHttp(b"")).read_binary("../../etc/passwd")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(NotFound):  # fixed-text error, not a requests error that carries the URL
         _binary_adapter(_BinaryHttp(b"", status_code=404)).read_binary("gone.bin")
 
 
