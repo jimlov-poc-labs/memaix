@@ -44,6 +44,10 @@ logger = logging.getLogger(__name__)
 TOOL = "trash_purge"
 STORE_VAULT = "vault"
 STORE_NEXTCLOUD = "nextcloud"
+_STORE = "store"
+_PENDING = "pending"  # the outbox status of a waiting action, the answer key, and the trash status of an unconfirmed delete
+_TRASH_ID = "trash_id"
+_PREVIEW_KEYS = ("original_path", "kind", "file_count", _STORE, "deleted_by", "deleted_at", "purge_after")
 ACTION_TTL_HOURS = 24  # a purge request that nobody approved within a day is dead (fail closed in the executor)
 AUTO_MARGIN = timedelta(hours=24)  # auto-purge waits this long after the 14 days
 AUTO_BATCH = 50  # at most this many entries per auto-purge run
@@ -103,7 +107,7 @@ def entry_folder(rec: dict) -> str:
         datetime.strptime(unique[:_STAMP_LEN], "%Y%m%dT%H%M%SZ")
         ok = (
             nt._TRASH_ID_RE.fullmatch(rec["id"]) is not None and unique.endswith("-" + rec["id"])
-            and "/" + tail == rec["original_path"] and rec["store"] in (STORE_VAULT, STORE_NEXTCLOUD)
+            and "/" + tail == rec["original_path"] and rec[_STORE] in (STORE_VAULT, STORE_NEXTCLOUD)
         )
     except (KeyError, TypeError, ValueError):  # ValueError: not a date (its text names the value: never passed on)
         raise ValueError(_MSG_BAD_RECORD) from None
@@ -135,26 +139,26 @@ def validate_purge(trash: TrashStore, project: str, trash_id, now: datetime, mar
 
 def preview_fields(rec: dict) -> dict:
     """What the approver sees: the object's identity, never its content."""
-    return {
-        "original_path": rec["original_path"], "kind": rec["kind"], "file_count": rec["file_count"], "store": rec["store"],
-        "deleted_by": rec["deleted_by"], "deleted_at": rec["deleted_at"], "purge_after": rec["purge_after"], "warning": WARNING,
-    }
+    return {**{key: rec[key] for key in _PREVIEW_KEYS}, "warning": WARNING}
+
+
+_PREVIEW_TEMPLATE = (
+    "Rensa permanent ur soptunnan: {original_path}\n"
+    "Typ: {kind} ({file_count} filer), lager: {store}\n"
+    "Raderad av {deleted_by} {deleted_at}\n"
+    "Kan rensas tidigast: {purge_after}\n"
+    "{warning}"
+)
 
 
 def preview_text(fields: dict) -> str:
     """The outbox preview (shown as plain text in the web UI)."""
-    return "\n".join([
-        f"Rensa permanent ur soptunnan: {fields['original_path']}",
-        f"Typ: {fields['kind']} ({fields['file_count']} filer), lager: {fields['store']}",
-        f"Raderad av {fields['deleted_by']} {fields['deleted_at']}",
-        f"Kan rensas tidigast: {fields['purge_after']}",
-        fields["warning"],
-    ])
+    return _PREVIEW_TEMPLATE.format(**fields)
 
 
 def _existing_request(outbox, project: str, trash_id: str, now: datetime) -> dict | None:
-    for action in outbox.list([project], "pending"):
-        if action["tool"] != TOOL or action["args"].get("trash_id") != trash_id:
+    for action in outbox.list([project], _PENDING):
+        if action["tool"] != TOOL or action["args"].get(_TRASH_ID) != trash_id:
             continue
         try:
             alive = datetime.fromisoformat(action["expires_at"]) > now
@@ -175,9 +179,9 @@ def request_purge(
     fields = preview_fields(rec)
     existing = _existing_request(_outbox, project, trash_id, now)
     action_id = existing["id"] if existing else _outbox.enqueue(
-        user_id, project, TOOL, {"trash_id": trash_id}, preview_text(fields), ttl_h=ACTION_TTL_HOURS,
+        user_id, project, TOOL, {_TRASH_ID: trash_id}, preview_text(fields), ttl_h=ACTION_TTL_HOURS,
     )
-    return {"pending": True, "action_id": action_id, "preview": fields, "note": "Väntar på godkännande i webbgränssnittets utkorg"}
+    return {_PENDING: True, "action_id": action_id, "preview": fields, "note": "Väntar på godkännande i webbgränssnittets utkorg"}
 
 
 # ------------------------------------------------------------------ the deletion
@@ -241,13 +245,13 @@ def _nc_purge(rec: dict, unique: str, nc_files: Callable[[], object]) -> bool:
 def _delete(rec: dict, unique: str, previous: str, vault_root: Callable[[], Path], nc_files: Callable[[], object]) -> None:
     """Delete the entry's folder in its store; PurgeFailed says whether something may be gone."""
     try:
-        deleted = _vault_purge(rec, unique, vault_root) if rec["store"] == STORE_VAULT else _nc_purge(rec, unique, nc_files)
+        deleted = _vault_purge(rec, unique, vault_root) if rec[_STORE] == STORE_VAULT else _nc_purge(rec, unique, nc_files)
     except PurgeFailed:
         raise
     except Exception:  # noqa: BLE001 - a bug must not leave the claim hanging, and says nothing about paths
         logger.exception("trash purge: unexpected error")
         raise PurgeFailed(_MSG_INCOMPLETE, True) from None
-    if not deleted and previous == "pending":
+    if not deleted and previous == _PENDING:
         # The object was never confirmed in the trash (a MOVE left uncertain): "gone" may only mean it never arrived,
         # and the original may still be at its old path. Never record that as purged.
         raise PurgeFailed(_MSG_GONE_PENDING, False)
@@ -275,7 +279,7 @@ def purge_trash_entry(
         raise
     if not trash.finish_purge(project, trash_id, stamp, purged_by):
         logger.error("trash purge: the claim was lost before the entry could be marked purged")
-    return {"purged": True, "trash_id": trash_id, "store": rec["store"], "kind": rec["kind"], "file_count": rec["file_count"]}
+    return {"purged": True, _TRASH_ID: trash_id, _STORE: rec[_STORE], "kind": rec["kind"], "file_count": rec["file_count"]}
 
 
 # ------------------------------------------------------------------ the approved action
@@ -362,6 +366,13 @@ def auto_purge_run(acl: Acl, trash: TrashStore, backends: Callable[[str], tuple]
 DEFAULT_TICK_SECONDS = 3600  # every 60 minutes
 
 
+def _backends_for(acl: Acl, backends_fn: Callable[[Acl, str], tuple]) -> Callable[[str], tuple]:
+    def for_project(project: str) -> tuple:
+        return backends_fn(acl, project)
+
+    return for_project
+
+
 async def auto_purge_loop(
     acl_fn: Callable[[], Acl], trash_fn: Callable[[], TrashStore], backends_fn: Callable[[Acl, str], tuple], audit_fn: Callable[[], object],
     *, tick_seconds: int = DEFAULT_TICK_SECONDS, now_fn: Callable[[], datetime] | None = None,
@@ -379,9 +390,7 @@ async def auto_purge_loop(
             if not warned:
                 warn_about_bad_flags(acl)
                 warned = True
-            await asyncio.to_thread(
-                auto_purge_run, acl, trash_fn(), lambda project, acl=acl: backends_fn(acl, project), audit_fn(), now_fn() if now_fn else None,
-            )
+            await asyncio.to_thread(auto_purge_run, acl, trash_fn(), _backends_for(acl, backends_fn), audit_fn(), now_fn() if now_fn else None)
         except Exception:  # noqa: BLE001 - a failing tick must never end the loop
             logger.exception("trash auto-purge tick failed")
         await asyncio.sleep(tick_seconds)

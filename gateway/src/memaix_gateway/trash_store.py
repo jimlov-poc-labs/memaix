@@ -40,18 +40,22 @@ PURGING_STALE_SECONDS = 300
 PURGE_MIN_DAYS = 14  # earliest purge, counted from deleted_at; a constant, never configurable, never from a client
 
 _STORE = "store"  # column: which layer the object is in ("nextcloud" or "vault")
+_STATUS = "status"
+_PURGE_AFTER = "purge_after"
+_PURGED_AT = "purged_at"
+_PURGED_BY = "purged_by"
 
 _COLUMNS = (
     "id", "project", _STORE, "original_path", "trash_path", "kind", "file_count", "deleted_by",
-    "client_id", "deleted_at", "reason", "purge_after", "shares_revoked", "status", "claim_at", "restored_at", "restored_by",
-    "purged_at", "purged_by",
+    "client_id", "deleted_at", "reason", _PURGE_AFTER, "shares_revoked", _STATUS, "claim_at", "restored_at", "restored_by",
+    _PURGED_AT, _PURGED_BY,
 )
 
 # Columns added after phase 1/2 shipped (/data/memaix-trash.db exists in production with the old schema):
 # applied to an existing database by _migrate, idempotently. Fixed statements, no interpolation.
 _MIGRATIONS = {
-    "purged_at": "ALTER TABLE trash ADD COLUMN purged_at TEXT",
-    "purged_by": "ALTER TABLE trash ADD COLUMN purged_by TEXT",
+    _PURGED_AT: "ALTER TABLE trash ADD COLUMN purged_at TEXT",
+    _PURGED_BY: "ALTER TABLE trash ADD COLUMN purged_by TEXT",
 }
 
 
@@ -148,9 +152,9 @@ class TrashStore:
             "id": trash_id, "project": project, _STORE: store, "original_path": original_path,
             "trash_path": trash_path, "kind": kind, "file_count": file_count, "deleted_by": deleted_by,
             "client_id": client_id, "deleted_at": _iso(when), "reason": reason,
-            "purge_after": _iso(when + timedelta(days=RETENTION_DAYS)),
-            "shares_revoked": json.dumps(shares_revoked, sort_keys=True), "status": status,
-            "claim_at": None, "restored_at": None, "restored_by": None, "purged_at": None, "purged_by": None,
+            _PURGE_AFTER: _iso(when + timedelta(days=RETENTION_DAYS)),
+            "shares_revoked": json.dumps(shares_revoked, sort_keys=True), _STATUS: status,
+            "claim_at": None, "restored_at": None, "restored_by": None, _PURGED_AT: None, _PURGED_BY: None,
         }
         cols = ", ".join(_COLUMNS)
         marks = ", ".join("?" for _ in _COLUMNS)
@@ -344,7 +348,7 @@ class TrashStore:
     @staticmethod
     def _public_status(row: dict) -> str:
         """The status shown to a client. Explicit for every status: an unknown one is never shown as active."""
-        status = row["status"]
+        status = row[_STATUS]
         if status == STATUS_PURGING:
             stale = _iso(_now() - timedelta(seconds=PURGING_STALE_SECONDS))
             return STATUS_PURGE_INCOMPLETE if not row["claim_at"] or row["claim_at"] < stale else STATUS_PURGING
@@ -360,7 +364,7 @@ class TrashStore:
         if shown not in (STATUS_ACTIVE, STATUS_PENDING_STALE, STATUS_PURGE_INCOMPLETE):
             return False
         now = _iso(_now())
-        return row["purge_after"] <= now and row["deleted_at"] <= _iso(_now() - timedelta(days=PURGE_MIN_DAYS))
+        return row[_PURGE_AFTER] <= now and row["deleted_at"] <= _iso(_now() - timedelta(days=PURGE_MIN_DAYS))
 
     @classmethod
     def _public(cls, row: dict) -> dict:
@@ -373,9 +377,9 @@ class TrashStore:
         out = {
             "trash_id": row["id"], _STORE: row[_STORE], "original_path": row["original_path"], "kind": row["kind"],
             "file_count": row["file_count"], "deleted_by": row["deleted_by"], "client_id": row["client_id"],
-            "deleted_at": row["deleted_at"], "reason": row["reason"], "purge_after": row["purge_after"],
-            "shares_revoked": shares, "status": shown, "purge_eligible": cls._purge_eligible(row, shown),
+            "deleted_at": row["deleted_at"], "reason": row["reason"], _PURGE_AFTER: row[_PURGE_AFTER],
+            "shares_revoked": shares, _STATUS: shown, "purge_eligible": cls._purge_eligible(row, shown),
         }
         if shown == STATUS_PURGED:
-            out.update({"purged_at": row["purged_at"], "purged_by": row["purged_by"]})
+            out.update({_PURGED_AT: row[_PURGED_AT], _PURGED_BY: row[_PURGED_BY]})
         return out
