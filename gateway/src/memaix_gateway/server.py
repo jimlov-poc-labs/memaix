@@ -368,7 +368,7 @@ def _get_file_events():
     return _file_event_store
 
 
-def _record_file_event(user: str, project: str, tool: str, fields: dict, ok: bool) -> None:
+def _record_file_event(user: str, project: str, tool: str, fields, ok: bool, client_id: str | None = None) -> None:
     """Best-effort file event for a write to a project in nextcloud mode (gate exactly true AND the project active):
     any other project writes no row and opens no database, so nothing changes for them. Never raises."""
     try:
@@ -377,8 +377,8 @@ def _record_file_event(user: str, project: str, tool: str, fields: dict, ok: boo
         from .file_events import FileEvent
 
         _get_file_events().record(FileEvent(
-            project=project, user=user, tool=tool, op=fields["op"], path=fields.get("path") or "", ok=ok,
-            client_id=_caller_client_id(), bytes=fields.get("bytes"),
+            project=project, user=user, tool=tool, op=fields.op, path=fields.path if isinstance(fields.path, str) else "", ok=ok,
+            client_id=client_id if client_id is not None else _caller_client_id(), bytes=fields.bytes,
         ))
     except Exception:
         logger.warning("file event recording failed for tool %r", tool)
@@ -443,9 +443,13 @@ def _index_backlog_add(acl, user, project, tail, kwargs, result):
 
 def _index_files_write(acl, user, project, tail, kwargs, result):
     path, content = tail[0], tail[1]
-    ref = t_files_routed.routed_nc_rel(acl, project, path)
-    if ref is not None:
-        return ("file", ref, ref, content)
+    routed = t_files_routed.routed_layer(acl, project, path)
+    if routed is not None:  # a project in nextcloud mode: Nextcloud paths are "file" under the cleaned path
+        layer, rel = routed
+        if layer == t_files_routed.LAYER_NEXTCLOUD:
+            return ("file", rel, rel, content)
+        if layer == t_files_routed.NOT_ROUTED:
+            return None
     if vault_fs.is_reserved_rel(path):
         return None
     return ("file", path, path, content)
@@ -454,11 +458,11 @@ def _index_files_write(acl, user, project, tail, kwargs, result):
 def _index_nc_files_write(acl, user, project, tail, kwargs, result):
     # Distinct source_type from local files ("nc_file" vs "file") so a
     # search_all citation tells you unambiguously which backend it lives in.
-    # A project in nextcloud mode indexes as "file" under the cleaned path (design decision 2).
+    # A project in nextcloud mode indexes as "file" (design decision 2), and a state path that the router gave
+    # to the vault is indexed like a vault write: it must never be cited as living in Nextcloud.
     path, content = tail[0], tail[1]
-    ref = t_files_routed.routed_nc_rel(acl, project, path)
-    if ref is not None:
-        return ("file", ref, ref, content)
+    if t_files_routed.routed_layer(acl, project, path) is not None:
+        return _index_files_write(acl, user, project, tail, kwargs, result)
     if _is_nc_trash_ref(path):
         return None  # .trash is never indexed
     return ("nc_file", path, path, content)

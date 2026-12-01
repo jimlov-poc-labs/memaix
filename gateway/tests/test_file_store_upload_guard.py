@@ -69,6 +69,20 @@ def test_upload_in_nextcloud_mode_is_refused_when_frozen(rig, monkeypatch):
     assert rig.backend.puts == []
 
 
+def test_a_refused_upload_says_why_and_is_recorded_as_not_ok_with_the_client(rig, monkeypatch, tmp_path):
+    from memaix_gateway import server
+
+    monkeypatch.setenv("MEMAIX_FILE_EVENTS_DB", str(tmp_path / "ev.db"))
+    monkeypatch.setattr(server, "_file_event_store", None)
+    _config(monkeypatch, True)
+    _activate(rig, file_store_freeze=True)
+    r = ok_put(rig, "proj/a.png")
+    assert r.status_code == 403
+    assert "frozen" in rig.audit._conn.execute("SELECT detail FROM audit ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+    row = server._get_file_events().list("proj")[0]
+    assert (row["tool"], row["path"], row["ok"], row["client_id"]) == ("nc_files_upload", "a.png", 0, "svc-uploader-0001")
+
+
 def test_upload_in_nextcloud_mode_runs_the_policy_hook(rig, monkeypatch):
     _config(monkeypatch, True)
     _activate(rig)
@@ -91,7 +105,9 @@ def test_upload_records_an_event_only_in_nextcloud_mode(rig, monkeypatch, tmp_pa
     _config(monkeypatch, True)
     ok_put(rig, "proj/b.png")
     row = server._get_file_events().list("proj")[0]
-    assert (row["tool"], row["op"], row["path"], row["bytes"], row["ok"]) == ("nc_files_upload", "create", "b.png", len(PNG), 1)
+    assert (row["tool"], row["op"], row["path"], row["bytes"], row["ok"], row["client_id"]) == (
+        "nc_files_upload", "create", "b.png", len(PNG), 1, "svc-uploader-0001",
+    )
 
 
 def test_guard_drops_the_cache_even_when_the_write_raises(rig, monkeypatch):

@@ -52,6 +52,7 @@ MAX_READ_BYTES = 5 * 1024 * 1024
 READ_OPS = frozenset({"list", "stat", "read", "search"})
 ROOT_OPS = frozenset({"list", "stat", "search"})  # ops that may address the project root
 OP_WRITE = "write"
+_PROTECTED, _NOT_TEXT, _INVALID_ARG = "protected", "not_text", "invalid_argument"  # error codes used in several places
 WRITE_OPS = frozenset({OP_WRITE, "move", "delete", "restore"})
 
 # Fixed texts only: never a path, URL, account name or file content.
@@ -61,16 +62,16 @@ _MESSAGES = {
     "reserved": "reserved path",
     "not_found": "not found",
     "exists": "already exists",
-    "protected": PROTECTED_OVERWRITE_MSG,
+    _PROTECTED: PROTECTED_OVERWRITE_MSG,
     "conflict": "cannot write: a parent folder is missing or a file is in the way",
     "too_large": "too large",
-    "not_text": "not a UTF-8 text file: use nc_files_read_binary",
+    _NOT_TEXT: "not a UTF-8 text file: use nc_files_read_binary",
     "unavailable": "file storage unavailable",
     "uncertain": "outcome unknown: check the file before retrying",
     "frozen": "this project's files are frozen for maintenance",
     "unsupported": "not supported by this file store",
     "stale": "the file changed since you read it: read it again (files_stat) before writing",
-    "invalid_argument": (
+    _INVALID_ARG: (
         "invalid argument: create_only and protected must be true or false, "
         "if_match an ETag from files_stat or files_list (not combined with create_only)"
     ),
@@ -380,11 +381,11 @@ def validate_write_args(create_only: object, protected: object, if_match: object
     """Fail closed on a write argument that is not what it should be. An If-Match that is not a clean ETag is
     refused here, never dropped: that would turn a guarded write into an unconditional overwrite."""
     if not isinstance(create_only, bool) or not isinstance(protected, bool):
-        raise FileStoreError("invalid_argument")
+        raise FileStoreError(_INVALID_ARG)
     if if_match is None:
         return
     if create_only or not isinstance(if_match, str) or if_match.strip() == "*" or dav.clean_etag(if_match) is None:
-        raise FileStoreError("invalid_argument")
+        raise FileStoreError(_INVALID_ARG)
 
 
 class _Base:
@@ -414,11 +415,11 @@ class _Base:
 def _text_size(text: object) -> int:
     """UTF-8 size of a text to write, checked BEFORE any backend call; anything but text, or too much, is refused."""
     if not isinstance(text, str):
-        raise FileStoreError("invalid_argument")
+        raise FileStoreError(_INVALID_ARG)
     try:
         size = len(text.encode("utf-8"))
     except UnicodeEncodeError:
-        raise FileStoreError("not_text") from None
+        raise FileStoreError(_NOT_TEXT) from None
     if size > MAX_WRITE_BYTES:
         raise FileStoreError("too_large")
     return size
@@ -465,7 +466,7 @@ class VaultStore(_Base):
         except FileNotFoundError:
             raise FileStoreError("not_found") from None
         except UnicodeDecodeError:
-            raise FileStoreError("not_text") from None
+            raise FileStoreError(_NOT_TEXT) from None
         except ValueError:
             raise FileStoreError("invalid_path") from None
         except OSError:  # IsADirectoryError, PermissionError: str(exc) would carry an absolute path
@@ -493,7 +494,7 @@ class VaultStore(_Base):
             t_files.write_file(self._acl, self._user, self._project, path, text, protected, recheck=recheck)
         except ValueError as exc:
             if str(exc) == PROTECTED_OVERWRITE_MSG:
-                raise FileStoreError("protected") from None
+                raise FileStoreError(_PROTECTED) from None
             raise FileStoreError("invalid_path") from None
         except OSError:
             raise FileStoreError("unavailable") from None
@@ -665,7 +666,7 @@ class NcStore(_Base):
         try:
             text = data.decode("utf-8")  # strict: no guessing at encodings
         except UnicodeDecodeError:
-            raise FileStoreError("not_text") from None
+            raise FileStoreError(_NOT_TEXT) from None
         self._cache.put_text(self._project, path, etag, text, gen)
         return ReadResult(text, etag)
 
@@ -681,7 +682,7 @@ class NcStore(_Base):
         except ValueError:
             raise FileStoreError("invalid_path") from None
         if must_create and if_match is not None:
-            raise FileStoreError("protected")  # overwriting a protected path needs protected=true
+            raise FileStoreError(_PROTECTED)  # overwriting a protected path needs protected=true
         self._policy(path, size, must_create)
         return self._put(path, text, must_create, create_only, if_match)
 
@@ -696,7 +697,7 @@ class NcStore(_Base):
         try:
             self._files.write_file(path, text, **kwargs)
         except dav.FileExists:
-            raise FileStoreError("exists" if create_only else "protected") from None
+            raise FileStoreError("exists" if create_only else _PROTECTED) from None
         except dav.PreconditionFailed:
             raise FileStoreError("stale") from None
         except Exception as exc:

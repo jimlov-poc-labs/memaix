@@ -95,8 +95,8 @@ def test_the_list_limit_is_capped(store):
 
 def test_handlers_read_the_tools_argument_order():
     ok = {"size": 9, "bytes": 11}
-    assert FILE_EVENT_HANDLERS["files_write"](("a.md", "héj", False, True, None), {}, "ok", True) == {"op": "create", "path": "a.md", "bytes": 4}
-    assert FILE_EVENT_HANDLERS["nc_files_write"](("a.md", "abc", False, False, None), {}, "ok", True) == {"op": "write", "path": "a.md", "bytes": 3}
-    assert FILE_EVENT_HANDLERS["nc_files_write_binary"](("a.pdf", "x"), {}, ok, True) == {"op": "create", "path": "a.pdf", "bytes": 9}
-    assert FILE_EVENT_HANDLERS["nc_files_write_binary"](("a.pdf", "x", False), {}, None, False) == {"op": "write", "path": "a.pdf", "bytes": None}
-    assert FILE_EVENT_HANDLERS["nc_generate_report"](("r.odt",), {}, ok, True) == {"op": "write", "path": "r.odt", "bytes": 11}
+    assert FILE_EVENT_HANDLERS["files_write"](("a.md", "héj", False, True, None), {}, "ok", True) == ("create", "a.md", 4)
+    assert FILE_EVENT_HANDLERS["nc_files_write"](("a.md", "abc", False, False, None), {}, "ok", True) == ("write", "a.md", 3)
+    assert FILE_EVENT_HANDLERS["nc_files_write_binary"](("a.pdf", "x"), {}, ok, True) == ("create", "a.pdf", 9)
+    assert FILE_EVENT_HANDLERS["nc_files_write_binary"](("a.pdf", "x", False), {}, None, False) == ("write", "a.pdf", None)
+    assert FILE_EVENT_HANDLERS["nc_generate_report"](("r.odt",), {}, ok, True) == ("write", "r.odt", 11)

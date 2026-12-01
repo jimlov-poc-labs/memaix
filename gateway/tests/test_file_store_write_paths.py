@@ -476,7 +476,6 @@ def test_binary_write_refuses_state_lookalike_and_reserved_paths(on, bad):
 def test_binary_write_failure_still_drops_the_cache(on):
     server.files_stat("proj", "docs/a.md")
     on.backend.calls.clear()
-    server.nc_files_write_binary("proj", "docs/a.md", "aGk=", create_only=True) if False else None
     with pytest.raises(ValueError, match="already exists"):
         server.nc_files_write_binary("proj", "docs/a.md", "aGk=", create_only=True)
     server.files_stat("proj", "docs/a.md")
@@ -584,6 +583,20 @@ def test_routed_writes_are_indexed_as_file_under_the_cleaned_path(on):
     store = server._get_search_store()
     assert sorted(store.refs("proj", "file")) == ["docs/n2.md", "docs/new.md"]
     assert store.refs("proj", "nc_file") == []
+
+
+def test_a_state_path_written_through_nc_files_write_is_never_indexed_as_nc_file(on):
+    server.nc_files_write("proj", "memory/n2.md", "state text")
+    store = server._get_search_store()
+    assert store.refs("proj", "nc_file") == []
+    assert store.refs("proj", "file") == ["memory/n2.md"]
+
+
+def test_a_refused_path_is_not_indexed_at_all(on):
+    with pytest.raises(ValueError):
+        server.nc_files_write("proj", "Memory/x.md", "x")
+    store = server._get_search_store()
+    assert store.refs("proj", "nc_file") == [] and store.refs("proj", "file") == []
 
 
 def test_gate_off_nc_files_write_is_still_indexed_as_nc_file(env):

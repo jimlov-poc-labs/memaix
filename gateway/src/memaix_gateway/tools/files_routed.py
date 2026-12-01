@@ -32,7 +32,12 @@ FilesFor = Callable[[], Any]
 Limiter = Callable[[str, str], None]
 _PATH_SHOWN = 200
 _ROLE = "collaborator"
+LAYER_NEXTCLOUD = file_store.LAYER_NEXTCLOUD
 _WITH_PATH = frozenset({"unavailable", "uncertain"})
+
+
+class WriteRefused(ValueError):
+    """nc_write_guard refused the write (router, frozen project or policy). The text is fixed: no path or content."""
 
 
 def tool_error(exc: FileStoreError, path: object = None) -> ValueError:
@@ -146,7 +151,7 @@ def nc_write_guard(acl, user: str, project: str, path: object, *, size: int | No
             raise FileStoreError("wrong_layer")
         file_store.check_policy(file_store.PolicyContext(project, user, file_store.OP_WRITE, r.rel, None, size, None, r.layer))
     except (FileStoreError, VaultPathError) as exc:
-        raise _as_tool_error(exc, path) from None
+        raise WriteRefused(str(_as_tool_error(exc, path))) from None
     try:
         yield
     finally:
@@ -231,17 +236,24 @@ def active_cfg(acl, project: str) -> dict | None:
     return cfg if mode == file_store.LAYER_NEXTCLOUD else None
 
 
-def routed_nc_rel(acl, project: str, path: object) -> str | None:
-    """The cleaned path when the project is in nextcloud mode AND the router gives *path* to Nextcloud, else None.
-    Any doubt (broken config, refused path) is None: the caller keeps its old behaviour."""
+NOT_ROUTED = ""  # routed_layer: active project, but the path goes nowhere (refused or doubtful)
+
+
+def routed_layer(acl, project: str, path: object) -> tuple[str, str] | None:
+    """(layer, cleaned path) the router gives *path* in a project in nextcloud mode; None when the project is not
+    in that mode (the legacy rules apply); (NOT_ROUTED, "") when it is, but the path is refused or anything is in
+    doubt (config unreadable): a caller must then do nothing with it."""
     try:
         cfg = active_cfg(acl, project)
-        if cfg is None:
-            return None
+    except Exception:
+        return NOT_ROUTED, ""
+    if cfg is None:
+        return None
+    try:
         r = file_store.route(acl, project, path, op=file_store.OP_WRITE, memaix_cfg=cfg)
     except Exception:
-        return None
-    return r.rel if r.layer == file_store.LAYER_NEXTCLOUD else None
+        return NOT_ROUTED, ""
+    return r.layer, r.rel
 
 
 def dispatch(legacy: Callable, routed: Callable, *, files_for: Callable[[str, str], Any] | None = None,

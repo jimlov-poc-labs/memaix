@@ -14,6 +14,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 RETENTION_DAYS = 400
 MAX_PATH_CHARS = 1024
@@ -150,7 +151,13 @@ class FileEventStore:
 
 
 # --- What each write tool tells the log (tool -> fields), used by server._audited ---------------------------
-# (tail, kwargs, result, ok) -> {"op", "path", "bytes"}; `tail` is the tool's arguments after (acl, user, project).
+# (tail, kwargs, result, ok) -> EventFields; `tail` is the tool's arguments after (acl, user, project).
+
+
+class EventFields(NamedTuple):
+    op: str
+    path: object
+    bytes: int | None
 
 
 def _text_len(value: object) -> int | None:
@@ -165,12 +172,12 @@ def _op_for(create_only: object) -> str:
     return "create" if create_only is True else OP_WRITE
 
 
-def _fields_files_write(tail: tuple, kwargs: dict, result: object, ok: bool) -> dict:  # (path, content, protected, create_only, if_match)
-    return {"op": _op_for(_arg(tail, 3)), "path": _arg(tail, 0), "bytes": _text_len(_arg(tail, 1))}
+def _fields_files_write(tail: tuple, kwargs: dict, result: object, ok: bool) -> EventFields:  # (path, content, protected, create_only, if_match)
+    return EventFields(_op_for(_arg(tail, 3)), _arg(tail, 0), _text_len(_arg(tail, 1)))
 
 
-def _fields_nc_files_write(tail: tuple, kwargs: dict, result: object, ok: bool) -> dict:  # (path, content, create_only, protected, if_match)
-    return {"op": _op_for(_arg(tail, 2)), "path": _arg(tail, 0), "bytes": _text_len(_arg(tail, 1))}
+def _fields_nc_files_write(tail: tuple, kwargs: dict, result: object, ok: bool) -> EventFields:  # (path, content, create_only, protected, if_match)
+    return EventFields(_op_for(_arg(tail, 2)), _arg(tail, 0), _text_len(_arg(tail, 1)))
 
 
 def _result_int(result: object, key: str, ok: bool) -> int | None:
@@ -178,12 +185,12 @@ def _result_int(result: object, key: str, ok: bool) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _fields_nc_files_write_binary(tail: tuple, kwargs: dict, result: object, ok: bool) -> dict:  # (path, b64, create_only=True, protected)
-    return {"op": _op_for(_arg(tail, 2, True)), "path": _arg(tail, 0), "bytes": _result_int(result, "size", ok)}
+def _fields_nc_files_write_binary(tail: tuple, kwargs: dict, result: object, ok: bool) -> EventFields:  # (path, b64, create_only=True, protected)
+    return EventFields(_op_for(_arg(tail, 2, True)), _arg(tail, 0), _result_int(result, "size", ok))
 
 
-def _fields_nc_generate_report(tail: tuple, kwargs: dict, result: object, ok: bool) -> dict:
-    return {"op": OP_WRITE, "path": _arg(tail, 0), "bytes": _result_int(result, "bytes", ok)}
+def _fields_nc_generate_report(tail: tuple, kwargs: dict, result: object, ok: bool) -> EventFields:
+    return EventFields(OP_WRITE, _arg(tail, 0), _result_int(result, "bytes", ok))
 
 
 FILE_EVENT_HANDLERS = {
