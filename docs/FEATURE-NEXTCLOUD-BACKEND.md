@@ -60,6 +60,12 @@ En `webdav` `FilesBackend` i connector-ramverket:
 - **Sökbarhet:** en indexeringshook (#2) som vid `files_write`/reindex drar in
   Nextcloud-filer i vektorindexet (respektera skip-lista/storlekstak).
 - Path-säkerhet: samma `paths.py`-validering som lokal vault (ingen traversal).
+- **Härdning (single-master PR 1):** felsträngar från adaptern är fast text utan URL, kontonamn eller sökväg
+  (list/read/write/sök). `nc_files_write` nekar innehåll över 1 MiB (räknat i UTF-8-byte) eller som inte är text;
+  `nc_files_read` läser strikt UTF-8 upp till 5 MiB (annars pekar felet på `nc_files_read_binary`). `nc_files_search`
+  sväljer inga fel: ett misslyckat anrop avbryter sökningen, och mer än 200 mappar, 500 filer eller 30 s nekas med
+  `too_large: narrow the path` (aldrig ett tyst delresultat); binärfiler och filer över 200 kB hoppas över.
+  GET/PROPFIND försöks om högst 3 gånger med backoff; PUT aldrig efter tvetydigt utfall.
 
 ## 5. Contacts (CardDAV) → kontaktupplösning
 

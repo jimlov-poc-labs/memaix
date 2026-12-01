@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from ...acl import AccessDenied
-from ...connectors.adapters.files_webdav import FileTooLarge
+from ...connectors.adapters.files_webdav import AdapterError, FileTooLarge, NotFound
 from ...tools import nc_files as t_nc
 from .. import routes as w
 
@@ -97,6 +97,13 @@ def _upstream_error(exc: requests.RequestException) -> JSONResponse:
     return _error("upstream_error", 502)
 
 
+def _adapter_error(exc: AdapterError) -> JSONResponse:
+    """The adapter's fixed-text errors answer like the requests errors they replaced."""
+    if isinstance(exc, NotFound):
+        return _error("not_found", 404)
+    return _error("upstream_error", 502)
+
+
 def api_files_list(request: Request) -> JSONResponse:
     """GET /app/api/files?project=X&path=/sub → {path, entries: [{name, type, size}]}"""
     opened = _open(request)
@@ -111,6 +118,8 @@ def api_files_list(request: Request) -> JSONResponse:
         return _error("bad_path", 400)
     except requests.RequestException as exc:
         return _upstream_error(exc)
+    except AdapterError as exc:
+        return _adapter_error(exc)
     return JSONResponse({"path": path, "entries": entries})
 
 
@@ -137,6 +146,8 @@ def api_files_download(request: Request) -> Response:
         return _error("bad_path", 400)
     except requests.RequestException as exc:
         return _upstream_error(exc)
+    except AdapterError as exc:
+        return _adapter_error(exc)
     return Response(
         data,
         media_type="application/octet-stream",
