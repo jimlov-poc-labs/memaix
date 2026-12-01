@@ -92,7 +92,7 @@ projektets länkade Nextcloud-filer. `nextcloud/docgen.py`'s `render_odt` bygger
 filen för hand (zip + tre XML-filer: `mimetype`/`META-INF/manifest.xml`/
 `content.xml`) — ingen `python-docx`/`odfpy`-dependency för något så här smalt
 ("en enkel mall", inte ett mallmotor-system). `WebDavFilesAdapter` fick en ny
-`write_binary(path, data: bytes)` — `write_file`s `content: str` hade tvingat en
+`write_binary(path, data: bytes, create_only=False)` — `write_file`s `content: str` hade tvingat en
 UTF-8-encode som förstört ODT:ns binära zip-data. Delning som Nextcloud-länk
 (nästa steg efter att filen finns) är inte byggt — ingen `share_link`-verktyg
 finns än; filen är åtkomlig genom att öppna den i Nextclouds egna filwebbläsare.
@@ -319,7 +319,13 @@ och `create_only=true` går alltid. Spärren är atomär, inte stat-sedan-skriv:
 exklusiv skapning (Nextcloud: `If-None-Match: *`; valvet: `O_CREAT|O_EXCL`), så en fil som dyker upp mitt i skrivningen
 aldrig skrivs över. Valvet kontrollerar alla stavningar (som skriven, normaliserad lexikalt och upplöst), så en
 symlänk in i `decisions/` ser skyddad ut. Samma spärr på text och binärt, i båda lagren.
-Inte täckt: `nc_generate_report` (dokumentgenerering skriver över med avsikt) och webbuppladdningen (skriver aldrig över).
+Även `nc_generate_report` följer spärren: `protected=true` krävs för att skriva en rapport över en BEFINTLIG skyddad fil
+(samma regel och samma felsträng som `nc_files_write`); en vanlig rapportväg skrivs över som förut, och en ny skyddad
+sökväg skapas utan flagga. En sökväg som inte går att validera skrivs alltid exklusivt (stänger, öppnar aldrig).
+Webbuppladdningen (`put_stream`, `If-None-Match: *`) skriver aldrig över. Andra skrivvägar som granskats: `nc_tasks`,
+`notes_sync` och `deck_sync` skriver uppgifter, anteckningar och kort via CalDAV/Notes/Deck, inte filer; `files_migrate`
+skapar bara (`create_only`); valvets egna verktyg (`memory_*`, `backlog_*`, `pm_*`, onboarding) skriver till sina
+state-sökvägar, som aldrig är `decisions/` eller `agent/`.
 
 ### Flytt, radering och soptunna: valvet (fas 2)
 
@@ -348,13 +354,28 @@ Samma semantik som fas 1, för det lokala valvet. Implementation: `tools/vault_t
 - **Ordning (som fas 1):** validera, skapa `.trash/<stämpel>-<id>/` (ny mapp, får inte finnas), skriv posten som `pending`,
   flytta, verifiera, gör posten `active`. Misslyckas aktiveringen flyttas objektet tillbaka. En krasch mellan flytt och
   post lämnar en `pending`-post (syns som `pending_stale` efter 5 minuter, kan återställas). Inget anrop till
-  `unlink`/`rmdir`/`rmtree` finns i modulen; tomma `.trash`-mappar blir kvar efter en återställning (fas 3 städar).
-- **Race:** ett lås per valv serialiserar verktygen. `os.rename` har inget no-replace-läge, så målet kontrolleras precis före
-  flytten; en annan process som skapar målet inom mikrosekunderna emellan kan ersättas (inte via gatewayns egna verktyg
-  i samma process). Samma filsystem krävs; `EXDEV` ger ett fast fel, aldrig kopiera+radera.
+  `unlink`/`rmtree` finns i modulen. Den enda borttagningen är `os.rmdir` av EN tom mapp i taget (djupast först, via
+  katalogbeskrivare, aldrig rekursivt) som ett nekat `files_delete` just skapat under `.trash`; en mapp som inte är tom
+  lämnas. Tomma `.trash`-mappar efter en återställning blir kvar (fas 3 städar).
+- **Race och lås:** ett lås per valv (`vault_fs.vault_lock`) tas av `files_move`, `files_delete`, `trash_restore` och
+  `files_write`. Det gäller bara inom en process; gatewayn kör EN process (`uvicorn.run` utan `workers`) och FastMCP kör
+  synkrona verktyg direkt på händelseloopen, så verktygsanrop körs i praktiken efter varandra; trådar finns bara för
+  webbuppladdningen (`run_in_threadpool`). Flytten är `renameat2(RENAME_NOREPLACE)` via ctypes där den finns (Linux, glibc
+  2.28+): ett mål som dyker upp mellan kontrollen och flytten ersätts aldrig utan ger "destination already exists"
+  (vid `overwrite=true` står det att det gamla målet redan ligger i soptunnan). Där funktionen saknas (macOS, äldre
+  kärna eller filsystem utan flaggan: `ENOSYS`/`EINVAL`) används kontrollen följd av `os.rename`; då kan en ANNAN process
+  som skapar målet inom mikrosekunderna emellan få det ersatt (inte via gatewayns egna verktyg). Samma filsystem krävs;
+  `EXDEV` ger ett fast fel, aldrig kopiera+radera. Renameat2-vägen är testad med en simulerad kärna och, på Linux, mot den
+  riktiga funktionen i testsviten; den är inte körd mot någon driftkärna ännu.
+- **Samma objekt:** är målet samma objekt som källan (andra skiftläget eller Unicode-formen på ett filsystem som viker
+  dem, eller en hårdlänk; jämförs på inod, inte på antagande om filsystemet) nekas flytten med en tydlig text och ingenting
+  skickas till soptunnan. En mapp som flyttas in i sig själv under annan stavning ("destination is inside the source
+  folder") fångas på samma sätt. Skiftlägesbyte görs i två steg via ett tillfälligt namn.
 - **`.trash` är reserverat i valvet** (`vault_fs.is_reserved`, normaliserat exakt `.trash` samt `TRASH~1`, på alla djup):
   inga andra files_*-verktyg, ingen listning (`iter_dir`/`iter_files`), ingen sökning och ingen indexering når eller visar
-  det. Bara `vault_trash` når det, via katalogbeskrivare. Git: `.trash/` läggs i `.git/info/exclude` och `**/.trash`
+  det. Bara `vault_trash` når det, via katalogbeskrivare. Namnet är reserverat i valvets rot och på alla djup: en
+  befintlig mapp som heter `.trash` (t.ex. från Obsidian) blir osynlig för listning och sökning och kan inte läsas eller
+  skrivas med files_*-verktygen; döp om den i valvet innan verktygen används. Git: `.trash/` läggs i `.git/info/exclude` och `**/.trash`
   undantas vid `git add -A`, så soptunnan hamnar aldrig i valvets git-historik. En fil som var spårad och flyttas till
   soptunnan syns som borttagen vid nästa commit; dess tidigare innehåll finns kvar i git-historiken.
 - **`trash_list`** visar båda lagren (fältet `store`: `vault` eller `nextcloud`). **`trash_restore`** väljer lager efter
@@ -365,8 +386,8 @@ Samma semantik som fas 1, för det lokala valvet. Implementation: `tools/vault_t
   (samma spärrar, samma roller). Sökindexet (`file`) följer med flytt och radering för det som redan var indexerat;
   `.trash` indexeras aldrig. Återställda filer indexeras inte om.
 - **Ej gjort:** rensning efter `purge_after`, automatisk rensning, `sync_mode`, spegling; versionshantering.
-  Skiftlägesbyte på ett skiftlägesokänsligt filsystem (macOS) nekas som "destination already exists".
-  `single_file_store`-projekt får använda verktygen (de rör bara filer som redan ligger i valvet).
+  `single_file_store`-projekt får använda `files_move`/`files_delete` utan `_guard_single_store`: de skapar inget nytt
+  innehåll utan flyttar bara filer som redan ligger i valvet (beslut: lämnat så).
 
 **Förtydliganden efter granskning (PR #269):**
 
