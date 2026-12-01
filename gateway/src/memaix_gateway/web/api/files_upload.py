@@ -39,7 +39,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ...acl import AccessDenied, Acl, ServiceClient
-from ...connectors.adapters.files_webdav import FileExists
+from ...connectors.adapters.files_webdav import AdapterError, FileExists
 from ...paths import validate_relative_path
 
 logger = logging.getLogger(__name__)
@@ -367,7 +367,7 @@ async def _store(request: Request, sc: ServiceClient, project: str, rel: str, ex
             raise _Deny("exists", 409, f"refused to overwrite {rel}") from exc
         except ValueError as exc:
             raise _Deny("bad_path", 400, "adapter rejected path") from exc
-        except requests.RequestException as exc:
+        except (requests.RequestException, AdapterError) as exc:
             logger.warning("files upload upstream error: %s", type(exc).__name__)
             raise _Deny("upstream_error", 502, "upstream error") from exc
     finally:

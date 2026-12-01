@@ -25,7 +25,7 @@ from starlette.testclient import TestClient
 from memaix_gateway import server
 from memaix_gateway.acl import Acl
 from memaix_gateway.auth.token import HydraTokenVerifier
-from memaix_gateway.connectors.adapters.files_webdav import FileExists, WebDavFilesAdapter
+from memaix_gateway.connectors.adapters.files_webdav import AdapterError, FileExists, WebDavFilesAdapter
 from memaix_gateway.safety.audit import AuditLog
 from memaix_gateway.web import routes as web_routes_mod
 from memaix_gateway.web.api import files_upload as up
@@ -475,7 +475,7 @@ def test_put_stream_412_is_file_exists():
 
 def test_put_stream_other_error_raises_and_bad_path_rejected():
     ad = WebDavFilesAdapter("http://nc/dav", "u", "p", _http=FakeHttp(put_status=500))
-    with pytest.raises(requests.HTTPError):
+    with pytest.raises(AdapterError):
         ad.put_stream("a.png", _spool(), 3)
     with pytest.raises(ValueError):
         ad.put_stream("../a.png", _spool(), 3)

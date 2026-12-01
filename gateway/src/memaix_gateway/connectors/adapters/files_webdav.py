@@ -204,6 +204,7 @@ def is_trash_name(component: str) -> bool:
 # Longer than the 15 s default: a 10 MB upload over a slow link legitimately
 # takes a while. (connect, read) as requests expects.
 PUT_STREAM_TIMEOUT = (10, 120)
+MAX_STREAM_BYTES = 10 * 1024 * 1024  # put_stream cap, the same as the web upload's MAX_UPLOAD_BYTES
 
 
 MAX_PATH_CHARS = 1024
@@ -374,7 +375,10 @@ class WebDavFilesAdapter:
             declared = resp.headers.get("Content-Length")
             if declared and declared.isdigit() and int(declared) > cap:
                 raise FileTooLarge("file too large")
-            return b"".join(self._chunks(resp, cap))
+            try:
+                return b"".join(self._chunks(resp, cap))
+            except (OSError, UnicodeError):  # a timeout mid-stream: the requests text carries the host
+                raise TransportError("storage request failed") from None
         finally:
             self._close(resp)
 
@@ -414,12 +418,12 @@ class WebDavFilesAdapter:
 
     def _mkcol(self, rel: str, **extra) -> None:
         for attempt in range(_MKCOL_ATTEMPTS):
-            resp = self._request("MKCOL", rel, **extra)
+            resp = self._dav("MKCOL", rel, **extra)
             if resp.status_code == 423 and attempt < _MKCOL_ATTEMPTS - 1:
                 _sleep(0.05 * 2**attempt)
                 continue
             if resp.status_code != 405:  # 405 = the collection already exists
-                resp.raise_for_status()
+                self._expect(resp, (200, 201, 204))
             return
 
     def _ensure_parents(self, rel: str, *, timeout=None) -> None:
@@ -449,9 +453,9 @@ class WebDavFilesAdapter:
         self._expect(resp, (200, 201, 204))
         return f"ok: {path}"
 
-    def _prepare_parents(self, rel: str) -> None:
+    def _prepare_parents(self, rel: str, *, timeout=None) -> None:
         try:
-            self._ensure_parents(rel)
+            self._ensure_parents(rel, timeout=timeout)
         except Exception:  # noqa: BLE001 - requests errors embed the server URL
             raise AdapterError("cannot create the destination folders") from None
 
@@ -481,9 +485,14 @@ class WebDavFilesAdapter:
         rel = _safe_rel(path)
         if not isinstance(size, int) or size < 0:
             raise ValueError("size must be a non-negative integer")
-        self._ensure_parents(rel, timeout=PUT_STREAM_TIMEOUT)
+        if size > MAX_STREAM_BYTES:
+            raise ValueError("content too large")
+        fileobj.seek(0, 2)
+        if fileobj.tell() != size:  # the declared length must be the real one
+            raise ValueError("size does not match the data")
+        self._prepare_parents(rel, timeout=PUT_STREAM_TIMEOUT)
         fileobj.seek(0)
-        resp = self._request(
+        resp = self._dav(
             "PUT",
             rel,
             data=fileobj,
@@ -492,7 +501,7 @@ class WebDavFilesAdapter:
         )
         if resp.status_code == 412:
             raise FileExists(rel)
-        resp.raise_for_status()
+        self._expect(resp, (200, 201, 204))
         return f"ok: {path}"
 
     def _ocs_context(self) -> tuple[str, str]:
@@ -525,13 +534,22 @@ class WebDavFilesAdapter:
             data["password"] = password
         resp = self._ocs_request("POST", endpoint, data=data)
         if resp.status_code == 404:
-            raise ValueError(f"not found: {path}")
-        resp.raise_for_status()
-        meta = resp.json().get("ocs", {}).get("meta", {})
-        if meta.get("statuscode") not in (100, 200):
-            raise ValueError(f"share refused by Nextcloud: {meta.get('message') or 'unknown error'}")
-        out = resp.json()["ocs"]["data"]
-        return {"url": out["url"], "token": out.get("token"), "expires": expires}
+            raise ValueError("not found")
+        self._expect(resp, (200,))
+        try:
+            ocs = resp.json()["ocs"]
+            meta = ocs.get("meta", {})
+            refused = None
+            if meta.get("statuscode") not in (100, 200):
+                refused = meta.get("message") or "unknown error"
+            else:
+                out = ocs["data"]
+                url, token = out["url"], out.get("token")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise AdapterError("unreadable share response") from None
+        if refused is not None:
+            raise ValueError(f"share refused by Nextcloud: {refused}")
+        return {"url": url, "token": token, "expires": expires}
 
     # ------------------------------------------------------------------
     # Move / trash / shares (FEATURE-NEXTCLOUD-BACKEND.md "Flytt, radering och
@@ -561,7 +579,7 @@ class WebDavFilesAdapter:
         self._expect(resp, (200, 207))
         try:
             root = ET.fromstring(resp.text)
-        except ET.ParseError:
+        except (ET.ParseError, ValueError):  # ValueError: defusedxml refuses entities and DTDs
             raise AdapterError(_MSG_UNREADABLE_STORAGE) from None
         parsed: list[tuple[str, bool, int | None]] = []
         for response in root:

@@ -5,6 +5,8 @@ a write cap, bounded retry for idempotent calls and explicit timeouts."""
 
 from __future__ import annotations
 
+import io
+
 import pytest
 import requests
 
@@ -420,3 +422,101 @@ def test_search_skips_large_files_by_declared_size():
     http = _tree({("PROPFIND", ""): Resp(207, listing("", ("a.txt", mod.SEARCH_MAX_BYTES + 1)))})
     assert adapter(http).search_files("needle") == []
     assert ("GET", "a.txt") not in [(c[0], c[1].rsplit("/", 1)[-1]) for c in http.calls]
+
+
+# --- review round: mid-stream errors, MKCOL, put_stream, share link, XML ---------------------
+
+class _BrokenStream(Resp):
+    def iter_content(self, size):
+        yield b"abc"
+        raise _read_timeout()
+
+
+@pytest.mark.parametrize("op", ["read", "read_binary", "search"])
+def test_error_in_the_middle_of_a_stream_is_fixed_text(op):
+    http = Routed({
+        ("PROPFIND", ""): Resp(207, listing("", ("secret-name.txt", 5))),
+        ("GET", "secret-name.txt"): _BrokenStream(200),
+    })
+    with pytest.raises(mod.TransportError) as e:
+        OPS[op](adapter(http))
+    _assert_clean(e.value)
+
+
+def test_mkcol_errors_are_fixed_text():
+    for step in (_conn_error(), Resp(500)):
+        http = Script(step)
+        with pytest.raises(AdapterError) as e:
+            adapter(http)._mkcol("secret-name")
+        _assert_clean(e.value)
+
+
+def test_mkcol_405_means_exists_and_423_is_retried():
+    http = Script(Resp(423), Resp(405))
+    adapter(http)._mkcol("a")
+    assert http.methods() == ["MKCOL", "MKCOL"]
+
+
+
+
+
+def _stream(data=b"hello"):
+    return io.BytesIO(data), len(data)
+
+
+def test_put_stream_transport_and_http_errors_are_fixed_text():
+    for step in (_conn_error(), Resp(500), Resp(403)):
+        f, n = _stream()
+        with pytest.raises(AdapterError) as e:
+            adapter(Script(step)).put_stream("secret-name.txt", f, n)
+        _assert_clean(e.value)
+
+
+def test_put_stream_parent_failure_is_fixed_text():
+    f, n = _stream()
+    with pytest.raises(AdapterError) as e:
+        adapter(Script(_conn_error())).put_stream("a/secret-name.txt", f, n)
+    _assert_clean(e.value)
+
+
+def test_put_stream_has_its_own_size_cap(monkeypatch):
+    monkeypatch.setattr(mod, "MAX_STREAM_BYTES", 4)
+    http = Script(Resp(201))
+    f, n = _stream(b"12345")
+    with pytest.raises(ValueError):
+        adapter(http).put_stream("a.bin", f, n)
+    assert http.calls == []
+
+
+def test_put_stream_refuses_a_size_that_does_not_match():
+    http = Script(Resp(201))
+    f, _ = _stream(b"12345")
+    with pytest.raises(ValueError):
+        adapter(http).put_stream("a.bin", f, 3)
+    assert http.calls == []
+
+
+def test_put_stream_still_works_and_reports_exists():
+    f, n = _stream()
+    assert adapter(Script(Resp(201))).put_stream("a.bin", f, n) == "ok: a.bin"
+    f, n = _stream()
+    with pytest.raises(mod.FileExists):
+        adapter(Script(Resp(412))).put_stream("a.bin", f, n)
+
+
+def test_share_link_errors_carry_no_path_or_url():
+    for step in (Resp(404), Resp(500), Resp(200, "<html>" + SECRET_URL + "</html>"), _conn_error()):
+        with pytest.raises((AdapterError, ValueError)) as e:
+            adapter(Script(step)).create_share_link("secret-name.txt", expire_days=7)
+        _assert_clean(e.value)
+
+
+@pytest.mark.parametrize("body", [
+    '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><d:multistatus xmlns:d="DAV:">&a;</d:multistatus>',
+    "<not xml",
+])
+def test_hostile_or_broken_xml_is_fixed_text(body):
+    with pytest.raises(AdapterError) as e:
+        adapter(Script(Resp(207, body))).list_files("/")
+    _assert_clean(e.value)
+    assert "evil" not in str(e.value)
