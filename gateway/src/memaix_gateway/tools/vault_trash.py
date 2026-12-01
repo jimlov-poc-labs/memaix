@@ -496,8 +496,8 @@ def _prepare_trash_dir(root: Path, unique: str, parent: tuple[str, ...]) -> None
             os.mkdir(unique, _DIR_MODE, dir_fd=tfd)
         except OSError:
             raise ValueError(_MSG_FAILED) from None
-    with _open_dir(root, (TRASH_DIR, unique, *parent), create=True):
-        pass
+    with _open_dir(root, (TRASH_DIR, unique, *parent), create=True) as fd:
+        os.fstat(fd)  # the folder chain is open (no link followed) and really exists
 
 
 def _record_pending(ctx: _Ctx, *, trash_id: str, trash_path: str, original: tuple[str, ...], kind: str, count: int, reason: str) -> None:
