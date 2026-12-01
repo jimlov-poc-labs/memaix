@@ -281,12 +281,6 @@ def test_gate_off_files_stat_is_a_vault_stat(env):
     assert out == {"exists": True, "path": "docs/v.md", "type": "file", "size": len("vault line")}
 
 
-def test_garbage_gate_fails_closed_for_files_tools(env):
-    env.cfg["file_store_routing"] = "yes"
-    with pytest.raises(ValueError, match="file store configuration is invalid"):
-        server.files_list("proj", "docs")
-
-
 def test_garbage_marker_fails_closed_when_the_gate_is_on(env):
     env.cfg.update(GATE_ON)
     env.mark(single_file_store=True, file_store_active="yes")

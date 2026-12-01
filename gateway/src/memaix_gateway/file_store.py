@@ -22,6 +22,7 @@ carries them (PR 1 / PR 4).
 
 from __future__ import annotations
 
+import logging
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -37,6 +38,7 @@ from .tools.nc_trash import PROTECTED_OVERWRITE_MSG
 
 LAYER_NEXTCLOUD = "nextcloud"
 LAYER_VAULT = "vault"
+_log = logging.getLogger(__name__)
 GATE_KEY = "file_store_routing"
 ACTIVE_KEY = "file_store_active"
 FREEZE_KEY = "file_store_freeze"
@@ -414,6 +416,7 @@ class VaultStore(_Base):
             raise FileStoreError("unavailable") from None
 
 
+_OK, _SHADOWED, _UNUSABLE = "ok", "shadowed", "unusable"
 _Rows = list[dict]  # alias: inside the store classes `list` is the method
 
 
@@ -469,27 +472,43 @@ class NcStore(_Base):
         return info(path or "/") if info is not None else self._files.list_files(path or "/")
 
     @staticmethod
-    def _visible(rel: str, name: object) -> bool:
-        """A name from the server is data: it must be one clean component, and at the project root it
-        must not be one the router gives to the vault or refuses (it would be shadowed anyway)."""
-        if not isinstance(name, str):
-            return False
+    def _classify(rel: str, name: object) -> str:
+        """"ok", "shadowed" (the router gives the name to the vault or refuses it: silent) or "unusable"
+        (a server name that is not one clean component: counted and logged)."""
         try:
             parts = clean_rel(name)
-            if len(parts) != 1:
-                return False
-            return rel != "" or _layer_for(parts, "list")[0] == LAYER_NEXTCLOUD
         except FileStoreError:
-            return False
+            return _UNUSABLE
+        if len(parts) != 1:
+            return _UNUSABLE
+        if rel != "":
+            return _OK
+        try:
+            return _OK if _layer_for(parts, "list")[0] == LAYER_NEXTCLOUD else _SHADOWED
+        except FileStoreError:  # reserved or a look-alike of state
+            return _SHADOWED
 
-    def _rows(self, path: str) -> _Rows:
-        """The listing rows of a folder, or the one row of a file; [] when the path is absent."""
+    def _rows(self, path: str) -> _Rows | None:
+        """The listing rows of a folder, or the one row of a file; None when the path is absent."""
         st = self._raw_stat(path)
         if st is None:
-            return []
+            return None
         if st["type"] == "file":
             return [{**st, "name": path.rsplit("/", 1)[-1]}]
         return self._raw_list(path)
+
+    def _entries(self, path: str, rows: _Rows) -> tuple[Entry, ...]:
+        kept: list[Entry] = []
+        unusable = 0
+        for r in rows:
+            verdict = self._classify(path, r.get("name"))
+            if verdict == _OK:
+                kept.append(Entry(r["name"], r["type"], r["size"], r.get("etag"), r.get("modified")))
+            elif verdict == _UNUSABLE:
+                unusable += 1
+        if unusable:
+            _log.warning("file store: %d unusable names omitted from a listing of project %s", unusable, self._project)
+        return tuple(kept)
 
     def list(self, rel: str) -> list[Entry]:
         self._enforce()
@@ -502,11 +521,9 @@ class NcStore(_Base):
             rows = self._rows(path)
         except Exception as exc:
             raise _map_dav_error(exc) from None
-        entries = tuple(
-            Entry(r["name"], r["type"], r["size"], r.get("etag"), r.get("modified"))
-            for r in rows
-            if self._visible(path, r.get("name"))
-        )
+        if rows is None:
+            return []  # absent: never cached, a folder made in Nextcloud must show at once
+        entries = self._entries(path, rows)
         self._cache.put_meta(self._project, cache_mod.KIND_LIST, path, entries, 120 * len(entries), gen)
         return list(entries)
 
