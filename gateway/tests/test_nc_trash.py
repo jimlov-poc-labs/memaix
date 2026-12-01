@@ -409,7 +409,7 @@ def test_move_reports_references_with_caps(acl, ad, nc, trash):
     nc.put("notes/n.md", b"see /a.md for details")
     nc.put("notes/other.md", b"nothing")
     nc.put("notes/big.md", b"a.md" + b"x" * 200_000)
-    out = mv(acl, ad, trash, "carl", "a.md", "b.md")
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md", check_references=True)
     assert out["references"]["files"] == ["/notes/n.md"]
     assert out["references"]["partial"] is False
 
@@ -418,7 +418,7 @@ def test_reference_scan_marks_partial_at_hit_cap(acl, ad, nc, trash):
     nc.put("a.md", b"1")
     for i in range(t.REF_MAX_HITS + 5):
         nc.put(f"n/{i:03d}.md", b"mentions a.md")
-    out = mv(acl, ad, trash, "carl", "a.md", "b.md")
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md", check_references=True)
     assert len(out["references"]["files"]) == t.REF_MAX_HITS
     assert out["references"]["partial"] is True
 
@@ -1311,3 +1311,178 @@ def test_racing_plain_move_loser_says_not_found(acl, ad, nc, trash):
     nc.before_move = lambda rel: nc.files.pop(rel, None)
     with pytest.raises(ValueError, match="^not found$"):
         mv(acl, ad, trash, "carl", "a.md", "b.md")
+
+
+# B: moving a parent must not bypass the protected-path rule
+
+def test_move_folder_holding_a_protected_file_needs_the_flag(acl, ad, nc, trash):
+    nc.put("reports/q1-approved.md", b"x")
+    with pytest.raises(ValueError, match="protected"):
+        mv(acl, ad, trash, "carl", "reports", "archive/reports")
+    assert "reports/q1-approved.md" in nc.files
+
+
+def test_move_folder_holding_a_protected_file_goes_with_the_flag(acl, ad, nc, trash):
+    nc.put("reports/sub/q1-draft-2.md", b"x")
+    out = mv(acl, ad, trash, "carl", "reports", "archive/reports", protected=True)
+    assert out["moved"] is True
+    assert "archive/reports/sub/q1-draft-2.md" in nc.files
+
+
+def test_move_folder_without_protected_files_needs_no_flag(acl, ad, nc, trash):
+    nc.put("reports/q1.md", b"x")
+    assert mv(acl, ad, trash, "carl", "reports", "archive/reports")["moved"] is True
+
+
+def test_move_folder_too_big_to_check_fails_closed(acl, ad, nc, trash, monkeypatch):
+    monkeypatch.setattr(fw, "MAX_TREE_ENTRIES", 2)
+    for name in ("a", "b", "c"):
+        nc.put(f"d/{name}.md", b"x")
+    with pytest.raises(ValueError, match="too many entries"):
+        mv(acl, ad, trash, "carl", "d", "e")
+    assert "d/a.md" in nc.files
+
+
+# NESTLAD: .trash is reserved at ANY depth
+
+@pytest.mark.parametrize("bad", ["docs/.trash/x", "a/b/.TRASH", "a/．trash/b", "docs/.trash./x", "a/.trash:s/b", "x/ .trash/y"])
+def test_nested_trash_name_is_refused_by_the_adapter(ad, nc, bad):
+    nc.put("docs/ok.md", b"1")
+    for call in (lambda: ad.stat(bad), lambda: ad.read_file(bad), lambda: ad.write_file(bad, "z"), lambda: ad.move("docs/ok.md", bad)):
+        with pytest.raises(ValueError):
+            call()
+    assert [m for m in nc.calls if m[0] in ("PUT", "MOVE", "GET")] == []
+
+
+@pytest.mark.parametrize("bad", ["docs/.trash/x", "a/b/.TRASH"])
+def test_nested_trash_name_is_refused_by_move_and_delete(acl, ad, nc, trash, bad):
+    nc.put("ok.md", b"1")
+    with pytest.raises(ValueError, match="reserved"):
+        mv(acl, ad, trash, "carl", "ok.md", bad)
+    with pytest.raises(ValueError, match="reserved"):
+        rm(acl, ad, trash, "carl", bad)
+
+
+@pytest.mark.parametrize("fine", ["trash", ".trashbin", "my.trash", "trash.md", "a/trash/b", "a/.trashed", "a/not.trash.d", "dot.trash/x"])
+def test_similar_names_are_not_false_positives(ad, fine):
+    assert fw.clean_path(fine) == fine
+    assert ad.stat(fine) is None
+
+
+# R: an over-long trash path fails before any side effect
+
+def test_overlong_trash_path_fails_without_side_effects(acl, ad, nc, trash):
+    deep = "/".join(["d" * 99] * 10) + "/f.md"
+    assert len(deep) <= fw.MAX_PATH_CHARS
+    nc.put(deep, b"1")
+    nc.add_share(deep)
+    with pytest.raises(ValueError, match="too long"):
+        rm(acl, ad, trash, "carl", deep)
+    assert deep in nc.files
+    assert len(nc.shares) == 1
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+    assert "MOVE" not in nc.dav_methods()
+
+
+def test_overlong_overwrite_target_fails_before_anything_moves(acl, ad, nc, trash):
+    deep = "/".join(["d" * 99] * 10) + "/f.md"
+    nc.put("a.md", b"new")
+    nc.put(deep, b"old")
+    with pytest.raises(ValueError, match="too long"):
+        mv(acl, ad, trash, "carl", "a.md", deep, overwrite=True)
+    assert "a.md" in nc.files
+    assert nc.files[deep] == b"old"
+
+
+# C: case-only renames are real moves; "inside" means a real component prefix
+
+def test_case_only_rename_of_a_file_works(acl, ad, nc, trash):
+    nc.put("Rapport.md", b"1")
+    out = mv(acl, ad, trash, "carl", "Rapport.md", "rapport.md")
+    assert out["moved"] is True
+    assert list(nc.files) == ["rapport.md"]
+
+
+def test_case_only_rename_of_a_folder_works(acl, ad, nc, trash):
+    nc.put("Docs/a.md", b"1")
+    out = mv(acl, ad, trash, "carl", "Docs", "docs")
+    assert out["moved"] is True
+    assert "docs/a.md" in nc.files
+
+
+def test_unicode_form_only_difference_is_the_same_path(acl, ad, nc, trash):
+    nc.put(_nfc("Åsa.md"), b"1")
+    with pytest.raises(ValueError, match="same"):
+        mv(acl, ad, trash, "carl", _nfc("Åsa.md"), unicodedata.normalize("NFD", "Åsa.md"))
+
+
+@pytest.mark.parametrize("dst", ["ab", "a-b/x", "a.b", "ab/c"])
+def test_name_that_merely_starts_like_the_source_is_not_inside_it(acl, ad, nc, trash, dst):
+    nc.put("a/f.md", b"1")
+    assert mv(acl, ad, trash, "carl", "a", dst)["moved"] is True
+
+
+def test_real_prefix_is_inside_and_the_message_is_clear(acl, ad, nc, trash):
+    nc.put("a/f.md", b"1")
+    with pytest.raises(ValueError, match="inside the source folder"):
+        mv(acl, ad, trash, "carl", "a", "a/b/c")
+
+
+# T: cost caps; the expensive modes are opt-in and small
+
+def test_check_references_is_off_by_default(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.put("n.md", b"see a.md")
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md")
+    assert out["references"] == {"checked": False, "files": [], "partial": False}
+    assert "GET" not in nc.dav_methods()
+
+
+def test_reference_scan_reads_at_most_100_files(acl, ad, nc, trash):
+    assert t.REF_MAX_FILES == 100
+    nc.put("a.md", b"1")
+    for i in range(130):
+        nc.put(f"n/{i:03d}.md", b"nothing")
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md", check_references=True)
+    assert out["references"]["partial"] is True
+    assert nc.dav_methods().count("GET") <= 100
+
+
+def test_reference_scan_lists_at_most_100_folders(acl, ad, nc, trash):
+    assert t.REF_MAX_FOLDERS == 100
+    nc.put("a.md", b"1")
+    for i in range(150):
+        nc.put(f"f{i:03d}/x.bin", b"1")
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md", check_references=True)
+    assert out["references"]["partial"] is True
+    assert nc.dav_methods().count("PROPFIND") < 150
+
+
+def test_delete_dry_run_over_500_folders_is_too_large(acl, ad, nc, trash, monkeypatch):
+    assert t.DELETE_MAX_FOLDERS == 500
+    monkeypatch.setattr(t, "DELETE_MAX_FOLDERS", 3)
+    for i in range(5):
+        nc.put(f"d/f{i}/x.md", b"1")
+    with pytest.raises(ValueError, match="too_large"):
+        rm(acl, ad, trash, "carl", "d")
+    assert "d/f0/x.md" in nc.files
+
+
+# SMALL: fixed error text, timeline branch
+
+def test_rollback_failure_message_has_no_server_generated_path(acl, ad, nc, tmp_path):
+    nc.put("a.md", b"1")
+    broken = _BrokenTrash(tmp_path / "broken2.db")
+    nc.before_move = lambda rel: setattr(nc, "fail_move", nc.move_count >= 1)
+    with pytest.raises(ValueError, match="ask an admin") as exc:
+        rm(acl, ad, broken, "carl", "a.md")
+    assert ".trash" not in str(exc.value)
+    assert "2026" not in str(exc.value)
+
+
+def test_deleted_false_only_skips_recording_for_nc_files_delete(monkeypatch):
+    rec = []
+    monkeypatch.setattr(server, "_get_timeline", lambda: type("T", (), {"record": lambda self, *a: rec.append(a)})())
+    res = {"moved": True, "from": "/a.md", "to": "/b.md", "protected": False, "deleted": False}
+    server._maybe_record_timeline("u", "p", "nc_files_move", (), {}, res)
+    assert len(rec) == 1

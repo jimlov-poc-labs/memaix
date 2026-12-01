@@ -93,7 +93,8 @@ class ReservedPath(ValueError):
 
 
 def is_trash_name(component: str) -> bool:
-    """True if one path component names the reserved trash folder, however it
+    """True if one path component names the reserved trash folder (exactly the
+    normalised name ".trash"; "trash", ".trashbin", "my.trash" are fine), however it
     is spelled (case, unicode compatibility forms, zero-width characters,
     trailing dots/spaces, NTFS stream suffix) -- same folding as vault_fs."""
     return vault_fs._fold(component.strip()) == TRASH_DIR
@@ -131,7 +132,7 @@ def _safe_rel(path: str, *, allow_root: bool = False, allow_trash: bool = False)
         raise ValueError(f"path contains forbidden characters: {path!r}")
     if any(seg in ("", ".", "..") for seg in p.split("/")):
         raise ValueError(f"invalid path segment: {path!r}")
-    if not allow_trash and is_trash_name(p.split("/", 1)[0]):
+    if not allow_trash and any(is_trash_name(seg) for seg in p.split("/")):
         raise ReservedPath("reserved path")
     return quote(p, safe="/")
 
@@ -425,15 +426,21 @@ class WebDavFilesAdapter:
             out.append((name, is_dir, size))
         return out
 
-    def iter_tree(self, path: str, *, allow_root: bool = False):
+    def iter_tree(self, path: str, *, allow_root: bool = False, max_folders: int | None = None):
         """Lazily yield every file and folder below *path* (depth-first,
         Depth-1 PROPFIND per folder). Strict: any error propagates, so a caller
-        never mistakes a failed listing for an empty folder. Entries:
+        never mistakes a failed listing for an empty folder. max_folders caps
+        the number of folders listed (one PROPFIND each): more raises
+        TreeTooLarge. Entries:
         {"path": "a/b/c", "type": "file"|"dir", "size": n|None}."""
         top = _safe_rel(path, allow_root=allow_root)
         stack: list[tuple[str, int]] = [(unquote(top), 0)]
+        listed = 0
         while stack:
             rel, depth = stack.pop()
+            listed += 1
+            if max_folders is not None and listed > max_folders:
+                raise TreeTooLarge("too many folders")
             if depth > MAX_TREE_DEPTH:
                 raise TreeTooLarge("folder tree too deep")
             for name, is_dir, size in self._children(quote(rel, safe="/")):
@@ -442,13 +449,15 @@ class WebDavFilesAdapter:
                 if is_dir:
                     stack.append((child, depth + 1))
 
-    def walk_tree(self, path: str, *, max_entries: int | None = None, allow_root: bool = False) -> list[dict]:
+    def walk_tree(
+        self, path: str, *, max_entries: int | None = None, allow_root: bool = False, max_folders: int | None = None,
+    ) -> list[dict]:
         """The whole tree below *path* as a list. More than *max_entries*
         entries (or a tree deeper than MAX_TREE_DEPTH) raises TreeTooLarge: a
         count that might be short is never returned."""
         cap = MAX_TREE_ENTRIES if max_entries is None else max_entries
         entries: list[dict] = []
-        for entry in self.iter_tree(path, allow_root=allow_root):
+        for entry in self.iter_tree(path, allow_root=allow_root, max_folders=max_folders):
             entries.append(entry)
             if len(entries) > cap:
                 raise TreeTooLarge("folder holds too many entries")

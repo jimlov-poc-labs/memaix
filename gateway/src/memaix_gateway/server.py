@@ -348,7 +348,7 @@ def _maybe_record_timeline(user: str, project: str, tool: str, tail: tuple, kwar
         return
     if isinstance(result, dict) and result.get("pending"):
         return  # queued for outbox approval — nothing actually happened yet
-    if isinstance(result, dict) and result.get("deleted") is False:
+    if tool == "nc_files_delete" and isinstance(result, dict) and result.get("deleted") is False:
         return  # a dry-run nc_files_delete answered "needs recursive/expected_count" — nothing happened
     try:
         summary_fn, inverse_fn = handler
@@ -2556,14 +2556,15 @@ def nc_share_link(project: str, path: str, expire_days: int = 7, password: str |
 
 @mcp.tool()
 def nc_files_move(
-    project: str, from_path: str, to_path: str, overwrite: bool = False, check_references: bool = True,
+    project: str, from_path: str, to_path: str, overwrite: bool = False, check_references: bool = False,
     protected: bool = False,
 ) -> dict:
     """Move or rename a file or folder in the project's Nextcloud files (collaborator).
     Refuses if the destination exists unless overwrite=true, in which case the old
     destination goes to the trash first (see trash_list). Creates missing folders.
-    Public share links follow the file; the answer says how many (count and expiry,
-    never the URL) and, best effort, which text files mention the old path
+    Shares follow the file; the answer says how many (count and expiry,
+    never the URL). With check_references=true (off by default: it costs up to ~200
+    HTTP calls) it also reports, best effort, which text files mention the old path
     (partial=true if the scan hit its cap). Paths under decisions/ or agent/ and
     files named *-approved* or *-draft-N* need protected=true. `.trash` is reserved."""
     user = _user()

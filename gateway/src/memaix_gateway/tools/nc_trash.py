@@ -15,11 +15,13 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+import unicodedata
 from datetime import datetime, timezone
 
 from .. import vault_fs
 from ..acl import AccessDenied, Acl
 from ..connectors.adapters.files_webdav import (
+    MAX_PATH_CHARS,
     SEARCH_MAX_BYTES,
     AdapterError,
     NotFound,
@@ -45,9 +47,14 @@ SAMPLE_SIZE = 20
 _TRASH_ID_RE = re.compile(r"[0-9a-f]{16}")
 
 # Reference scan (best effort): at most this many files read / hits kept.
-REF_MAX_FILES = 200
+# Deliberately small: every file read and every folder listed is one HTTP call.
+REF_MAX_FILES = 100
+REF_MAX_FOLDERS = 100
 REF_MAX_HITS = 20
 REF_MAX_CONSIDERED = 2000
+# Counting a folder tree (delete count / dry run, protected-file check on a folder move):
+# at most this many folders listed (one PROPFIND each), besides the 10 000-entry cap.
+DELETE_MAX_FOLDERS = 500
 REF_TEXT_SUFFIXES = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".html", ".htm", ".xml", ".org", ".rst", ".tex"})
 
 
@@ -57,6 +64,10 @@ def _flag(value, name: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be true or false")
     return value
+
+
+def _nfc_parts(rel: str) -> list[str]:
+    return [unicodedata.normalize("NFC", c) for c in rel.split("/")]
 
 
 def _folded_parts(rel: str) -> list[str]:
@@ -94,7 +105,9 @@ def _storage(fn, *args, **kwargs):
     except TargetExists:
         raise ValueError("destination already exists") from None
     except TreeTooLarge:
-        raise ValueError("folder holds too many entries (limit 10000); handle it in smaller parts") from None
+        raise ValueError(
+            "too_large: folder holds too many entries (limit 10000) or sub-folders (limit 500); handle it in smaller parts"
+        ) from None
     except AdapterError as exc:
         raise ValueError(str(exc)) from None
 
@@ -228,13 +241,11 @@ def _record_or_roll_back(files, trash, rel: str, trash_path: str, **row) -> dict
         return trash.add(trash_path=trash_path, original_path=_slash(rel), **row)
     except Exception:  # noqa: BLE001 - DB text must not reach the client
         logger.exception("trash record could not be written")
-    entry = "/".join(trash_path.split("/")[:2])
     try:
         files.restore_from_trash(trash_path, rel)
     except Exception:  # noqa: BLE001
         raise ValueError(
-            f"the deletion could not be recorded and the rollback failed: the object is under {entry} "
-            "in the trash area; ask an admin"
+            "the deletion could not be recorded and the rollback failed: the object is in the trash area; ask an admin"
         ) from None
     raise ValueError("the deletion could not be recorded; the move was rolled back (revoked share links stay revoked)")
 
@@ -245,6 +256,8 @@ def _trash_object(files, trash, *, project: str, user: str, client_id: str, rel:
     trash_id = secrets.token_hex(8)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     trash_path = f".trash/{stamp}-{trash_id}/{rel}"
+    if len(trash_path) > MAX_PATH_CHARS:  # before any side effect: no share is revoked, nothing is moved
+        raise ValueError("path too long to move to the trash (limit 1024 characters in the trash area)")
     revoked = _revoke_shares(files, rel, kind)
     _move_to_trash(files, rel, trash_path, len(revoked))
     revoked = revoked + _recheck_shares(files, rel, trash_path, kind)
@@ -256,6 +269,13 @@ def _trash_object(files, trash, *, project: str, user: str, client_id: str, rel:
 
 # ------------------------------------------------------------------ nc_files_delete
 
+def _walk_files(files, rel: str) -> list[str]:
+    """Every file path below folder *rel*, with hard caps (10 000 entries,
+    DELETE_MAX_FOLDERS folders). Over a cap: a fixed error, never a short list."""
+    tree = _storage(files.walk_tree, rel, max_folders=DELETE_MAX_FOLDERS)
+    return sorted(e["path"] for e in tree if e["type"] == "file")
+
+
 def _count_target(files, rel: str) -> tuple[str, list[str]]:
     """(kind, file paths) of the target; a folder is walked with a hard cap."""
     st = _storage(files.stat, rel)
@@ -263,8 +283,7 @@ def _count_target(files, rel: str) -> tuple[str, list[str]]:
         raise ValueError("not found")
     if st["type"] == "file":
         return "file", [rel]
-    tree = _storage(files.walk_tree, rel)
-    return "dir", sorted(e["path"] for e in tree if e["type"] == "file")
+    return "dir", _walk_files(files, rel)
 
 
 def nc_files_delete(
@@ -314,7 +333,7 @@ def _scan_references(files, rel: str) -> dict:
     read = considered = 0
     partial = False
     try:
-        for entry in files.iter_tree("/", allow_root=True):
+        for entry in files.iter_tree("/", allow_root=True, max_folders=REF_MAX_FOLDERS):
             considered += 1
             if considered > REF_MAX_CONSIDERED or read >= REF_MAX_FILES or len(hits) >= REF_MAX_HITS:
                 partial = True
@@ -336,15 +355,21 @@ def _scan_references(files, rel: str) -> dict:
 
 def _plan_move(files, src: str, dst: str, overwrite: bool, protected: bool) -> tuple[str, bool, bool]:
     """Validate a move; returns (kind, protected_involved, target_exists)."""
-    if src == dst:
-        raise ValueError("source and destination are the same")
-    fs, fd = "/".join(_folded_parts(src)) + "/", "/".join(_folded_parts(dst)) + "/"
-    if fd.startswith(fs):
-        raise ValueError("destination is inside the source")
+    if _nfc_parts(src) == _nfc_parts(dst):
+        raise ValueError("source and destination are the same")  # same object (a unicode-form difference only)
+    # Nextcloud is case sensitive, so "Rapport.md" -> "rapport.md" is a real rename. "Inside" is a real
+    # prefix of WHOLE path components (compared folded, which also keeps "d" -> "D/sub" refused).
+    fs, fd = _folded_parts(src), _folded_parts(dst)
+    if len(fd) > len(fs) and fd[: len(fs)] == fs:
+        raise ValueError("the destination is inside the source folder")
     involved = _require_protected_ok([src, dst], protected)
     src_stat = _storage(files.stat, src)
     if src_stat is None:
         raise ValueError("not found")
+    if src_stat["type"] == "dir" and not protected:
+        # Same rule as delete: a protected file anywhere inside the folder needs the flag.
+        if any(_matches_name_pattern(p) for p in _walk_files(files, src)):
+            raise ValueError("protected files inside this folder: pass protected=true to confirm this change")
     dst_stat = _storage(files.stat, dst)
     if dst_stat is not None:
         if not overwrite:
@@ -377,7 +402,7 @@ def _settle_failed_move(files, src: str, dst: str, exc: Exception, replaced: str
 
 def nc_files_move(
     acl: Acl, user_id: str, project: str, from_path: str, to_path: str, overwrite: bool = False,
-    check_references: bool = True, protected: bool = False, *, _files, _trash, _client_id: str = "",
+    check_references: bool = False, protected: bool = False, *, _files, _trash, _client_id: str = "",
 ) -> dict:
     """Move or rename a file or folder. Never overwrites silently: with
     overwrite=true the old target goes to the trash first."""
