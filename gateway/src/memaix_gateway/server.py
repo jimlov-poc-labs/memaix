@@ -2728,18 +2728,21 @@ def trash_restore(project: str, trash_id: str, to_path: str | None = None) -> di
 def nc_generate_report(
     project: str, path: str, kind: str = "status", audience: str = "team",
     scenario_id: int | None = None, period_start: str | None = None, period_end: str | None = None,
+    protected: bool = False,
 ) -> dict:
     """Render a pm_report() rollup (milestones/variance/RAID/utilization) as
     a real .odt file and write it to the project's linked Nextcloud files —
     for sharing a status report with stakeholders as a document, not just
-    structured data. Same kind/audience options as pm_report."""
+    structured data. Same kind/audience options as pm_report. An existing file
+    is overwritten, except a protected path (decisions/, agent/, *-approved*,
+    *-draft-N*): that needs protected=true, as for nc_files_write."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
         user, project, "nc_generate_report", t_nc_docgen.nc_generate_report,
-        acl, user, project, path, kind, audience, scenario_id, period_start, period_end,
+        acl, user, project, path, kind, audience, scenario_id, period_start, period_end, protected,
         _files=backend, _pm=_get_pm(),
     )
 

@@ -223,3 +223,14 @@ def test_read_binary_refuses_oversized_downloads(monkeypatch):
     with pytest.raises(mod.FileTooLarge):
         _binary_adapter(_BinaryHttp(b"y" * 11)).read_binary("big.bin")
     assert _binary_adapter(_BinaryHttp(b"z" * 10)).read_binary("ok.bin") == b"z" * 10
+
+
+# ---- _must_create fails closed on a path that cannot be validated
+
+def test_must_create_is_true_for_an_unvalidatable_path():
+    from memaix_gateway.tools.nc_files import _must_create
+
+    for bad in ("../x", "a/../../x", "x\x00y", "", "a//b/../../.."):
+        assert _must_create(bad, False, False) is True, bad
+    assert _must_create("plain/x.md", False, False) is False
+    assert _must_create("../x", False, True) is False  # the explicit flag still means "overwrite on purpose"

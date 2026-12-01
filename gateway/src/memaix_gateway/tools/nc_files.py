@@ -26,7 +26,8 @@ MAX_MCP_BINARY_BYTES = 5 * 1024 * 1024
 def _must_create(path: str, create_only: bool, protected) -> bool:
     """True when the write has to be create-only because the path is protected and
     the caller did not pass protected=true: the server's If-None-Match decides, so there is no
-    check-then-write race. An unvalidatable path is left to the write itself to refuse."""
+    check-then-write race. A path that cannot be validated cannot be judged unprotected,
+    so it is written create-only too (fail closed); the write itself refuses it anyway."""
     if not isinstance(protected, bool):
         raise ValueError("protected must be true or false")
     if create_only or protected:
@@ -34,7 +35,7 @@ def _must_create(path: str, create_only: bool, protected) -> bool:
     try:
         return is_protected(clean_path(path))
     except ValueError:
-        return False
+        return True
 
 
 def nc_files_list(acl: Acl, user_id: str, project: str, path: str = "/", *, _files) -> list[dict]:
