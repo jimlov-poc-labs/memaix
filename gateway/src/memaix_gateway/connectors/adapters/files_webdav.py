@@ -357,7 +357,7 @@ class WebDavFilesAdapter:
             last = attempt == RETRY_ATTEMPTS - 1
             try:
                 resp = self._dav(method, rel, **kwargs)
-            except (Unreachable, TransportError) as exc:
+            except TransportError as exc:  # Unreachable is a TransportError
                 if last or not (idempotent or isinstance(exc, Unreachable)):
                     raise
             else:
