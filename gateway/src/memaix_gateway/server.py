@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import sys
 from pathlib import Path
 from typing import NoReturn
@@ -45,6 +46,7 @@ from .tools import nc_trash as t_nc_trash
 from .tools import onboarding as t_onboarding
 from .tools import pm as t_pm
 from .tools import pm_engine as t_pm_engine
+from .tools import vault_trash as t_vault_trash
 from .tools import whoami as t_whoami
 from .tools.calendar import (
     CalendarAuthRequired,
@@ -348,8 +350,8 @@ def _maybe_record_timeline(user: str, project: str, tool: str, tail: tuple, kwar
         return
     if isinstance(result, dict) and result.get("pending"):
         return  # queued for outbox approval — nothing actually happened yet
-    if tool == "nc_files_delete" and isinstance(result, dict) and result.get("deleted") is False:
-        return  # a dry-run nc_files_delete answered "needs recursive/expected_count" — nothing happened
+    if tool in ("nc_files_delete", "files_delete") and isinstance(result, dict) and result.get("deleted") is False:
+        return  # a dry-run delete answered "needs recursive/expected_count" — nothing happened
     try:
         summary_fn, inverse_fn = handler
         summary = summary_fn(tail, kwargs, result)
@@ -410,24 +412,29 @@ def _is_nc_trash_ref(path) -> bool:
 REINDEX_MOVE_MAX = 200
 
 
-def _reindex_nc_move(user, project, tail, kwargs, result) -> None:
-    """After nc_files_move: drop the old nc_file refs (also those below a moved
+def _ref_bare(ref) -> str:
+    """An index ref without leading slash, "." / empty segments and ".." ("a//b/./c" -> "a/b/c")."""
+    return posixpath.normpath("/".join(vault_fs._split(str(ref)))).lstrip("/")
+
+
+def _reindex_moved(project: str, result, source_type: str, read_new) -> None:
+    """After a move: drop the old refs of *source_type* (also those below a moved
     folder) and index the new location -- but only for what was indexed before, and
     at most REINDEX_MOVE_MAX files per move (the rest are dropped from the index, not
-    re-read, and logged: search then finds them again after they are next written)."""
+    re-read, and logged: search then finds them again after they are next written).
+    *read_new(bare_path)* returns the text of a file at its new place."""
     if not isinstance(result, dict) or not result.get("moved"):
         return
     from .search.index import index_delete, index_upsert
 
     store = _get_search_store()
-    old, new = result["from"].strip("/"), result["to"].strip("/")
-    backend = _get_nc_files(project, user)
+    old, new = _ref_bare(result["from"]), _ref_bare(result["to"])
     reindexed = skipped = 0
-    for ref in store.refs(project, "nc_file"):
-        bare = ref.strip("/")
+    for ref in store.refs(project, source_type):
+        bare = _ref_bare(ref)
         if bare != old and not bare.startswith(old + "/"):
             continue
-        index_delete(store, project, "nc_file", ref)
+        index_delete(store, project, source_type, ref)
         if reindexed >= REINDEX_MOVE_MAX:
             skipped += 1
             continue
@@ -435,33 +442,57 @@ def _reindex_nc_move(user, project, tail, kwargs, result) -> None:
         new_bare = new + bare[len(old):]
         new_ref = ("/" + new_bare) if ref.startswith("/") else new_bare
         try:
-            text = backend.read_file("/" + new_bare)
+            text = read_new(new_bare)
         except Exception:
             logger.warning("search reindex after move could not read the new file", exc_info=True)
             continue
-        index_upsert(store, _get_search_embedder(), project, "nc_file", new_ref, new_ref, text)
+        index_upsert(store, _get_search_embedder(), project, source_type, new_ref, new_ref, text)
     if skipped:
         logger.warning("search reindex after a folder move: %d indexed files were dropped without being re-read (cap %d)", skipped, REINDEX_MOVE_MAX)
 
 
-def _reindex_nc_delete(user, project, tail, kwargs, result) -> None:
-    """After nc_files_delete: remove the object (and anything below it) from the index."""
+def _reindex_deleted(project: str, result, source_type: str) -> None:
+    """After a delete to the trash: remove the object (and anything below it) from the index."""
     if not isinstance(result, dict) or result.get("deleted") is not True:
         return
     from .search.index import index_delete
 
     store = _get_search_store()
-    old = result["original_path"].strip("/")
-    for ref in store.refs(project, "nc_file"):
-        bare = ref.strip("/")
+    old = _ref_bare(result["original_path"])
+    for ref in store.refs(project, source_type):
+        bare = _ref_bare(ref)
         if bare == old or bare.startswith(old + "/"):
-            index_delete(store, project, "nc_file", ref)
+            index_delete(store, project, source_type, ref)
+
+
+def _reindex_nc_move(user, project, tail, kwargs, result) -> None:
+    backend = _get_nc_files(project, user)
+    _reindex_moved(project, result, "nc_file", lambda bare: backend.read_file("/" + bare))
+
+
+def _reindex_nc_delete(user, project, tail, kwargs, result) -> None:
+    _reindex_deleted(project, result, "nc_file")
+
+
+def _read_vault_text(project: str, bare: str) -> str:
+    vault = Path(_get_acl().resource(project, "vault"))
+    return vault_fs.read_text(vault, vault / bare, user_facing=True)
+
+
+def _reindex_vault_move(user, project, tail, kwargs, result) -> None:
+    _reindex_moved(project, result, "file", lambda bare: _read_vault_text(project, bare))
+
+
+def _reindex_vault_delete(user, project, tail, kwargs, result) -> None:
+    _reindex_deleted(project, result, "file")
 
 
 # Tools whose search-index effect is more than one upsert (best effort, same guard).
 SEARCH_REINDEX_HOOKS = {
     "nc_files_move": _reindex_nc_move,
     "nc_files_delete": _reindex_nc_delete,
+    "files_move": _reindex_vault_move,
+    "files_delete": _reindex_vault_delete,
 }
 
 
@@ -520,9 +551,21 @@ def _undo_nc_files_move(acl, user, project, **args):
     return result
 
 
+def _undo_files_move(acl, user, project, **args):
+    """timeline_undo executor for files_move: the inverse move through the same tool
+    (role, protected-path, state and .trash checks apply), plus the search-index update."""
+    result = t_vault_trash.files_move(
+        acl, user, project, args["from_path"], args["to_path"], False, bool(args.get("protected")),
+        _trash=_get_trash(), _client_id=_caller_client_id(),
+    )
+    _maybe_index_for_search(user, project, "files_move", (), {}, result)
+    return result
+
+
 def _undo_trash_restore(acl, user, project, **args):
-    return t_nc_trash.trash_restore(
-        acl, user, project, args["trash_id"], None, _files=_get_nc_files(project, user), _trash=_get_trash(),
+    """The record says which layer the object is in; the Nextcloud backend is built only for a Nextcloud entry."""
+    return t_vault_trash.trash_restore(
+        acl, user, project, args["trash_id"], None, _trash=_get_trash(), _nc_files=lambda: _get_nc_files(project, user),
     )
 
 
@@ -1900,19 +1943,57 @@ def files_read(project: str, path: str) -> str:
 
 
 @mcp.tool()
-def files_write(project: str, path: str, content: str) -> str:
+def files_write(project: str, path: str, content: str, protected: bool = False) -> str:
     """Write a file to a project vault.
 
     backlog/, pm/, memory/ and shared/onboarding-interview.md need owner;
     collaborators use the backlog_*, pm_*, memory_* tools, which validate input.
+    Overwriting an EXISTING file under decisions/ or agent/, or named *-approved*
+    or *-draft-N*, needs protected=true; new files there are created without it.
     """
-    return _tool_call("files_write", project, t_files.write_file, path, content)
+    return _tool_call("files_write", project, t_files.write_file, path, content, protected)
 
 
 @mcp.tool()
 def files_search(project: str, query: str, path: str = "/") -> list:
     """Search file contents in a project vault."""
     return _tool_call("files_search", project, t_files.search_files, query, path)
+
+
+@mcp.tool()
+def files_move(
+    project: str, from_path: str, to_path: str, overwrite: bool = False, protected: bool = False,
+) -> dict:
+    """Move or rename a file or folder in the project's local vault (collaborator).
+    Refuses if the destination exists unless overwrite=true (file over file), in which
+    case the old destination goes to the trash first (see trash_list). Creates missing
+    folders. memory/, backlog/, pm/ and the onboarding prompt are managed by their own
+    tools and can never be moved here; neither can reserved names, profile files or
+    symbolic links. Paths under decisions/ or agent/ and files named *-approved* or
+    *-draft-N* need protected=true. `.trash` is reserved."""
+    return _tool_call(
+        "files_move", project, t_vault_trash.files_move, from_path, to_path, overwrite, protected,
+        _trash=_get_trash(), _client_id=_caller_client_id(),
+    )
+
+
+@mcp.tool()
+def files_delete(
+    project: str, path: str, reason: str, recursive: bool = False, expected_count: int | None = None,
+    protected: bool = False,
+) -> dict:
+    """"Delete" a file or folder in the project's local vault (collaborator). Nothing is
+    destroyed: the object moves to the project's trash for 14 days (restore with
+    trash_restore). reason is required (1-500 chars). A folder needs recursive=true AND
+    expected_count=<number of files>; without them the call only reports the count and a
+    sample. memory/, backlog/, pm/ and the onboarding prompt can never be deleted here
+    (use memory_*, backlog_*, pm_*); neither can reserved names, profile files or
+    symbolic links. Paths under decisions/ or agent/ and files named *-approved* or
+    *-draft-N* need protected=true."""
+    return _tool_call(
+        "files_delete", project, t_vault_trash.files_delete, path, reason, recursive, expected_count, protected,
+        _trash=_get_trash(), _client_id=_caller_client_id(),
+    )
 
 
 # ------------------------------------------------------------------
@@ -2495,33 +2576,38 @@ def nc_files_read(project: str, path: str) -> str:
 
 
 @mcp.tool()
-def nc_files_write(project: str, path: str, content: str, create_only: bool = False) -> str:
+def nc_files_write(project: str, path: str, content: str, create_only: bool = False, protected: bool = False) -> str:
     """Write a text file (md, txt, ...) to the project's linked Nextcloud files —
     indexed for search_all. Missing folders are created. create_only=true
-    refuses to overwrite an existing file (use it for manuscript versions)."""
+    refuses to overwrite an existing file (use it for manuscript versions).
+    Overwriting an EXISTING file under decisions/ or agent/, or named *-approved*
+    or *-draft-N*, needs protected=true; new files there are created without it."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
         user, project, "nc_files_write", t_nc_files.nc_files_write, acl, user, project, path, content, create_only,
-        _files=backend,
+        protected, _files=backend,
     )
 
 
 @mcp.tool()
-def nc_files_write_binary(project: str, path: str, content_base64: str, create_only: bool = True) -> dict:
+def nc_files_write_binary(
+    project: str, path: str, content_base64: str, create_only: bool = True, protected: bool = False,
+) -> dict:
     """Write a binary file (e.g. PDF) given as base64 to the project's Nextcloud
     files (max 5 MB here). Standard base64 with = padding (whitespace ignored). Never
-    overwrites unless create_only=false (nc_files_write defaults to false). Returns
-    size and sha256; verify with nc_files_read_binary."""
+    overwrites unless create_only=false (nc_files_write defaults to false). Overwriting
+    a protected file (decisions/, agent/, *-approved*, *-draft-N*) also needs protected=true.
+    Returns size and sha256; verify with nc_files_read_binary."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
         user, project, "nc_files_write_binary", t_nc_files.nc_files_write_binary,
-        acl, user, project, path, content_base64, create_only, _files=backend,
+        acl, user, project, path, content_base64, create_only, protected, _files=backend,
     )
 
 
@@ -2614,9 +2700,9 @@ def nc_files_delete(
 
 @mcp.tool()
 def trash_list(project: str, limit: int = 100, offset: int = 0) -> list:
-    """List what is in this project's trash (collaborator): trash_id, original_path,
-    kind, file_count, who deleted it and when, reason, purge_after, shares_revoked.
-    Other projects' trash is never shown."""
+    """List what is in this project's trash, vault and Nextcloud (collaborator): trash_id,
+    store ("vault" or "nextcloud"), original_path, kind, file_count, who deleted it and
+    when, reason, purge_after, shares_revoked. Other projects' trash is never shown."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
@@ -2625,17 +2711,16 @@ def trash_list(project: str, limit: int = 100, offset: int = 0) -> list:
 
 @mcp.tool()
 def trash_restore(project: str, trash_id: str, to_path: str | None = None) -> dict:
-    """Restore a trashed file or folder (same bytes) to its original path, or to
-    to_path. Refuses if the destination is occupied. The project owner may restore
+    """Restore a trashed file or folder (same bytes), from the vault or from Nextcloud
+    (the entry says which), to its original path, or to to_path. Refuses if the destination is occupied. The project owner may restore
     anything; a collaborator only what they deleted themselves. No shares are
     restored (all kinds are revoked when an object is deleted)."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
-    backend = _get_nc_files(project, user)
     return _audited(
-        user, project, "trash_restore", t_nc_trash.trash_restore, acl, user, project, trash_id, to_path,
-        _files=backend, _trash=_get_trash(),
+        user, project, "trash_restore", t_vault_trash.trash_restore, acl, user, project, trash_id, to_path,
+        _trash=_get_trash(), _nc_files=lambda: _get_nc_files(project, user),
     )
 
 
@@ -2643,18 +2728,21 @@ def trash_restore(project: str, trash_id: str, to_path: str | None = None) -> di
 def nc_generate_report(
     project: str, path: str, kind: str = "status", audience: str = "team",
     scenario_id: int | None = None, period_start: str | None = None, period_end: str | None = None,
+    protected: bool = False,
 ) -> dict:
     """Render a pm_report() rollup (milestones/variance/RAID/utilization) as
     a real .odt file and write it to the project's linked Nextcloud files —
     for sharing a status report with stakeholders as a document, not just
-    structured data. Same kind/audience options as pm_report."""
+    structured data. Same kind/audience options as pm_report. An existing file
+    is overwritten, except a protected path (decisions/, agent/, *-approved*,
+    *-draft-N*): that needs protected=true, as for nc_files_write."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
         user, project, "nc_generate_report", t_nc_docgen.nc_generate_report,
-        acl, user, project, path, kind, audience, scenario_id, period_start, period_end,
+        acl, user, project, path, kind, audience, scenario_id, period_start, period_end, protected,
         _files=backend, _pm=_get_pm(),
     )
 

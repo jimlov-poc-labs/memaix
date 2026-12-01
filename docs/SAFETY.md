@@ -47,9 +47,17 @@ AI:n får **aldrig** hela inkorgen/mappträdet/10 års trådar i kontexten.
 
 ## 8. Destruktiva åtgärder kräver bekräftelse
 Som `email_send` (utkast-bara) gäller för **alla destruktiva åtgärder**: `email_delete`,
-`email_move`, `calendar_delete/cancel`, `files_delete`. Standard: AI:n får **inte** utföra dem utan
-**explicit mänsklig bekräftelse**. Skyddar mot att en felresonerande AI raderar viktig data — och
-mot juridiskt ansvar. Konfigurerbart per verktyg, default = bekräfta.
+`calendar_delete/cancel` och verklig radering av filer (`trash_purge`). Standard: AI:n får **inte**
+utföra dem utan **explicit mänsklig bekräftelse**. Skyddar mot att en felresonerande AI raderar
+viktig data — och mot juridiskt ansvar. Konfigurerbart per verktyg, default = bekräfta.
+
+**Undantag, beslutat av Jimmy 2026-12-01:** *mjuk radering* av filer (`files_delete` och
+`nc_files_delete`, som bara flyttar objektet till projektets `.trash/` och loggar det) och
+filflytt (`files_move`, `nc_files_move`) kräver ingen bekräftelse. De kan ångras i minst 14 dagar
+(`trash_restore`), är begränsade av samma spärrar som skrivverktygen (state, skyddade sökvägar,
+rekursiv radering kräver antal) och syns i tidslinjen. Verklig radering (`trash_purge`, fas 3) är
+bara tillåten för projektets ägare, tidigast 14 dagar efter raderingen, och kräver godkännande i
+utkorgen. `email_move` räknas som tidigare som destruktiv.
 
 ## 9. MFA för admin & setup
 Setup-UI och admin-åtgärder kräver **MFA** (TOTP/WebAuthn), inte bara engångstoken. En komprometterad

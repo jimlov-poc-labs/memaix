@@ -132,6 +132,26 @@ def _nc_delete_inverse(tail: tuple, kwargs: dict, result: dict) -> dict | None:
     return {"tool": "trash_restore", "args": {"trash_id": result["trash_id"]}}
 
 
+def _vault_move_summary(tail: tuple, kwargs: dict, result: dict) -> str:
+    res = result if _is_dict(result) else {}
+    return f"Flyttade {res.get('from', '?')} till {res.get('to', '?')} i valvet"
+
+
+def _vault_move_inverse(tail: tuple, kwargs: dict, result: dict) -> dict | None:
+    if not _is_dict(result) or result.get("moved") is not True:
+        return None
+    old, new = result.get("from"), result.get("to")
+    if not old or not new:
+        return None
+    # Same flag as the original; an overwrite-move's old target stays in the trash.
+    return {"tool": "files_move", "args": {"from_path": new, "to_path": old, "protected": bool(result.get("protected"))}}
+
+
+def _vault_delete_summary(tail: tuple, kwargs: dict, result: dict) -> str:
+    res = result if _is_dict(result) else {}
+    return f"Flyttade {res.get('original_path', '?')} i valvet till soptunnan"
+
+
 # ------------------------------------------------------------------
 # Outgoing mail — logged, never undoable (a sent mail can't be recalled)
 # ------------------------------------------------------------------
@@ -163,6 +183,8 @@ TOOL_HANDLERS: dict[str, tuple[SummaryBuilder, InverseBuilder]] = {
     "backlog_add": (_backlog_add_summary, _backlog_add_inverse),
     "nc_files_move": (_nc_move_summary, _nc_move_inverse),
     "nc_files_delete": (_nc_delete_summary, _nc_delete_inverse),
+    "files_move": (_vault_move_summary, _vault_move_inverse),
+    "files_delete": (_vault_delete_summary, _nc_delete_inverse),  # trash_restore finds the layer from the record
     "email_send": (_mail_summary("Skickade"), _no_inverse),
     "email_forward": (_mail_summary("Vidarebefordrade"), _no_inverse),
     "email_reply": (_mail_summary("Svarade på"), _no_inverse),

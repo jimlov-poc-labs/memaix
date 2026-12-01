@@ -151,7 +151,8 @@ def _is_empty_commit(proc: subprocess.CompletedProcess) -> bool:
 
 
 def _exclude_internal(vault: Path) -> None:
-    """Guarantee .memaix* never gets staged, whatever .gitignore says.
+    """Guarantee .memaix* and .trash/ (files_delete's soft-delete area) never get
+    staged, whatever .gitignore says.
 
     Written to .git/info/exclude (not the user-writable .gitignore), so older
     vaults and overwritten .gitignore files are covered too.
@@ -164,10 +165,11 @@ def _exclude_internal(vault: Path) -> None:
         path = vault / path
     try:
         have = path.read_text().splitlines() if path.exists() else []
-        if ".memaix*" not in have:
+        missing = [line for line in (".memaix*", ".trash/") if line not in have]
+        if missing:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a") as fh:
-                fh.write(("\n" if have and not path.read_text().endswith("\n") else "") + ".memaix*\n")
+                fh.write(("\n" if have and not path.read_text().endswith("\n") else "") + "".join(f"{m}\n" for m in missing))
     except OSError:
         pass
 
@@ -182,6 +184,9 @@ _KEEP_OUT = [
     ":(exclude,icase,glob).memaix*/**",
     ":(exclude,icase,glob)**/.memaix*",
     ":(exclude,icase,glob)**/.memaix*/**",
+    # (`**/` also matches the root; a bare `.trash` pathspec makes `git add` fail with "paths are ignored")
+    ":(exclude,icase,glob)**/.trash",
+    ":(exclude,icase,glob)**/.trash/**",
     ":(exclude,icase,glob)*/.gitignore",
     ":(exclude,icase,glob)*/**/.gitignore",
 ]
@@ -193,7 +198,7 @@ def _split_paths(vault: Path, paths: list[str]) -> tuple[list[str], list[str]]:
     dirs: list[str] = []
     for p in paths:
         parts = Path(p).parts
-        if any(c.lower().startswith(".memaix") for c in parts):
+        if any(c.lower().startswith(".memaix") or c.lower() == ".trash" for c in parts):
             continue
         if len(parts) > 1 and parts[-1].lower() == ".gitignore":
             continue

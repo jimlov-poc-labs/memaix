@@ -10,25 +10,29 @@ from io import BytesIO
 
 import pytest
 
+import memaix_gateway.connectors.registry as registry_mod
 from memaix_gateway import server
 from memaix_gateway.acl import AccessDenied, Acl
+from memaix_gateway.connectors.adapters.files_webdav import FileExists
+from memaix_gateway.connectors.registry import ConnectorRegistry, ConnectorSpec
+from memaix_gateway.notify.store import NotifyStore
 from memaix_gateway.outbox.queue import ActionQueue
 from memaix_gateway.pm.store import PMStore
-from memaix_gateway.safety.audit import AuditLog
-from memaix_gateway.notify.store import NotifyStore
 from memaix_gateway.rules.store import RulesStore
+from memaix_gateway.safety.audit import AuditLog
 from memaix_gateway.search.store import EmbeddingStore
 from memaix_gateway.timeline.store import ActionsStore
-import memaix_gateway.connectors.registry as registry_mod
-from memaix_gateway.connectors.registry import ConnectorRegistry, ConnectorSpec
 
 
 class _FakeFilesBackend:
     def __init__(self):
         self.written: dict[str, bytes] = {}
 
-    def write_binary(self, path, data):
-        self.written[path.strip("/")] = data
+    def write_binary(self, path, data, *, create_only=False):
+        key = path.strip("/")
+        if create_only and key in self.written:
+            raise FileExists(key)
+        self.written[key] = data
         return f"ok: {path}"
 
 
@@ -102,3 +106,48 @@ def test_nc_generate_report_is_audited(wired):
     server.nc_generate_report("proj", "reports/status.odt")
     tools = [e["tool"] for e in server._get_audit().tail(5)]
     assert "nc_generate_report" in tools
+
+
+# ---- protected paths: the report is a write like any other (docs: nc_files_write)
+
+@pytest.mark.parametrize("path", [
+    "decisions/x.odt", "agent/notes.odt", "reports/q1-approved.odt", "reports/q1-draft-2.odt", "Decisions/x.odt",
+])
+def test_report_over_an_existing_protected_file_needs_the_flag(wired, path):
+    _, _, backend = wired
+    backend.written[path.strip("/")] = b"approved original"
+    with pytest.raises(ValueError, match="protected"):
+        server.nc_generate_report("proj", path)
+    assert backend.written[path.strip("/")] == b"approved original"
+    server.nc_generate_report("proj", path, protected=True)
+    assert backend.written[path.strip("/")] != b"approved original"
+
+
+def test_report_to_a_new_protected_path_is_created_without_the_flag(wired):
+    _, _, backend = wired
+    server.nc_generate_report("proj", "decisions/new.odt")
+    assert "decisions/new.odt" in backend.written
+
+
+def test_report_over_an_ordinary_existing_file_still_overwrites(wired):
+    _, _, backend = wired
+    backend.written["reports/status.odt"] = b"old"
+    server.nc_generate_report("proj", "reports/status.odt")
+    assert backend.written["reports/status.odt"] != b"old"
+
+
+def test_report_protected_flag_must_be_a_boolean(wired):
+    _, _, backend = wired
+    with pytest.raises(ValueError, match="protected must be true or false"):
+        server.nc_generate_report("proj", "decisions/x.odt", protected="yes")
+    assert backend.written == {}
+
+
+def test_report_with_an_invalid_path_never_overwrites(wired):
+    """Fail closed: a path that cannot be checked is written create-only."""
+    _, _, backend = wired
+    bad = "reports/x\x00.odt"  # clean_path refuses it; the fake backend would accept it
+    backend.written[bad] = b"old"
+    with pytest.raises(ValueError, match="protected"):
+        server.nc_generate_report("proj", bad)
+    assert backend.written[bad] == b"old"

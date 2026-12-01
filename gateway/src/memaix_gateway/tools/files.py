@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .. import vault_fs
 from ..acl import Acl
+from .nc_trash import PROTECTED_OVERWRITE_MSG, is_protected
 
 # Kept as a name here for callers/tests; the limit itself lives in vault_fs.
 MAX_WRITE_BYTES = vault_fs.MAX_WRITE_BYTES
@@ -110,9 +111,20 @@ def read_file(acl: Acl, user_id: str, project: str, path: str) -> str:
     return vault_fs.read_text(vault, target, user_facing=True)
 
 
-def write_file(acl: Acl, user_id: str, project: str, path: str, content: str) -> str:
-    """Write text content to a file inside project vault."""
+def _protected_spelling(vault: Path, path: str, target: Path) -> bool:
+    """True if any spelling of the target (as given, lexical, resolved) is a protected
+    path (decisions/ or agent/ first, or a -approved / -draft-N name)."""
+    given = path.lstrip("/")
+    return any(is_protected("/".join(rel)) for rel in vault_fs.write_spellings(vault, given, target))
+
+
+def write_file(acl: Acl, user_id: str, project: str, path: str, content: str, protected: bool = False) -> str:
+    """Write text content to a file inside project vault. A protected path
+    (decisions/, agent/, *-approved*, *-draft-N*) may be created freely but an
+    EXISTING file there is only overwritten with protected=true."""
     acl.enforce(user_id, project, "collaborator")
+    if not isinstance(protected, bool):
+        raise ValueError("protected must be true or false")
     vault = _vault(acl, project)
     target = _safe(vault, path)
     _guard_single_store(acl, project, vault, path, target)
@@ -125,7 +137,12 @@ def write_file(acl: Acl, user_id: str, project: str, path: str, content: str) ->
         is_owner = True
     except Exception:  # AccessDenied or anything unexpected: fail closed
         is_owner = False
-    vault_fs.write_text(vault, target, content, user_facing=True, owner=is_owner)
+    exclusive = not protected and _protected_spelling(vault, path, target)
+    try:
+        with vault_fs.vault_lock(vault.resolve()):  # the same lock as files_move / files_delete / trash_restore
+            vault_fs.write_text(vault, target, content, user_facing=True, owner=is_owner, exclusive=exclusive)
+    except vault_fs.ExclusiveExists:
+        raise ValueError(PROTECTED_OVERWRITE_MSG) from None
     return f"ok: {path}"
 
 

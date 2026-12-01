@@ -92,7 +92,7 @@ projektets länkade Nextcloud-filer. `nextcloud/docgen.py`'s `render_odt` bygger
 filen för hand (zip + tre XML-filer: `mimetype`/`META-INF/manifest.xml`/
 `content.xml`) — ingen `python-docx`/`odfpy`-dependency för något så här smalt
 ("en enkel mall", inte ett mallmotor-system). `WebDavFilesAdapter` fick en ny
-`write_binary(path, data: bytes)` — `write_file`s `content: str` hade tvingat en
+`write_binary(path, data: bytes, create_only=False)` — `write_file`s `content: str` hade tvingat en
 UTF-8-encode som förstört ODT:ns binära zip-data. Delning som Nextcloud-länk
 (nästa steg efter att filen finns) är inte byggt — ingen `share_link`-verktyg
 finns än; filen är åtkomlig genom att öppna den i Nextclouds egna filwebbläsare.
@@ -224,7 +224,7 @@ roll för minne/backlog/PM (`memory/`, `backlog/`, `pm/`, onboarding), som forts
 ### Flytt, radering och soptunna (fas 1)
 
 Bakgrund: klienter ska kunna flytta och "radera" filer i Nextcloud utan att något kan gå förlorat. Fas 1
-gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, ingen automatisk rensning).
+gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, ingen spegling, ingen automatisk rensning).
 
 - **`nc_files_move(project, from_path, to_path, overwrite=false, check_references=false, protected=false)`**
   (collaborator). Nekar om målet finns; med `overwrite=true` flyttas det gamla målet *först* till soptunnan
@@ -261,7 +261,8 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   räknar per typ (`public`, `email`, `user`, `group`, `other`) plus `count` och `expires`. Delningar av
   *föräldramappen* (t.ex. projektets huvudmapp) berörs inte, och `trash_restore` återskapar inga delningar. Adaptern har ingen `DELETE` mot WebDAV; den enda HTTP DELETE som skickas är OCS-återkallelsen
   av en delning.
-- **`trash_list(project, limit=100, offset=0)`** (collaborator): projektets aktiva poster (trash_id,
+- **`trash_list(project, limit=100, offset=0)`** (collaborator): projektets aktiva poster (trash_id, store
+  (`nextcloud` eller `vault`, fas 2),
   original_path, kind, file_count, deleted_by, client_id, deleted_at, reason, purge_after, shares_revoked, status).
   `status` är `active`, `pending_stale` för en radering vars flytt lämnades osäker och är äldre än 5 minuter (posten
   har `original_path`; `trash_restore` återkallar delningar på objektet i `.trash` först; finns objektet inte där behålls
@@ -296,7 +297,7 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   - Soptunnans databas (`MEMAIX_TRASH_DB`) måste med i backup; utan den går inget i `.trash` att återställa.
   - Återställda filer indexeras inte om (kör `search_reindex` eller skriv filen igen).
   - Att ångra en överskrivande flytt för inte tillbaka det gamla målet; ta det ur soptunnan.
-  - `nc_files_write` och `nc_files_write_binary(create_only=false)` kan fortfarande skriva över skyddade filer. Känt glapp utanför fas 1 (noterat i backlog).
+  - `nc_files_write` och `nc_files_write_binary(create_only=false)` kunde i fas 1 skriva över skyddade filer; stängt i fas 2, se "Skrivning över skyddade filer" nedan.
   - Alla delningar på ett raderat objekt tas bort och inga delningar återställs vid restore.
   - `.Trash`, `.TRASH` och andra skrivningar av `.trash` nekas som reserverat namn (skiftlägesokänsligt, på alla djup). Delningar av föräldramappen berörs inte.
   - Procent-kodade varianter som `%2etrash` behandlas som literalt namn och blir en vanlig mapp (de nekas inte, men når aldrig `.trash`).
@@ -304,8 +305,89 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   - Claim-tiden för en återställning lagras i kolumnen `claim_at`; `restored_at` är bara den verkliga återställningstiden. Kolumnen finns i det nya schemat (fas 1 är osläppt, ingen migrering): en äldre `trash.db` från ett tidigare bygge måste tas bort.
   - Efter en flytt av en mapp indexeras högst 200 filer om (`REINDEX_MOVE_MAX`); övriga tas bort ur indexet utan att läsas om och loggas.
   - Kostnadstak: referenssökning och mappträd-räkning har små tak (se ovan); ingen ny kvotinfrastruktur.
-- **Ej gjort (fas 2+):** valvsverktyg (`files_move/delete`), riktig rensning efter `purge_after`, spegling/`sync_mode`,
+- **Ej gjort (fas 3+):** riktig rensning efter `purge_after`, spegling/`sync_mode`,
   automatisk rensning, återindexering av återställda filer (kör `search_reindex`-flödet eller skriv filen igen).
+
+### Skrivning över skyddade filer (fas 2, del A)
+
+`files_write`, `nc_files_write` och `nc_files_write_binary` har den valfria parametern `protected` (standard `false`,
+bakåtkompatibel). Skriver anropet över en BEFINTLIG fil vars sökväg är skyddad (samma regel och samma funktion
+`is_protected` som för flytt och radering: första komponenten `decisions` eller `agent`, eller ett filnamn som matchar
+`-approved` / `-draft-<siffra>`, skiftläges-, unicode- och nollbreddsvikt) krävs `protected=true`; annars nekas anropet
+med ett fast fel som nämner flaggan. NYA filer i skyddade mappar skapas utan flagga (beslut och utkast är append-only),
+och `create_only=true` går alltid. Spärren är atomär, inte stat-sedan-skriv: utan flagga skrivs en skyddad sökväg med
+exklusiv skapning (Nextcloud: `If-None-Match: *`; valvet: `O_CREAT|O_EXCL`), så en fil som dyker upp mitt i skrivningen
+aldrig skrivs över. Valvet kontrollerar alla stavningar (som skriven, normaliserad lexikalt och upplöst), så en
+symlänk in i `decisions/` ser skyddad ut. Samma spärr på text och binärt, i båda lagren.
+Även `nc_generate_report` följer spärren: `protected=true` krävs för att skriva en rapport över en BEFINTLIG skyddad fil
+(samma regel och samma felsträng som `nc_files_write`); en vanlig rapportväg skrivs över som förut, och en ny skyddad
+sökväg skapas utan flagga. En sökväg som inte går att validera skrivs alltid exklusivt (stänger, öppnar aldrig).
+Webbuppladdningen (`put_stream`, `If-None-Match: *`) skriver aldrig över. Andra skrivvägar som granskats: `nc_tasks`,
+`notes_sync` och `deck_sync` skriver uppgifter, anteckningar och kort via CalDAV/Notes/Deck, inte filer; `files_migrate`
+skapar bara (`create_only`); valvets egna verktyg (`memory_*`, `backlog_*`, `pm_*`, onboarding) skriver till sina
+state-sökvägar, som aldrig är `decisions/` eller `agent/`.
+
+### Flytt, radering och soptunna: valvet (fas 2)
+
+Samma semantik som fas 1, för det lokala valvet. Implementation: `tools/vault_trash.py` (verktygen
+`files_move`/`files_delete` och `trash_restore` för båda lagren).
+
+- **`files_move(project, from_path, to_path, overwrite=false, protected=false)`** och
+  **`files_delete(project, path, reason, recursive=false, expected_count=null, protected=false)`** (collaborator;
+  reader nekas). `files_delete` raderar aldrig: objektet flyttas med `os.rename` till
+  `<valv>/.trash/<UTC-stämpel>-<trash_id>/<ursprunglig sökväg>`. Mapp: `recursive=true` och `expected_count` krävs,
+  annars bara antal och urval. `reason` 1-500. Tak: 10 000 poster, 500 mappar, djup 64 (fail closed, felet börjar med
+  `too_large`). `overwrite=true` skickar det gamla målet till soptunnan först (bara fil över fil). `protected` som i
+  fas 1. Svar och felsträngar innehåller aldrig sökväg, reason, OS-felstext eller innehåll.
+- **State nekas, för alla roller:** `memory/`, `backlog/`, `pm/` och `shared/onboarding-interview.md` kan aldrig
+  flyttas eller raderas (de har egna verktyg `memory_*`/`backlog_*`/`pm_*` som validerar), inte heller profilfiler
+  (`shared/om-*.md`), reserverade namn (`.git*`, `.memaix*`, `.trash`) eller per-användar-/systemkataloger. Testet är
+  `vault_fs.is_owner_write_only`, som över-blockerar (skiftläge, unicode, nollbredd, 8.3-namn) och därför bara används
+  för att NEKA. Både källa och mål prövas, i alla stavningar (`vault_fs.check(user_facing=True)` som skriven och upplöst,
+  plus `write_spellings`), före varje existenskontroll och före varje biverkan. En mapp skannas: innehåller den ett
+  state-, profil- eller reserverat namn, en symlänk eller en specialfil nekas hela mappen, och vid flytt prövas varje
+  post även på sin NYA plats (en mapp kan inte flyttas till `shared` och där skapa `om-*.md`).
+- **Symlänkar följs aldrig:** varje katalog på vägen öppnas med `O_NOFOLLOW` via filbeskrivare och flytten är
+  `os.rename(src_dir_fd=, dst_dir_fd=)`, så en länk som byts in efter kontrollen nekas i stället för att följas
+  (inget omlöses). Källa, mål, någon komponent eller något inuti en mapp som är en länk nekas. Efter flytten kontrolleras
+  att källan saknas och målet finns; vid fel läses faktiskt läge innan felet väljs.
+- **Ordning (som fas 1):** validera, skapa `.trash/<stämpel>-<id>/` (ny mapp, får inte finnas), skriv posten som `pending`,
+  flytta, verifiera, gör posten `active`. Misslyckas aktiveringen flyttas objektet tillbaka. En krasch mellan flytt och
+  post lämnar en `pending`-post (syns som `pending_stale` efter 5 minuter, kan återställas). Inget anrop till
+  `unlink`/`rmtree` finns i modulen. Den enda borttagningen är `os.rmdir` av EN tom mapp i taget (djupast först, via
+  katalogbeskrivare, aldrig rekursivt) som ett nekat `files_delete` just skapat under `.trash`; en mapp som inte är tom
+  lämnas. Tomma `.trash`-mappar efter en återställning blir kvar (fas 3 städar).
+- **Race och lås:** ett lås per valv (`vault_fs.vault_lock`) tas av `files_move`, `files_delete`, `trash_restore` och
+  `files_write`. Det gäller bara inom en process; gatewayn kör EN process (`uvicorn.run` utan `workers`) och FastMCP kör
+  synkrona verktyg direkt på händelseloopen, så verktygsanrop körs i praktiken efter varandra; trådar finns bara för
+  webbuppladdningen (`run_in_threadpool`). Flytten är `renameat2(RENAME_NOREPLACE)` via ctypes där den finns (Linux, glibc
+  2.28+): ett mål som dyker upp mellan kontrollen och flytten ersätts aldrig utan ger "destination already exists"
+  (vid `overwrite=true` står det att det gamla målet redan ligger i soptunnan). Där funktionen saknas (macOS, äldre
+  kärna eller filsystem utan flaggan: `ENOSYS`/`EINVAL`) används kontrollen följd av `os.rename`; då kan en ANNAN process
+  som skapar målet inom mikrosekunderna emellan få det ersatt (inte via gatewayns egna verktyg). Samma filsystem krävs;
+  `EXDEV` ger ett fast fel, aldrig kopiera+radera. Renameat2-vägen är testad med en simulerad kärna och, på Linux, mot den
+  riktiga funktionen i testsviten; den är inte körd mot någon driftkärna ännu.
+- **Samma objekt:** är målet samma objekt som källan (andra skiftläget eller Unicode-formen på ett filsystem som viker
+  dem, eller en hårdlänk; jämförs på inod, inte på antagande om filsystemet) nekas flytten med en tydlig text och ingenting
+  skickas till soptunnan. En mapp som flyttas in i sig själv under annan stavning ("destination is inside the source
+  folder") fångas på samma sätt. Skiftlägesbyte görs i två steg via ett tillfälligt namn.
+- **`.trash` är reserverat i valvet** (`vault_fs.is_reserved`, normaliserat exakt `.trash` samt `TRASH~1`, på alla djup):
+  inga andra files_*-verktyg, ingen listning (`iter_dir`/`iter_files`), ingen sökning och ingen indexering når eller visar
+  det. Bara `vault_trash` når det, via katalogbeskrivare. Namnet är reserverat i valvets rot och på alla djup: en
+  befintlig mapp som heter `.trash` (t.ex. från Obsidian) blir osynlig för listning och sökning och kan inte läsas eller
+  skrivas med files_*-verktygen; döp om den i valvet innan verktygen används. Git: `.trash/` läggs i `.git/info/exclude` och `**/.trash`
+  undantas vid `git add -A`, så soptunnan hamnar aldrig i valvets git-historik. En fil som var spårad och flyttas till
+  soptunnan syns som borttagen vid nästa commit; dess tidigare innehåll finns kvar i git-historiken.
+- **`trash_list`** visar båda lagren (fältet `store`: `vault` eller `nextcloud`). **`trash_restore`** väljer lager efter
+  posten; Nextcloud-backenden byggs bara för en Nextcloud-post (ett valvsprojekt utan Nextcloud fungerar). Behörighet
+  som i fas 1: ägare/admin allt, annars bara den som raderade. Återställning till upptaget mål nekas; `to_path` får inte
+  vara skyddad, state, profil eller reserverad; en mapp i soptunnan skannas igen före återställning. Inga delningar finns i valvet.
+- **Tidslinje och sök:** `files_move`/`files_delete` loggas; ångra = flytta tillbaka respektive `trash_restore`
+  (samma spärrar, samma roller). Sökindexet (`file`) följer med flytt och radering för det som redan var indexerat;
+  `.trash` indexeras aldrig. Återställda filer indexeras inte om.
+- **Ej gjort:** rensning efter `purge_after`, automatisk rensning, `sync_mode`, spegling; versionshantering.
+  `single_file_store`-projekt får använda `files_move`/`files_delete` utan `_guard_single_store`: de skapar inget nytt
+  innehåll utan flyttar bara filer som redan ligger i valvet (beslut: lämnat så).
 
 **Förtydliganden efter granskning (PR #269):**
 

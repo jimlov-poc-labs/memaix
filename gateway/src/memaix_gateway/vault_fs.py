@@ -13,7 +13,9 @@ layer use too:
   vault, and
 * no component of either may be reserved: `.git`, `.gitignore` (at any
   depth: a nested one can negate the `.memaix*` exclusion), `.gitmodules`,
-  `.gitattributes` or `.memaix*`. Names are compared *exactly* after
+  `.gitattributes`, `.memaix*` or `.trash` (the soft-delete area of
+  files_delete: only tools/vault_trash.py, which never goes through `check`
+  for it, may address it). Names are compared *exactly* after
   normalisation (`.github` and `.gitkeep` are ordinary names), where
   normalisation folds what a filesystem folds: Unicode compatibility forms,
   invisible/format characters, case, trailing dots and spaces, NTFS stream
@@ -46,12 +48,17 @@ import fnmatch
 import os
 import posixpath
 import re
+import threading
 import unicodedata
 from pathlib import Path
 
 
 class VaultPathError(ValueError):
     """A path is outside the vault or names reserved state."""
+
+
+class ExclusiveExists(FileExistsError):
+    """write_text(exclusive=True) found the file already there (not: a parent that is a file)."""
 
 
 # 1 MiB of UTF-8. Notes are text; this stops a collaborator filling the disk.
@@ -76,9 +83,11 @@ RESERVED_ROOT = frozenset(
 )
 
 _GIT_NAMES = frozenset({".git", ".gitignore", ".gitmodules", ".gitattributes"})
+# The soft-delete area (files_delete moves things to <vault>/.trash/<stamp>-<id>/<path>).
+TRASH_DIR = ".trash"
 # 8.3 short names Windows-like filesystems give the names above (GIT~1,
-# GITIGN~1, GITMOD~1, GITATT~1, MEMAIX~1).
-_SHORT_RE = re.compile(r"^(git|gitign|gitmod|gitatt|memaix)~\d+(\..*)?$")
+# GITIGN~1, GITMOD~1, GITATT~1, MEMAIX~1, TRASH~1).
+_SHORT_RE = re.compile(r"^(git|gitign|gitmod|gitatt|memaix|trash)~\d+(\..*)?$")
 _IGNORABLE = ("Cf", "Cc")
 
 
@@ -94,10 +103,16 @@ def _fold(component: str) -> str:
     return s.rstrip(". ")
 
 
+def is_trash_name(component: str) -> bool:
+    """True if *component* names the soft-delete folder: exactly the normalised
+    name ".trash" ("trash", ".trashbin", "my.trash" are ordinary names)."""
+    return _fold(component.strip()) == TRASH_DIR
+
+
 def is_reserved(component: str) -> bool:
     """True if one path component names git or gateway state (any depth)."""
     c = _fold(component)
-    return c in _GIT_NAMES or c.startswith(".memaix") or bool(_SHORT_RE.match(c))
+    return c in _GIT_NAMES or c == TRASH_DIR or c.startswith(".memaix") or bool(_SHORT_RE.match(c))
 
 
 def _split(path: str) -> list[str]:
@@ -231,6 +246,11 @@ def exists(vault: Path, path: Path | str, *, user_facing: bool = False) -> bool:
         return False
 
 
+def write_spellings(vault: Path, path: Path | str, resolved: Path) -> list[tuple[str, ...]]:
+    """Public name of `_write_spellings` (the spellings of a target that path rules must all see)."""
+    return _write_spellings(vault, path, resolved)
+
+
 def _write_spellings(vault: Path, path: Path | str, resolved: Path) -> list[tuple[str, ...]]:
     """Every spelling of the target the owner-only rule must see.
 
@@ -264,6 +284,18 @@ def _check_user_facing_write(
         raise ValueError(f"is a directory: {str(path)!r}")
 
 
+_VAULT_LOCKS: dict[str, threading.Lock] = {}
+_VAULT_LOCKS_GUARD = threading.Lock()
+
+
+def vault_lock(root: Path | str) -> threading.Lock:
+    """The one in-process lock of a vault (key: its resolved root). files_move, files_delete,
+    trash_restore and files_write take it, so a write cannot interleave with a move. It does
+    not reach other processes (the gateway runs one)."""
+    with _VAULT_LOCKS_GUARD:
+        return _VAULT_LOCKS.setdefault(str(root), threading.Lock())
+
+
 def write_text(
     vault: Path,
     path: Path | str,
@@ -272,14 +304,23 @@ def write_text(
     *,
     user_facing: bool = False,
     owner: bool = False,
+    exclusive: bool = False,
 ) -> None:
+    """Write *text* to *path*. exclusive=True creates the file or fails with
+    FileExistsError (O_EXCL, atomic: no stat-then-write race); the default
+    truncates an existing file."""
     resolved = check(vault, path, user_facing=user_facing)
     if user_facing:
         _check_user_facing_write(vault, path, text, encoding, resolved, owner)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     check(vault, resolved, user_facing=user_facing)  # parents created: re-validate
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(resolved, flags, 0o644)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(resolved, flags, 0o644)
+    except FileExistsError:
+        if exclusive:
+            raise ExclusiveExists from None
+        raise
     with os.fdopen(fd, "w", encoding=encoding) as fh:
         fh.write(text)
 

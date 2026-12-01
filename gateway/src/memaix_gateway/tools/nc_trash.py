@@ -43,6 +43,12 @@ STORE_NAME = "nextcloud"
 PROTECTED_FIRST_COMPONENTS: frozenset[str] = frozenset({"decisions", "agent"})
 PROTECTED_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (re.compile(r"-approved"), re.compile(r"-draft-\d"))
 
+# Writing over an EXISTING protected file (files_write, nc_files_write, nc_files_write_binary) without protected=true.
+PROTECTED_OVERWRITE_MSG = (
+    "protected path: this file already exists; pass protected=true to overwrite it "
+    "(new files in decisions/ and agent/ can be created without the flag)"
+)
+
 MAX_REASON_CHARS = 500
 MAX_LIST_LIMIT = 500
 SAMPLE_SIZE = 20
@@ -523,11 +529,12 @@ def trash_list(acl: Acl, user_id: str, project: str, limit: int = 100, offset: i
     return _trash.list_active(project, lim, off)
 
 
-def _owned_record(acl: Acl, user: str, project: str, trash_id, trash) -> dict:
+def _owned_record(acl: Acl, user: str, project: str, trash_id, trash, store: str = STORE_NAME) -> dict:
+    """The active record of *store* for this project and id that this user may restore."""
     if not isinstance(trash_id, str) or not _TRASH_ID_RE.fullmatch(trash_id):
         raise ValueError(_MSG_NO_SUCH_ENTRY)
     rec = trash.get_active(project, trash_id)
-    if rec is None or rec["store"] != STORE_NAME:
+    if rec is None or rec["store"] != store:
         raise ValueError(_MSG_NO_SUCH_ENTRY)
     if rec["deleted_by"] != user and not _is_owner(acl, user, project):
         raise AccessDenied("only the project owner or the person who deleted it may restore this")
@@ -568,10 +575,10 @@ def _reconcile_missing(trash, project: str, user: str, rec: dict, dest: str, des
 
 
 def _restored(rec: dict, dest: str) -> dict:
-    return {
-        "restored": True, "trash_id": rec["id"], "path": _slash(dest), "kind": rec["kind"],
-        "shares_restored": False, "note": "no share links of any kind are restored; create new ones with nc_share_link",
-    }
+    out = {"restored": True, "trash_id": rec["id"], "path": _slash(dest), "kind": rec["kind"]}
+    if rec["store"] != STORE_NAME:
+        return out  # the vault has no shares
+    return {**out, "shares_restored": False, "note": "no share links of any kind are restored; create new ones with nc_share_link"}
 
 
 def _restore_preflight(_trash, project: str, user_id: str, rec: dict, dest: str, dest_stat: dict | None, in_trash: bool) -> dict | None:

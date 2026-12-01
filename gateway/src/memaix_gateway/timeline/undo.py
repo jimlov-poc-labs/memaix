@@ -16,6 +16,8 @@ _NEED_FOR_TOOL: dict[str, str] = {
     "calendar_create": "collaborator",
     "backlog_add": "collaborator",
     "nc_files_move": "collaborator",
+    "files_move": "collaborator",
+    "files_delete": "collaborator",  # trash_restore itself limits a collaborator to their own deletions
     "nc_files_delete": "collaborator",  # trash_restore itself limits a collaborator to their own deletions
     "board_move": "owner",  # matches board/routes.py:api_item_patch's acl.enforce
 }
@@ -44,6 +46,7 @@ def _default_dispatch() -> dict[str, Callable]:
 
     return {
         "nc_files_move": server._undo_nc_files_move,
+        "files_move": server._undo_files_move,
         "trash_restore": server._undo_trash_restore,
         "memory_revert": t_memory.memory_revert,
         "calendar_delete": t_calendar.calendar_delete,

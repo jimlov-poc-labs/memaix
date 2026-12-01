@@ -319,8 +319,8 @@ class WebDavFilesAdapter:
     def write_binary(self, path: str, data: bytes, *, create_only: bool = False) -> str:
         """Same as write_file but for raw bytes (e.g. a generated .odt or a PDF) —
         write_file's `content: str` would corrupt non-text data by forcing
-        a UTF-8 encode. docgen overwrites on purpose (default); nc_files_write_binary
-        passes create_only=True."""
+        a UTF-8 encode. The default overwrites; nc_files_write_binary and docgen pass
+        create_only=True for a protected path unless the caller confirmed it."""
         return self._put(_safe_rel(path), data, path, create_only)
 
     def put_stream(self, path: str, fileobj, size: int) -> str:
@@ -329,7 +329,7 @@ class WebDavFilesAdapter:
         carries ``If-None-Match: *``, so an existing file makes the server answer
         412 and this raises FileExists. The body is streamed from *fileobj* with
         an explicit Content-Length (not chunked), never loaded into memory.
-        write_binary stays as it was (docgen overwrites on purpose)."""
+        write_binary is the overwriting counterpart (guarded per path by its callers)."""
         rel = _safe_rel(path)
         if not isinstance(size, int) or size < 0:
             raise ValueError("size must be a non-negative integer")

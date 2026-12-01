@@ -15,11 +15,27 @@ import base64
 import hashlib
 
 from ..acl import Acl
-from ..connectors.adapters.files_webdav import FileExists, FileTooLarge
+from ..connectors.adapters.files_webdav import FileExists, FileTooLarge, clean_path
+from .nc_trash import PROTECTED_OVERWRITE_MSG, is_protected
 
 # Binary payloads travel as base64 inside the MCP call, so they are capped far
 # below the web UI's limits. Larger files go through the web upload.
 MAX_MCP_BINARY_BYTES = 5 * 1024 * 1024
+
+
+def _must_create(path: str, create_only: bool, protected) -> bool:
+    """True when the write has to be create-only because the path is protected and
+    the caller did not pass protected=true: the server's If-None-Match decides, so there is no
+    check-then-write race. A path that cannot be validated cannot be judged unprotected,
+    so it is written create-only too (fail closed); the write itself refuses it anyway."""
+    if not isinstance(protected, bool):
+        raise ValueError("protected must be true or false")
+    if create_only or protected:
+        return create_only
+    try:
+        return is_protected(clean_path(path))
+    except ValueError:
+        return True
 
 
 def nc_files_list(acl: Acl, user_id: str, project: str, path: str = "/", *, _files) -> list[dict]:
@@ -39,26 +55,37 @@ def nc_files_download(acl: Acl, user_id: str, project: str, path: str, *, _files
     return _files.read_binary(path)
 
 
+def _exists_error(path: str, create_only: bool) -> ValueError:
+    if create_only:
+        return ValueError(f"already exists: {path} (create_only refuses to overwrite)")
+    return ValueError(PROTECTED_OVERWRITE_MSG)
+
+
 def nc_files_write(
-    acl: Acl, user_id: str, project: str, path: str, content: str, create_only: bool = False, *, _files
+    acl: Acl, user_id: str, project: str, path: str, content: str, create_only: bool = False, protected: bool = False,
+    *, _files,
 ) -> str:
-    """Write text. create_only refuses to overwrite an existing file."""
+    """Write text. create_only refuses to overwrite an existing file; so does a
+    protected path (decisions/, agent/, *-approved*, *-draft-N*) unless protected=true."""
     acl.enforce(user_id, project, "collaborator")
+    must_create = _must_create(path, create_only, protected)
     try:
-        if create_only:
+        if must_create:
             return _files.write_file(path, content, create_only=True)
         return _files.write_file(path, content)
     except FileExists:
-        raise ValueError(f"already exists: {path} (create_only refuses to overwrite)") from None
+        raise _exists_error(path, create_only) from None
 
 
 def nc_files_write_binary(
-    acl: Acl, user_id: str, project: str, path: str, content_base64: str, create_only: bool = True, *, _files
+    acl: Acl, user_id: str, project: str, path: str, content_base64: str, create_only: bool = True,
+    protected: bool = False, *, _files,
 ) -> dict:
     """Write a binary file (PDF etc.) given as base64. Never overwrites unless
     create_only=False is passed explicitly. Returns size and sha256 so the
     caller can verify with nc_files_read_binary."""
     acl.enforce(user_id, project, "collaborator")
+    must_create = _must_create(path, create_only, protected)
     if not isinstance(content_base64, str):
         raise ValueError("content_base64 must be a string")
     if len(content_base64) > (MAX_MCP_BINARY_BYTES * 4) // 3 + len(content_base64) // 60 + 16:
@@ -75,9 +102,9 @@ def nc_files_write_binary(
     if len(data) > MAX_MCP_BINARY_BYTES:
         raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web upload")
     try:
-        _files.write_binary(path, data, create_only=create_only)
+        _files.write_binary(path, data, create_only=must_create)
     except FileExists:
-        raise ValueError(f"already exists: {path} (create_only refuses to overwrite)") from None
+        raise _exists_error(path, create_only) from None
     return {"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
