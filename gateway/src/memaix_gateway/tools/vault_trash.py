@@ -1,0 +1,662 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""files_move / files_delete / trash_restore for the LOCAL vault (FEATURE-NEXTCLOUD-
+BACKEND.md "Flytt, radering och soptunna: valvet", trash phase 2).
+
+files_delete never deletes: it moves the object to
+``<vault>/.trash/<UTC stamp>-<trash_id>/<original path>`` with ``os.rename`` and records it
+in the TrashStore (store="vault"). Nothing in this module calls unlink, rmdir,
+rmtree or remove; there is no purge (that is phase 3). Error strings are fixed
+text: never a path, a reason, an OS error or file content (they reach the client
+and the audit log).
+
+How the vault is touched here:
+
+* Every path is validated THREE ways before anything happens: lexically
+  (`_clean_parts`: no "..", ".", empty or backslash segments), by the one vault
+  check (`vault_fs.check(user_facing=True)`, as given and as resolved) and by the
+  state rules below, in every spelling `vault_fs.write_spellings` knows.
+* STATE paths (memory/, backlog/, pm/, shared/onboarding-interview.md) and
+  profile files (shared/om-*.md) can never be moved or deleted with these
+  tools, for any role: they have their own validating tools. The test is
+  `vault_fs.is_owner_write_only`, which over-blocks (case, unicode, 8.3 names);
+  here that is exactly what a refusal wants. A folder is walked, and one that
+  holds such an entry, a reserved name, a symbolic link or a special file is
+  refused as a whole; for a move every entry is also checked at its NEW place.
+* Symbolic links are never followed and never moved: every directory on the way
+  is opened with O_NOFOLLOW through a directory file descriptor and the rename
+  itself is `os.rename(..., src_dir_fd=, dst_dir_fd=)`, so a link swapped in
+  after the check is refused instead of followed (no path is re-resolved).
+* ".trash" is a reserved name for every other tool (vault_fs.is_reserved); only
+  this module reaches it, by directory descriptors, and it is never indexed.
+* One lock per vault serialises these tools; a rename over an existing target is
+  refused first (POSIX rename would replace it silently). A write by another
+  process in the microseconds between that check and the rename is a residual
+  race (os.rename has no no-replace flag).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import re
+import secrets
+import stat
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .. import vault_fs
+from ..acl import Acl
+from ..connectors.adapters.files_webdav import MAX_PATH_CHARS, MAX_TREE_DEPTH, MAX_TREE_ENTRIES
+from ..trash_store import STATUS_PENDING, TrashStore
+from . import nc_trash as nt
+from .files import _vault
+
+logger = logging.getLogger(__name__)
+
+STORE_NAME = "vault"
+TRASH_DIR = vault_fs.TRASH_DIR
+MAX_FOLDERS = nt.DELETE_MAX_FOLDERS
+_DIR_MODE = 0o755
+_STAMP_ID_RE = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{16}")
+_REPLACED_REASON = "replaced by files_move overwrite=true"
+
+_MSG_NOT_FOUND = "not found"
+_MSG_INVALID = "invalid path"
+_MSG_RESERVED = "reserved path: this path cannot be moved or deleted with the files tools"
+_MSG_STATE = (
+    "managed path: memory/, backlog/, pm/ and the onboarding prompt have their own tools (memory_*, backlog_*, pm_*)"
+)
+_MSG_LINK = "refused: the path, or something below it, is a symbolic link"
+_MSG_ODD = "refused: only regular files and folders can be moved or deleted"
+_MSG_INSIDE = "refused: the folder holds reserved, managed, linked or special entries; handle them separately"
+_MSG_TOO_LARGE = "too_large: folder holds too many entries (limit 10000) or sub-folders (limit 500); handle it in smaller parts"
+_MSG_EXISTS = "destination already exists; pass overwrite=true to move the old one to the trash first"
+_MSG_NOT_FOLDER = "a part of the destination path is a file, not a folder"
+_MSG_FAILED = "the operation failed; nothing was changed"
+_MSG_PLATFORM = "this platform cannot move files safely (no directory file descriptors)"
+_MSG_NO_VAULT = "the vault is not available"
+_MSG_PROTECTED_INSIDE = "protected files inside this folder: pass protected=true to confirm this change"
+_MSG_UNVERIFIED = "the move could not be verified (the state is uncertain); check the files before trying again"
+
+
+class _Missing(ValueError):
+    """A directory on the way (or the object itself) does not exist."""
+
+
+# ------------------------------------------------------------------ small helpers
+
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(root: Path) -> threading.Lock:
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(str(root), threading.Lock())
+
+
+def _require_dir_fd() -> None:
+    needed = (os.rename, os.mkdir, os.stat)
+    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and all(f in os.supports_dir_fd for f in needed)):
+        raise ValueError(_MSG_PLATFORM)
+
+
+def _root(vault: Path) -> Path:
+    root = Path(vault).resolve()
+    if not root.is_dir():
+        raise ValueError(_MSG_NO_VAULT)
+    return root
+
+
+def _clean_parts(path) -> tuple[str, ...]:
+    """The components of a vault-relative path; a leading or trailing "/" is
+    ignored. Backslashes, control characters, ".", ".." and empty segments are refused."""
+    if not isinstance(path, str) or len(path) > MAX_PATH_CHARS:
+        raise ValueError(_MSG_INVALID)
+    if "\\" in path or any(ord(c) < 32 or ord(c) == 127 for c in path):
+        raise ValueError(_MSG_INVALID)
+    parts = tuple(path.strip("/").split("/"))
+    if parts == ("",) or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(_MSG_INVALID)
+    return parts
+
+
+def _policy_error(parts: tuple[str, ...]) -> str | None:
+    """The refusal text for a vault-relative path that must never be moved or
+    deleted (reserved name, per-user state, managed state, profile), else None."""
+    if not parts:
+        return _MSG_LINK  # a link that resolves to the vault root itself
+    if vault_fs.is_reserved_rel("/".join(parts)) or vault_fs.is_profile(parts):
+        return _MSG_RESERVED
+    if vault_fs.is_owner_write_only(parts):
+        return _MSG_STATE
+    return None
+
+
+def _guard(vault: Path, root: Path, parts: tuple[str, ...]) -> list[str]:
+    """Refuse a path that is reserved, outside the vault or managed state, in every
+    spelling (as given, lexical, resolved). Returns those spellings ("a/b") for the
+    protected-path rule. Runs BEFORE any existence check."""
+    target = root.joinpath(*parts)
+    try:
+        resolved = vault_fs.check(vault, target, user_facing=True)
+    except vault_fs.VaultPathError:
+        raise ValueError(_MSG_RESERVED) from None
+    spellings = vault_fs.write_spellings(vault, target, resolved)
+    for spelled in spellings:
+        message = _policy_error(spelled)
+        if message:
+            raise ValueError(message)
+    return ["/".join(s) for s in spellings]
+
+
+# ------------------------------------------------------------ directory descriptors
+
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _is_link(fd: int, name: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _mkdir_at(fd: int, name: str) -> None:
+    try:
+        os.mkdir(name, _DIR_MODE, dir_fd=fd)
+    except FileExistsError:
+        pass
+    except OSError:
+        raise ValueError(_MSG_FAILED) from None
+
+
+def _step(fd: int, name: str, create: bool) -> int:
+    """Open sub-directory *name* of *fd*, never through a symbolic link; made first when *create*."""
+    if create:
+        _mkdir_at(fd, name)
+    try:
+        return os.open(name, _DIR_FLAGS, dir_fd=fd)
+    except OSError as exc:
+        if _is_link(fd, name):
+            raise ValueError(_MSG_LINK) from None
+        if create:
+            raise ValueError(_MSG_NOT_FOLDER) from None
+        if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            raise _Missing(_MSG_NOT_FOUND) from None
+        raise ValueError(_MSG_FAILED) from None
+
+
+def _descend(fd: int, parts: tuple[str, ...], create: bool) -> int:
+    """A new descriptor for the folder *parts* below *fd* (which stays open)."""
+    cur = os.dup(fd)
+    try:
+        for name in parts:
+            nxt = _step(cur, name, create)
+            os.close(cur)
+            cur = nxt
+    except BaseException:
+        os.close(cur)
+        raise
+    return cur
+
+
+@contextlib.contextmanager
+def _open_dir(root: Path, parts: tuple[str, ...], create: bool = False):
+    try:
+        rfd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        raise ValueError(_MSG_NO_VAULT) from None
+    try:
+        fd = _descend(rfd, parts, create)
+    finally:
+        os.close(rfd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _lstat(fd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        raise ValueError(_MSG_FAILED) from None
+
+
+def _kind(st: os.stat_result) -> str:
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(_MSG_LINK)
+    if stat.S_ISREG(st.st_mode):
+        return "file"
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    raise ValueError(_MSG_ODD)
+
+
+def _peek(root: Path, parts: tuple[str, ...]) -> str | None:
+    """"file" or "dir" for the object at *parts*, None when it is absent; a link
+    (anywhere on the way) or a special file raises."""
+    try:
+        with _open_dir(root, parts[:-1]) as fd:
+            st = _lstat(fd, parts[-1])
+    except _Missing:
+        return None
+    return None if st is None else _kind(st)
+
+
+def _stat_dict(root: Path, parts: tuple[str, ...]) -> dict | None:
+    kind = _peek(root, parts)
+    return None if kind is None else {"type": kind}
+
+
+def _rename(root: Path, src: tuple[str, ...], dst: tuple[str, ...], *, create_dst: bool) -> None:
+    """The one rename. Both parents are opened without following links, the target
+    must be absent, and the move is os.rename between the two descriptors."""
+    with _open_dir(root, src[:-1]) as sfd, _open_dir(root, dst[:-1], create=create_dst) as dfd:
+        if _lstat(dfd, dst[-1]) is not None:
+            raise ValueError(_MSG_EXISTS)
+        os.rename(src[-1], dst[-1], src_dir_fd=sfd, dst_dir_fd=dfd)
+
+
+def _verify_moved(root: Path, src: tuple[str, ...], dst: tuple[str, ...]) -> None:
+    """After a rename that reported success: the source is gone and the target is there."""
+    if _stat_dict(root, src) is not None or _stat_dict(root, dst) is None:
+        raise ValueError(_MSG_UNVERIFIED)
+
+
+# --------------------------------------------------------------------- folder scan
+
+def _check_child(rel: tuple[str, ...], entry: os.DirEntry, src: tuple[str, ...] | None, dst: tuple[str, ...] | None) -> None:
+    if entry.is_symlink() or not (entry.is_file(follow_symlinks=False) or entry.is_dir(follow_symlinks=False)):
+        raise ValueError(_MSG_INSIDE)
+    for base in (src, dst):
+        if base is not None and _policy_error((*base, *rel)) is not None:
+            raise ValueError(_MSG_INSIDE)
+
+
+def _scan_dir(
+    root: Path, where: tuple[str, ...], *, src: tuple[str, ...] | None = None, dst: tuple[str, ...] | None = None,
+) -> list[tuple[str, ...]]:
+    """Every file below the folder at *where* (relative to it), with hard caps. A
+    link, a special file, or an entry that is reserved/managed at its place under *src* or
+    at its new place under *dst*, refuses the whole folder."""
+    files: list[tuple[str, ...]] = []
+    seen = folders = 0
+    stack: list[tuple[tuple[str, ...], int]] = [((), 0)]
+    while stack:
+        rel, depth = stack.pop()
+        folders += 1
+        if folders > MAX_FOLDERS or depth > MAX_TREE_DEPTH:
+            raise ValueError(_MSG_TOO_LARGE)
+        try:
+            entries = sorted(os.scandir(root.joinpath(*where, *rel)), key=lambda e: e.name)
+        except OSError:
+            raise ValueError(_MSG_FAILED) from None
+        for entry in entries:
+            seen += 1
+            if seen > MAX_TREE_ENTRIES:
+                raise ValueError(_MSG_TOO_LARGE)
+            child = (*rel, entry.name)
+            _check_child(child, entry, src, dst)
+            if entry.is_dir(follow_symlinks=False):
+                stack.append((child, depth + 1))
+            else:
+                files.append(child)
+    return sorted(files)
+
+
+def _name_protected(base: tuple[str, ...], files: list[tuple[str, ...]]) -> bool:
+    return any(nt._matches_name_pattern("/".join((*base, *f))) for f in files)
+
+
+# -------------------------------------------------------------- the trash move
+
+@dataclass(frozen=True)
+class _Ctx:
+    """What every step of one call needs (all server-side values)."""
+
+    root: Path
+    trash: TrashStore
+    project: str
+    user: str
+    client_id: str
+
+
+def _trash_move(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], trash_parts: tuple[str, ...]) -> None:
+    """Rename into .trash. The pending record exists already: it is dropped only
+    when the rename certainly did not happen, and kept when that is unknown."""
+    try:
+        _rename(ctx.root, parts, trash_parts, create_dst=False)
+        _verify_moved(ctx.root, parts, trash_parts)
+        return
+    except (OSError, ValueError) as exc:
+        failure = exc
+    try:
+        state = nt._probe_move(
+            lambda: _stat_dict(ctx.root, parts), lambda: _stat_dict(ctx.root, trash_parts), dst_unique=True,
+        )
+    except ValueError:
+        state = nt.UNKNOWN
+    if state == nt.MOVED:
+        return  # it happened despite the error: carry on and activate the record
+    if state == nt.UNKNOWN:
+        raise ValueError(
+            "the move to the trash may or may not have happened (the state is uncertain); "
+            "a pending trash entry was kept (see trash_list); check the file before trying again, or ask an admin"
+        ) from None
+    nt._discard_pending(ctx.trash, ctx.project, trash_id)
+    if state == nt.GONE:
+        raise ValueError(_MSG_NOT_FOUND) from None
+    raise nt._fixed(failure, "the move to the trash failed; nothing was moved") from None
+
+
+def _move_back(ctx: _Ctx, trash_parts: tuple[str, ...], parts: tuple[str, ...]) -> bool:
+    try:
+        _rename(ctx.root, trash_parts, parts, create_dst=True)
+        _verify_moved(ctx.root, trash_parts, parts)
+    except (OSError, ValueError):
+        logger.exception("moving the object back out of the trash failed")
+        return False
+    return True
+
+
+def _activate(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], trash_parts: tuple[str, ...]) -> dict:
+    """Make the pending record active. If that fails the object goes back."""
+    try:
+        rec = ctx.trash.activate(ctx.project, trash_id, {})
+        if rec is not None:
+            return rec
+        logger.error("the pending trash record was gone before it could be activated")
+    except Exception:  # noqa: BLE001 - DB text must not reach the client
+        logger.exception("trash record could not be activated")
+    if not _move_back(ctx, trash_parts, parts):
+        raise ValueError(
+            "the deletion could not be recorded and the rollback failed: the object is in the trash area; ask an admin"
+        ) from None
+    nt._discard_pending(ctx.trash, ctx.project, trash_id)
+    raise ValueError("the deletion could not be recorded; the move was rolled back")
+
+
+def _prepare_trash_dir(root: Path, unique: str, parent: tuple[str, ...]) -> None:
+    """Make .trash (a real folder, never a link) and the NEW unique folder inside
+    it (it must not exist), then the sub-folders. No data has moved yet."""
+    with _open_dir(root, (TRASH_DIR,), create=True) as tfd:
+        try:
+            os.mkdir(unique, _DIR_MODE, dir_fd=tfd)
+        except OSError:
+            raise ValueError(_MSG_FAILED) from None
+    with _open_dir(root, (TRASH_DIR, unique, *parent), create=True):
+        pass
+
+
+def _record_pending(ctx: _Ctx, *, trash_id: str, trash_path: str, original: tuple[str, ...], kind: str, count: int, reason: str) -> None:
+    try:
+        ctx.trash.add(
+            trash_id=trash_id, project=ctx.project, store=STORE_NAME, original_path=nt._slash("/".join(original)),
+            trash_path=trash_path, kind=kind, file_count=count, deleted_by=ctx.user, client_id=ctx.client_id,
+            reason=reason, shares_revoked={}, status=STATUS_PENDING,
+        )
+    except Exception:  # noqa: BLE001 - DB text must not reach the client
+        logger.exception("pending trash record could not be written")
+        raise ValueError("the deletion could not be recorded; nothing was moved") from None
+
+
+def _trash_object(ctx: _Ctx, parts: tuple[str, ...], kind: str, count: int, reason: str) -> dict:
+    """validate -> pending record -> rename into .trash -> verify -> activate. The
+    record is written BEFORE the rename: a crash in between leaves a `pending`
+    entry (shown as pending_stale), never an object in .trash without a record."""
+    trash_id = secrets.token_hex(8)
+    unique = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{trash_id}"
+    trash_parts = (TRASH_DIR, unique, *parts)
+    trash_path = "/".join(trash_parts)
+    if len(trash_path) > MAX_PATH_CHARS:
+        raise ValueError("path too long to move to the trash (limit 1024 characters in the trash area)")
+    _prepare_trash_dir(ctx.root, unique, parts[:-1])
+    _record_pending(ctx, trash_id=trash_id, trash_path=trash_path, original=parts, kind=kind, count=count, reason=reason)
+    _trash_move(ctx, trash_id, parts, trash_parts)
+    return _activate(ctx, trash_id, parts, trash_parts)
+
+
+# ----------------------------------------------------------------- files_delete
+
+def _expected(value) -> None:
+    if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+        raise ValueError("expected_count must be a non-negative integer")
+
+
+def _delete_plan(root: Path, parts: tuple[str, ...], protected: bool) -> tuple[str, list[tuple[str, ...]]]:
+    """(kind, files) of the target; a folder is scanned (links, managed entries,
+    caps) and a protected name inside it needs the flag."""
+    kind = _peek(root, parts)
+    if kind is None:
+        raise ValueError(_MSG_NOT_FOUND)
+    if kind == "file":
+        return kind, [()]
+    files = _scan_dir(root, parts, src=parts)
+    if _name_protected(parts, files) and not protected:
+        raise ValueError(_MSG_PROTECTED_INSIDE)
+    return kind, files
+
+
+def files_delete(
+    acl: Acl, user_id: str, project: str, path: str, reason: str, recursive: bool = False,
+    expected_count: int | None = None, protected: bool = False, *, _trash, _client_id: str = "",
+) -> dict:
+    """Move a vault file or folder to the project's trash (never a real delete)."""
+    acl.enforce(user_id, project, "collaborator")
+    text = nt._clean_reason(reason)
+    nt._flag(recursive, "recursive")
+    nt._flag(protected, "protected")
+    _expected(expected_count)
+    _require_dir_fd()
+    vault = _vault(acl, project)
+    root = _root(vault)
+    parts = _clean_parts(path)
+    nt._require_protected_ok(_guard(vault, root, parts), protected)
+    with _lock_for(root):
+        kind, files = _delete_plan(root, parts, protected)
+        if kind == "dir" and not (recursive and expected_count == len(files)):
+            return {
+                "deleted": False, "count": len(files), "sample": [nt._slash("/".join((*parts, *f))) for f in files[: nt.SAMPLE_SIZE]],
+                "needs": f"recursive=true and expected_count={len(files)}",
+            }
+        ctx = _Ctx(root, _trash, project, user_id, _client_id)
+        rec = _trash_object(ctx, parts, kind, len(files) if kind == "dir" else 1, text)
+    return {"deleted": True, **rec}
+
+
+# ------------------------------------------------------------------- files_move
+
+def _check_not_nested(src: tuple[str, ...], dst: tuple[str, ...]) -> None:
+    fs, fd = nt._nfc_parts("/".join(src)), nt._nfc_parts("/".join(dst))
+    if fs == fd:
+        raise ValueError("source and destination are the same")
+    if len(fd) > len(fs) and fd[: len(fs)] == fs:
+        raise ValueError("the destination is inside the source folder")
+
+
+@dataclass(frozen=True)
+class _MovePlan:
+    kind: str
+    involved: bool
+    target_exists: bool
+
+
+def _plan_move(vault: Path, root: Path, src: tuple[str, ...], dst: tuple[str, ...], overwrite: bool, protected: bool) -> _MovePlan:
+    src_rels, dst_rels = _guard(vault, root, src), _guard(vault, root, dst)
+    _check_not_nested(src, dst)
+    involved = nt._require_protected_ok([*src_rels, *dst_rels], protected)
+    kind = _peek(root, src)
+    if kind is None:
+        raise ValueError(_MSG_NOT_FOUND)
+    if kind == "dir":
+        files = _scan_dir(root, src, src=src, dst=dst)
+        if _name_protected(src, files):
+            if not protected:
+                raise ValueError(_MSG_PROTECTED_INSIDE)
+            involved = True
+    dst_kind = _peek(root, dst)
+    if dst_kind is not None:
+        if not overwrite:
+            raise ValueError(_MSG_EXISTS)
+        if kind != "file" or dst_kind != "file":
+            raise ValueError("overwrite only replaces a file with a file")
+    return _MovePlan(kind, involved, dst_kind is not None)
+
+
+def _settle_failed_move(root: Path, src: tuple[str, ...], dst: tuple[str, ...], exc: Exception, replaced: str | None) -> None:
+    """The rename raised: decide from the disk what really happened. Returns (so
+    the caller reports success) only when the object is at the target."""
+    try:
+        state = nt._probe_move(lambda: _stat_dict(root, src), lambda: _stat_dict(root, dst))
+    except ValueError:
+        state = nt.UNKNOWN
+    if state == nt.MOVED:
+        return
+    note = "; the previous destination is in the trash and can be restored" if replaced else ""
+    if state == nt.GONE:
+        raise ValueError(f"{_MSG_NOT_FOUND}{note}") from None
+    if state == nt.NOT_MOVED:
+        raise ValueError(f"{nt._fixed(exc, 'the move failed')}{note}") from None
+    raise ValueError(f"{_MSG_UNVERIFIED}{note}") from None
+
+
+def files_move(
+    acl: Acl, user_id: str, project: str, from_path: str, to_path: str, overwrite: bool = False,
+    protected: bool = False, *, _trash, _client_id: str = "",
+) -> dict:
+    """Move or rename a vault file or folder. Never overwrites silently: with
+    overwrite=true the old target goes to the trash first."""
+    acl.enforce(user_id, project, "collaborator")
+    nt._flag(overwrite, "overwrite")
+    nt._flag(protected, "protected")
+    _require_dir_fd()
+    vault = _vault(acl, project)
+    root = _root(vault)
+    src, dst = _clean_parts(from_path), _clean_parts(to_path)
+    with _lock_for(root):
+        plan = _plan_move(vault, root, src, dst, overwrite, protected)
+        replaced = None
+        if plan.target_exists:
+            ctx = _Ctx(root, _trash, project, user_id, _client_id)
+            replaced = _trash_object(ctx, dst, "file", 1, _REPLACED_REASON)["trash_id"]
+        try:
+            _rename(root, src, dst, create_dst=True)
+            _verify_moved(root, src, dst)
+        except (OSError, ValueError) as exc:  # noqa: BLE001 - mapped to fixed text below
+            _settle_failed_move(root, src, dst, exc, replaced)
+    return {
+        "moved": True, "from": nt._slash("/".join(src)), "to": nt._slash("/".join(dst)), "kind": plan.kind,
+        "protected": plan.involved, "replaced_trash_id": replaced,
+    }
+
+
+# ------------------------------------------------------------------ trash_restore
+
+def _trash_parts(rec: dict) -> tuple[str, ...]:
+    """The record's trash path as parts, checked to be exactly
+    .trash/<stamp>-<this id>/<original path>: a forged record reaches nothing else."""
+    try:
+        parts = _clean_parts(rec["trash_path"])
+        original = _clean_parts(rec["original_path"])
+    except ValueError:
+        raise ValueError(nt._MSG_NO_SUCH_ENTRY) from None
+    ok = (
+        len(parts) >= 3 and parts[0] == TRASH_DIR and _STAMP_ID_RE.fullmatch(parts[1]) is not None
+        and parts[1].endswith("-" + rec["id"]) and parts[2:] == original
+    )
+    if not ok:
+        raise ValueError(nt._MSG_NO_SUCH_ENTRY)
+    return parts
+
+
+def _restore_dest(vault: Path, root: Path, rec: dict, to_path: str | None) -> tuple[str, ...]:
+    if to_path is None:
+        dest = _clean_parts(rec["original_path"])
+    else:
+        dest = _clean_parts(to_path)
+        if nt.is_protected("/".join(dest)):
+            raise ValueError("cannot restore into a protected path")
+    _guard(vault, root, dest)
+    return dest
+
+
+def _restore_failure(root: Path, src: tuple[str, ...], dest: tuple[str, ...], exc: Exception) -> tuple[Exception | None, bool]:
+    """After the restore rename raised: (the error to raise or None when it in
+    fact happened, True when the entry's fate is settled and the claim is kept)."""
+    try:
+        state = nt._probe_move(lambda: _stat_dict(root, src), lambda: _stat_dict(root, dest))
+    except ValueError:
+        state = nt.UNKNOWN
+    if state == nt.UNKNOWN:
+        return ValueError(
+            "the restore may or may not have happened (the state is uncertain); "
+            "check the files before trying again, or ask an admin"
+        ), True
+    if state == nt.GONE:
+        return ValueError(_MSG_NOT_FOUND), False
+    if state == nt.NOT_MOVED:
+        return nt._fixed(exc, "the restore failed; nothing was moved"), False
+    return None, False
+
+
+def _restore_claimed(ctx: _Ctx, rec: dict, src: tuple[str, ...], dest: tuple[str, ...]) -> None:
+    """Rename out of .trash while the record is claimed; the claim is released on any exit that leaves the entry unsettled."""
+    settled = False
+    try:
+        try:
+            _rename(ctx.root, src, dest, create_dst=True)
+            _verify_moved(ctx.root, src, dest)
+        except (OSError, ValueError) as exc:  # noqa: BLE001 - mapped to fixed text below
+            error, settled = _restore_failure(ctx.root, src, dest, exc)
+            if error is not None:
+                raise error from None
+        settled = True
+        ctx.trash.finish_restore(ctx.project, rec["id"], ctx.user)
+    finally:
+        if not settled:
+            ctx.trash.release_restore(ctx.project, rec["id"])
+
+
+def trash_restore_vault(acl: Acl, user_id: str, project: str, trash_id: str, to_path: str | None = None, *, _trash) -> dict:
+    """Move a trashed vault object back (same bytes). The project owner may restore
+    anything; a collaborator only what they deleted themselves."""
+    acl.enforce(user_id, project, "collaborator")
+    _require_dir_fd()
+    rec = nt._owned_record(acl, user_id, project, trash_id, _trash, STORE_NAME)
+    vault = _vault(acl, project)
+    root = _root(vault)
+    src = _trash_parts(rec)
+    dest = _restore_dest(vault, root, rec, to_path)
+    with _lock_for(root):
+        dest_stat = _stat_dict(root, dest)
+        in_trash = _stat_dict(root, src) is not None
+        done = nt._restore_preflight(_trash, project, user_id, rec, "/".join(dest), dest_stat, in_trash)
+        if done is not None:
+            return done
+        if rec["kind"] == "dir":
+            _scan_dir(root, src, dst=dest)
+        if not _trash.claim_restore(project, rec["id"]):
+            raise ValueError(nt._MSG_NO_SUCH_ENTRY)
+        _restore_claimed(_Ctx(root, _trash, project, user_id, ""), rec, src, dest)
+    return nt._restored(rec, "/".join(dest))
+
+
+def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: str | None = None, *, _trash, _nc_files) -> dict:
+    """trash_restore for both layers: the record says which one it is. *_nc_files* is
+    a callable that builds the Nextcloud backend, called only for a Nextcloud entry
+    (a vault-only project has none)."""
+    acl.enforce(user_id, project, "collaborator")
+    if not isinstance(trash_id, str) or not nt._TRASH_ID_RE.fullmatch(trash_id):
+        raise ValueError(nt._MSG_NO_SUCH_ENTRY)
+    rec = _trash.get_active(project, trash_id)
+    if rec is not None and rec["store"] == STORE_NAME:
+        return trash_restore_vault(acl, user_id, project, trash_id, to_path, _trash=_trash)
+    if rec is not None and rec["store"] == nt.STORE_NAME:
+        return nt.trash_restore(acl, user_id, project, trash_id, to_path, _files=_nc_files(), _trash=_trash)
+    raise ValueError(nt._MSG_NO_SUCH_ENTRY)

@@ -13,7 +13,9 @@ layer use too:
   vault, and
 * no component of either may be reserved: `.git`, `.gitignore` (at any
   depth: a nested one can negate the `.memaix*` exclusion), `.gitmodules`,
-  `.gitattributes` or `.memaix*`. Names are compared *exactly* after
+  `.gitattributes`, `.memaix*` or `.trash` (the soft-delete area of
+  files_delete: only tools/vault_trash.py, which never goes through `check`
+  for it, may address it). Names are compared *exactly* after
   normalisation (`.github` and `.gitkeep` are ordinary names), where
   normalisation folds what a filesystem folds: Unicode compatibility forms,
   invisible/format characters, case, trailing dots and spaces, NTFS stream
@@ -76,9 +78,11 @@ RESERVED_ROOT = frozenset(
 )
 
 _GIT_NAMES = frozenset({".git", ".gitignore", ".gitmodules", ".gitattributes"})
+# The soft-delete area (files_delete moves things to <vault>/.trash/<stamp>-<id>/<path>).
+TRASH_DIR = ".trash"
 # 8.3 short names Windows-like filesystems give the names above (GIT~1,
-# GITIGN~1, GITMOD~1, GITATT~1, MEMAIX~1).
-_SHORT_RE = re.compile(r"^(git|gitign|gitmod|gitatt|memaix)~\d+(\..*)?$")
+# GITIGN~1, GITMOD~1, GITATT~1, MEMAIX~1, TRASH~1).
+_SHORT_RE = re.compile(r"^(git|gitign|gitmod|gitatt|memaix|trash)~\d+(\..*)?$")
 _IGNORABLE = ("Cf", "Cc")
 
 
@@ -94,10 +98,16 @@ def _fold(component: str) -> str:
     return s.rstrip(". ")
 
 
+def is_trash_name(component: str) -> bool:
+    """True if *component* names the soft-delete folder: exactly the normalised
+    name ".trash" ("trash", ".trashbin", "my.trash" are ordinary names)."""
+    return _fold(component.strip()) == TRASH_DIR
+
+
 def is_reserved(component: str) -> bool:
     """True if one path component names git or gateway state (any depth)."""
     c = _fold(component)
-    return c in _GIT_NAMES or c.startswith(".memaix") or bool(_SHORT_RE.match(c))
+    return c in _GIT_NAMES or c == TRASH_DIR or c.startswith(".memaix") or bool(_SHORT_RE.match(c))
 
 
 def _split(path: str) -> list[str]:

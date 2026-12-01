@@ -145,10 +145,12 @@
     "Ta bort Zoom-mötesformen"
   ],
   "cap.files.manage.title": "Jobba med projektfiler",
-  "cap.files.manage.summary": "Lista, läs, sök och skriv filer i projektvaulten.",
+  "cap.files.manage.summary": "Lista, läs, sök, skriv, flytta och \"radera\" filer i projektvaulten. Raderade filer hamnar i en soptunna i 14 dagar och kan återställas.",
   "cap.files.manage.examples": [
     "Lista filerna i avtalsmappen",
-    "Sök filer efter 'budget'"
+    "Sök filer efter 'budget'",
+    "Flytta utkastet till mappen Granskat i vaulten",
+    "Vad ligger i soptunnan, och kan du återställa den raderade filen?"
   ],
   "cap.files.nextcloud.title": "Jobba med Nextcloud-filer",
   "cap.files.nextcloud.summary": "Lista, läs, sök, skriv, flytta och \"radera\" filer i projektets länkade Nextcloud — separat från projektvaulten, användbart när kundens filer finns där. Raderade filer hamnar i en soptunna i 14 dagar och kan återställas.",

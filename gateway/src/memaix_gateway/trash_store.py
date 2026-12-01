@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""TrashStore -- the records behind the Nextcloud trash (.trash/).
+"""TrashStore -- the records behind the Nextcloud and vault trash (.trash/).
 
-One row per object moved to the trash by nc_files_delete (or by an
-overwriting nc_files_move). The rows live in the gateway's own SQLite file,
+One row per object moved to the trash by nc_files_delete / files_delete (or by an
+overwriting nc_files_move / files_move); the `store` column says which layer. The rows live in the gateway's own SQLite file,
 never in the vault or in Nextcloud, so no file tool can edit or forge them.
 purge_after is computed here, on the server, from its own clock; callers
 cannot supply it. See docs/FEATURE-NEXTCLOUD-BACKEND.md "Flytt, radering och
@@ -208,13 +208,13 @@ class TrashStore:
 
     @staticmethod
     def _public(row: dict) -> dict:
-        """What trash_list returns: no store/trash_path internals."""
+        """What trash_list returns: the store ("nextcloud" or "vault") but no trash_path internals."""
         try:
             shares = json.loads(row["shares_revoked"])
         except (TypeError, ValueError):
             shares = {}
         return {
-            "trash_id": row["id"], "original_path": row["original_path"], "kind": row["kind"],
+            "trash_id": row["id"], "store": row["store"], "original_path": row["original_path"], "kind": row["kind"],
             "file_count": row["file_count"], "deleted_by": row["deleted_by"], "client_id": row["client_id"],
             "deleted_at": row["deleted_at"], "reason": row["reason"], "purge_after": row["purge_after"],
             "shares_revoked": shares,
