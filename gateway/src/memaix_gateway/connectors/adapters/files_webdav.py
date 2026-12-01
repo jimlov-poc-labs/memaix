@@ -54,6 +54,9 @@ RETRY_ATTEMPTS = 3
 _RETRY_BASE_DELAY = 0.2
 _RETRY_STATUS = frozenset({429, 502, 503, 504})
 _IDEMPOTENT = frozenset({"GET", "PROPFIND", "HEAD"})
+_MSG_NOT_FOUND = "not found"
+_MSG_STORAGE = "storage request failed"
+_MSG_DEST_FOLDERS = "cannot create the destination folders"
 
 # MKCOL on a folder another request is creating right now answers 423 Locked on
 # Nextcloud; retry briefly (the next MKCOL then reports 405 = exists).
@@ -322,7 +325,7 @@ class WebDavFilesAdapter:
     def _fail_status(code: int):
         """The fixed-text error for an unusable HTTP status (a requests HTTPError text carries the URL)."""
         if code == 404:
-            return NotFound("not found")
+            return NotFound(_MSG_NOT_FOUND)
         if code in (401, 403):
             return AdapterError("storage refused the request")
         if code == 423:
@@ -354,18 +357,15 @@ class WebDavFilesAdapter:
             last = attempt == RETRY_ATTEMPTS - 1
             try:
                 resp = self._dav(method, rel, **kwargs)
-            except Unreachable:
-                if last:
-                    raise
-            except TransportError:
-                if last or not idempotent:
+            except (Unreachable, TransportError) as exc:
+                if last or not (idempotent or isinstance(exc, Unreachable)):
                     raise
             else:
-                if last or not idempotent or resp.status_code not in _RETRY_STATUS:
+                if last or not (idempotent and resp.status_code in _RETRY_STATUS):
                     return resp
                 self._close(resp)
             _sleep(_RETRY_BASE_DELAY * 2**attempt)
-        raise TransportError("storage request failed")  # unreachable: the last attempt returns or raises
+        raise TransportError(_MSG_STORAGE)  # unreachable: the last attempt returns or raises
 
     def _get_bytes(self, rel: str, cap: int) -> bytes:
         """GET a file's bytes: Content-Length is checked before the body is read and the stream again while reading."""
@@ -378,7 +378,7 @@ class WebDavFilesAdapter:
             try:
                 return b"".join(self._chunks(resp, cap))
             except (OSError, UnicodeError):  # a timeout mid-stream: the requests text carries the host
-                raise TransportError("storage request failed") from None
+                raise TransportError(_MSG_STORAGE) from None
         finally:
             self._close(resp)
 
@@ -457,7 +457,7 @@ class WebDavFilesAdapter:
         try:
             self._ensure_parents(rel, timeout=timeout)
         except Exception:  # noqa: BLE001 - requests errors embed the server URL
-            raise AdapterError("cannot create the destination folders") from None
+            raise AdapterError(_MSG_DEST_FOLDERS) from None
 
     def write_file(self, path: str, content: str, *, create_only: bool = False) -> str:
         """Write text (at most MAX_TEXT_WRITE_BYTES, counted in UTF-8 bytes). Missing parent folders are
@@ -534,7 +534,7 @@ class WebDavFilesAdapter:
             data["password"] = password
         resp = self._ocs_request("POST", endpoint, data=data)
         if resp.status_code == 404:
-            raise ValueError("not found")
+            raise ValueError(_MSG_NOT_FOUND)
         self._expect(resp, (200,))
         try:
             ocs = resp.json()["ocs"]
@@ -566,7 +566,7 @@ class WebDavFilesAdapter:
         except (OSError, UnicodeError) as exc:  # UnicodeError: a URL or header requests cannot encode
             if never_sent(exc):
                 raise Unreachable("storage unreachable") from None
-            raise TransportError("storage request failed") from None
+            raise TransportError(_MSG_STORAGE) from None
 
     def _propfind(self, rel: str, depth: str) -> list[tuple[str, bool, int | None]]:
         """Strict PROPFIND: any non-207 answer or unreadable body raises (a
@@ -672,7 +672,7 @@ class WebDavFilesAdapter:
             try:
                 self._ensure_parents(dst_rel)
             except Exception:  # noqa: BLE001 - requests errors embed the server URL
-                raise AdapterError("cannot create the destination folders") from None
+                raise AdapterError(_MSG_DEST_FOLDERS) from None
         headers = {"Destination": destination, "Overwrite": "F"}
         for attempt in range(_MOVE_ATTEMPTS):
             resp = self._dav("MOVE", src_rel, headers=headers, timeout=MOVE_TIMEOUT)
@@ -684,7 +684,7 @@ class WebDavFilesAdapter:
         if code in (201, 204):
             return
         if code == 404:
-            raise NotFound("not found")
+            raise NotFound(_MSG_NOT_FOUND)
         if code == 412:
             raise TargetExists("destination already exists")
         if code == 409:
@@ -726,7 +726,7 @@ class WebDavFilesAdapter:
         try:
             self._ensure_parents(dst)
         except Exception:  # noqa: BLE001 - requests errors embed the server URL
-            raise AdapterError("cannot create the destination folders") from None
+            raise AdapterError(_MSG_DEST_FOLDERS) from None
         if len(self._prepared) >= _PREPARED_MAX:
             self._prepared.clear()  # only a hint that the folders exist; a failed delete never forgets its entry
         self._prepared.add(dst)
