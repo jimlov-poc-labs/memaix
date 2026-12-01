@@ -98,6 +98,8 @@ def _supports(files, *methods: str) -> None:
         raise ValueError("this files backend cannot move or trash files")
 
 
+_MSG_NOT_FOUND = "not found"
+_MSG_NO_SUCH_ENTRY = "no such trash entry"
 TOO_LARGE_MSG = "too_large: folder holds too many entries (limit 10000) or sub-folders (limit 500); handle it in smaller parts"
 MOVE_TOO_LARGE_MSG = (
     "too_large: folder holds too many entries (limit 10000) or sub-folders (limit 500), too large to check for protected "
@@ -108,7 +110,7 @@ MOVE_TOO_LARGE_MSG = (
 def _storage_error(exc: Exception) -> ValueError | None:
     """The fixed ValueError for an adapter error, or None for anything else."""
     if isinstance(exc, NotFound):
-        return ValueError("not found")
+        return ValueError(_MSG_NOT_FOUND)
     if isinstance(exc, TargetExists):
         return ValueError("destination already exists")
     if isinstance(exc, TreeTooLarge):
@@ -278,7 +280,7 @@ def _move_to_trash(files, trash, project: str, trash_id: str, rel: str, trash_pa
             ) from None
         _discard_pending(trash, project, trash_id)
         if state == GONE:
-            raise ValueError("not found") from None
+            raise ValueError(_MSG_NOT_FOUND) from None
         raise ValueError(f"{shares}the move to the trash failed; nothing was moved") from None
 
 
@@ -349,7 +351,7 @@ def _count_target(files, rel: str) -> tuple[str, list[str]]:
     """(kind, file paths) of the target; a folder is walked with a hard cap."""
     st = _storage(files.stat, rel)
     if st is None:
-        raise ValueError("not found")
+        raise ValueError(_MSG_NOT_FOUND)
     if st["type"] == "file":
         return "file", [rel]
     return "dir", _walk_files(files, rel)
@@ -435,7 +437,7 @@ def _plan_move(files, src: str, dst: str, overwrite: bool, protected: bool) -> t
     involved = _require_protected_ok([src, dst], protected)
     src_stat = _storage(files.stat, src)
     if src_stat is None:
-        raise ValueError("not found")
+        raise ValueError(_MSG_NOT_FOUND)
     if src_stat["type"] == "dir" and any(_matches_name_pattern(p) for p in _walk_files(files, src, MOVE_TOO_LARGE_MSG)):
         # Same rule as delete: a protected file anywhere inside the folder needs the flag. The result
         # reports protected=True so the undo (which replays it) carries the flag too.
@@ -523,10 +525,10 @@ def trash_list(acl: Acl, user_id: str, project: str, limit: int = 100, offset: i
 
 def _owned_record(acl: Acl, user: str, project: str, trash_id, trash) -> dict:
     if not isinstance(trash_id, str) or not _TRASH_ID_RE.fullmatch(trash_id):
-        raise ValueError("no such trash entry")
+        raise ValueError(_MSG_NO_SUCH_ENTRY)
     rec = trash.get_active(project, trash_id)
     if rec is None or rec["store"] != STORE_NAME:
-        raise ValueError("no such trash entry")
+        raise ValueError(_MSG_NO_SUCH_ENTRY)
     if rec["deleted_by"] != user and not _is_owner(acl, user, project):
         raise AccessDenied("only the project owner or the person who deleted it may restore this")
     return rec
@@ -572,14 +574,9 @@ def _restored(rec: dict, dest: str) -> dict:
     }
 
 
-def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: str | None = None, *, _files, _trash) -> dict:
-    """Move a trashed object back (same bytes). No shares are restored."""
-    acl.enforce(user_id, project, "collaborator")
-    _supports(_files, "stat", "stat_trash", "restore_from_trash", "list_trash_shares", "delete_share")
-    rec = _owned_record(acl, user_id, project, trash_id, _trash)
-    dest = _restore_target(rec, to_path)
-    dest_stat = _storage(_files.stat, dest)
-    in_trash = _storage(_files.stat_trash, rec["trash_path"]) is not None
+def _restore_preflight(_trash, project: str, user_id: str, rec: dict, dest: str, dest_stat: dict | None, in_trash: bool) -> dict | None:
+    """The checks before a restore moves anything: the finished result when the
+    move had in fact already happened, None when it may proceed, else raises."""
     if not in_trash:
         done = _reconcile_missing(_trash, project, user_id, rec, dest, dest_stat)
         if done is not None:
@@ -590,26 +587,49 @@ def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: 
         raise ValueError("destination is occupied; pass another to_path")
     if not in_trash:
         raise ValueError("the trashed object is missing from storage")
+    return None
+
+
+def _restore_failure(_files, rec: dict, dest: str, exc: Exception) -> tuple[Exception | None, bool]:
+    """After restore_from_trash raised: (the error to raise or None when the move
+    in fact happened, True when the entry's fate is settled and the claim is kept)."""
+    state = _probe_move(lambda: _files.stat_trash(rec["trash_path"]), lambda: _files.stat(dest), uncertain=_uncertain(exc))
+    if state == UNKNOWN:
+        # keep the claim: it turns "stale" after 5 minutes and can then be retried
+        return ValueError(
+            "the restore may or may not have happened (the state is uncertain); "
+            "check the files before trying again, or ask an admin"
+        ), True
+    if state == GONE:
+        return ValueError(_MSG_NOT_FOUND), False
+    if state == NOT_MOVED:
+        return _fixed(exc, "the restore failed; nothing was moved"), False
+    return None, False
+
+
+def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: str | None = None, *, _files, _trash) -> dict:
+    """Move a trashed object back (same bytes). No shares are restored."""
+    acl.enforce(user_id, project, "collaborator")
+    _supports(_files, "stat", "stat_trash", "restore_from_trash", "list_trash_shares", "delete_share")
+    rec = _owned_record(acl, user_id, project, trash_id, _trash)
+    dest = _restore_target(rec, to_path)
+    dest_stat = _storage(_files.stat, dest)
+    in_trash = _storage(_files.stat_trash, rec["trash_path"]) is not None
+    done = _restore_preflight(_trash, project, user_id, rec, dest, dest_stat, in_trash)
+    if done is not None:
+        return done
     if rec["status"] == STATUS_PENDING:
         _revoke_late_shares(_files, rec)
     if not _trash.claim_restore(project, rec["id"]):
-        raise ValueError("no such trash entry")
+        raise ValueError(_MSG_NO_SUCH_ENTRY)
     settled = False  # True once the entry's fate is decided; until then the claim is released on ANY exit
     try:
         try:
             _files.restore_from_trash(rec["trash_path"], dest)
         except Exception as exc:  # noqa: BLE001 - mapped to fixed text below
-            state = _probe_move(lambda: _files.stat_trash(rec["trash_path"]), lambda: _files.stat(dest), uncertain=_uncertain(exc))
-            if state == UNKNOWN:
-                settled = True  # keep the claim: it turns "stale" after 5 minutes and can then be retried
-                raise ValueError(
-                    "the restore may or may not have happened (the state is uncertain); "
-                    "check the files before trying again, or ask an admin"
-                ) from None
-            if state == GONE:
-                raise ValueError("not found") from None
-            if state == NOT_MOVED:
-                raise _fixed(exc, "the restore failed; nothing was moved") from None
+            error, settled = _restore_failure(_files, rec, dest, exc)
+            if error is not None:
+                raise error from None
         settled = True
         _trash.finish_restore(project, rec["id"], user_id)
     finally:
