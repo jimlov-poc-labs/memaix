@@ -316,9 +316,11 @@ class TrashStore:
             return cur.rowcount == 1
 
     def settle_purge(self, project: str, trash_id: str, stamp: str, *, incomplete: bool, previous: str) -> bool:
-        """A purge that did not finish: purge_incomplete when something may have been deleted,
-        else back to the status the entry had before the claim."""
-        status = STATUS_PURGE_INCOMPLETE if incomplete else previous
+        """A purge that did not finish: purge_incomplete when something may have been deleted, else back to the status
+        the entry had before the claim. An entry that was `purging` before (a claim left behind by a purge that never
+        finished) always becomes purge_incomplete: an earlier purge may have deleted part of it, and a claim_at of NULL
+        must not be left on a `purging` row."""
+        status = STATUS_PURGE_INCOMPLETE if incomplete or previous == STATUS_PURGING else previous
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 "UPDATE trash SET status=?, claim_at=NULL WHERE project=? AND id=? AND status=? AND claim_at=?",
@@ -328,16 +330,17 @@ class TrashStore:
             return cur.rowcount == 1
 
     def auto_purge_candidates(self, project: str, now: datetime, margin: timedelta, limit: int) -> list[dict]:
-        """Active (or pending for more than 5 minutes) entries whose purge_after passed more than *margin*
-        ago, oldest first, at most *limit* (full rows). Never an incomplete or purging one."""
+        """Active, purge_incomplete (a purge that failed half way: the automatic purge tries it again) or pending
+        (for more than 5 minutes) entries whose purge_after passed more than *margin* ago, oldest first, at most
+        *limit* (full rows). Never a purging, restoring or purged one."""
         due = _iso(now - margin)
         oldest = _iso(now - margin - timedelta(days=PURGE_MIN_DAYS))
         cutoff = _iso(now - timedelta(seconds=RESTORE_STALE_SECONDS))
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM trash WHERE project=? AND purge_after <= ? AND deleted_at <= ? "
-                "AND (status=? OR (status=? AND deleted_at < ?)) ORDER BY purge_after, id LIMIT ?",
-                (project, due, oldest, STATUS_ACTIVE, STATUS_PENDING, cutoff, limit),
+                "AND (status=? OR status=? OR (status=? AND deleted_at < ?)) ORDER BY purge_after, id LIMIT ?",
+                (project, due, oldest, STATUS_ACTIVE, STATUS_PURGE_INCOMPLETE, STATUS_PENDING, cutoff, limit),
             ).fetchall()
         return [self._full(r) for r in rows]
 

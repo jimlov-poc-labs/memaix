@@ -270,5 +270,5 @@ def test_auto_purge_candidates(store):
     with sqlite3.connect(store._path) as conn:
         conn.execute("UPDATE trash SET status='purge_incomplete' WHERE id='dddddddddddddddd'")
     got = store.auto_purge_candidates("p", now, margin, 50)
-    assert [r["id"] for r in got] == ["aaaaaaaaaaaaaaaa"]
+    assert [r["id"] for r in got] == ["aaaaaaaaaaaaaaaa", "dddddddddddddddd"]  # purge_incomplete is a candidate too (it is retried)
     assert store.auto_purge_candidates("p", now, margin, 0) == []

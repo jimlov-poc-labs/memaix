@@ -34,8 +34,8 @@ from pathlib import Path
 from typing import Callable
 
 from ..acl import AccessDenied, Acl
-from ..connectors.adapters.files_webdav import Redirected, TransportError
-from ..trash_store import PURGE_MIN_DAYS, TrashStore
+from ..connectors.adapters.files_webdav import Redirected, TransportError, Unreachable
+from ..trash_store import PURGE_MIN_DAYS, STATUS_PURGE_INCOMPLETE, STATUS_PURGING, TrashStore
 from . import nc_trash as nt
 from . import vault_purge
 
@@ -49,10 +49,16 @@ _PENDING = "pending"  # the outbox status of a waiting action, the answer key, a
 _TRASH_ID = "trash_id"
 _PREVIEW_KEYS = ("original_path", "kind", "file_count", _STORE, "deleted_by", "deleted_at", "purge_after")
 ACTION_TTL_HOURS = 24  # a purge request that nobody approved within a day is dead (fail closed in the executor)
+_CREATED_SKEW = timedelta(seconds=5)  # created_at keeps microseconds, the server clock here does not
 AUTO_MARGIN = timedelta(hours=24)  # auto-purge waits this long after the 14 days
 AUTO_BATCH = 50  # at most this many entries per auto-purge run
 SYSTEM_PURGER = "system:auto-purge"
 AUTO_FLAG = "trash_auto_purge"
+AUTO_MAX_ERRORS = 5  # a project's auto-purge run stops after this many failed entries
+AUTO_BACKOFF = timedelta(hours=6)  # an entry that failed is not tried again by the auto-purge for this long
+AUTO_MEMORY_CAP = 2000  # entries remembered between runs (in this process only; lost on a restart)
+_OURS = (STATUS_PURGING, STATUS_PURGE_INCOMPLETE)  # the statuses that prove WE had begun deleting the entry
+_BIDI_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
 
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 _TRASH_PATH_RE = re.compile(r"\.trash/(\d{8}T\d{6}Z-[0-9a-f]{16})/(.+)", re.DOTALL | re.ASCII)  # ASCII: \d is [0-9]
@@ -68,7 +74,8 @@ _MSG_NOTHING = "the purge failed; nothing was deleted"
 _MSG_INCOMPLETE = (
     "the purge failed half way: the content may be incomplete and cannot be restored; the entry stays listed, request the purge again"
 )
-_MSG_GONE_PENDING = "the object is not in the trash area (the delete may never have happened); the entry is kept"
+_MSG_NOT_THERE = "the object is not where the record says it is; nothing was deleted"
+_MSG_UNREACHABLE = "storage unreachable, nothing was deleted"
 _MSG_NO_BACKEND = "this storage cannot purge files"
 _MSG_UNEXPECTED = "the purge failed"
 
@@ -76,9 +83,14 @@ _MSG_UNEXPECTED = "the purge failed"
 class PurgeFailed(ValueError):
     """A purge that did not complete; `incomplete` says whether something may have been deleted."""
 
-    def __init__(self, message: str, incomplete: bool) -> None:
+    def __init__(self, message: str, incomplete: bool, unreachable: bool = False) -> None:
         super().__init__(message)
         self.incomplete = incomplete
+        self.unreachable = unreachable
+
+
+class StorageUnreachable(ValueError):
+    """The connection to the storage never came through: nothing can have been deleted, the entry is as it was."""
 
 
 def _now() -> datetime:
@@ -86,12 +98,20 @@ def _now() -> datetime:
 
 
 def _parse(iso: str) -> datetime:
-    return datetime.strptime(iso, _ISO).replace(tzinfo=timezone.utc)
+    try:
+        return datetime.strptime(iso, _ISO).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):  # the text of a ValueError names the value: never passed on
+        raise ValueError(_MSG_BAD_RECORD) from None
 
 
 def earliest_purge(rec: dict) -> datetime:
-    """The first moment this record may be purged: its purge_after, but never earlier than deleted_at + 14 days."""
-    return max(_parse(rec["purge_after"]), _parse(rec["deleted_at"]) + timedelta(days=PURGE_MIN_DAYS))
+    """The first moment this record may be purged: its purge_after, but never earlier than deleted_at + 14 days.
+    A missing or damaged date is a fixed error (the record is left alone)."""
+    try:
+        purge_after, deleted_at = rec["purge_after"], rec["deleted_at"]
+    except (KeyError, TypeError):
+        raise ValueError(_MSG_BAD_RECORD) from None
+    return max(_parse(purge_after), _parse(deleted_at) + timedelta(days=PURGE_MIN_DAYS))
 
 
 # ------------------------------------------------------------------ validation
@@ -138,8 +158,11 @@ def validate_purge(trash: TrashStore, project: str, trash_id, now: datetime, mar
 # ------------------------------------------------------------------ the request (MCP tool)
 
 def preview_fields(rec: dict) -> dict:
-    """What the approver sees: the object's identity, never its content."""
-    return {**{key: rec[key] for key in _PREVIEW_KEYS}, "warning": WARNING}
+    """What the approver sees: the object's identity, never its content. Bidi control characters in the path (which
+    could make it read differently) are shown as <U+XXXX>; the record, and so the object that is deleted, is unchanged."""
+    shown = {key: rec[key] for key in _PREVIEW_KEYS}
+    shown["original_path"] = _BIDI_RE.sub(lambda m: f"<U+{ord(m.group()):04X}>", str(shown["original_path"]))
+    return {**shown, "warning": WARNING}
 
 
 _PREVIEW_TEMPLATE = (
@@ -229,32 +252,40 @@ def _delete_may_have_happened(exc: Exception, rec: dict) -> bool:
     return rec["kind"] != "file"
 
 
-def _nc_purge(rec: dict, unique: str, nc_files: Callable[[], object]) -> bool:
-    """True when the entry was deleted, False when it was already gone."""
+def _nc_purge(rec: dict, unique: str, previous: str, nc_files: Callable[[], object]) -> bool:
+    """True when the entry was deleted, False when it was not there. A failed DELETE followed by an empty trash area
+    only counts as deleted when WE had begun deleting it (previous is purging or purge_incomplete); for any other
+    record it may simply never have been there, so it is reported as a failure instead."""
     files = _nc_backend(nc_files)
     try:
         return bool(files.purge_trash(f".trash/{unique}"))
+    except Unreachable:
+        logger.warning("trash purge: the Nextcloud storage is unreachable")
+        raise PurgeFailed(_MSG_UNREACHABLE, False, unreachable=True) from None
     except Exception as exc:  # noqa: BLE001 - adapter text (URLs) must not reach the client
-        if _nc_probe_gone(files, rec):
-            return True  # the DELETE did happen (answered too late): nothing is left to purge
+        happened = _delete_may_have_happened(exc, rec)
+        gone = _nc_probe_gone(files, rec)
         logger.warning("trash purge: the Nextcloud DELETE failed (%s)", type(exc).__name__)
-        incomplete = _delete_may_have_happened(exc, rec)
-        raise PurgeFailed(_MSG_INCOMPLETE if incomplete else _MSG_NOTHING, incomplete) from None
+        if gone and not happened:
+            return False  # refused for certain, and not there: it was not there
+        if gone and previous in _OURS:
+            return True  # the DELETE did happen (answered too late): nothing is left to purge
+        raise PurgeFailed(_MSG_INCOMPLETE if happened else _MSG_NOTHING, happened) from None
 
 
 def _delete(rec: dict, unique: str, previous: str, vault_root: Callable[[], Path], nc_files: Callable[[], object]) -> None:
     """Delete the entry's folder in its store; PurgeFailed says whether something may be gone."""
     try:
-        deleted = _vault_purge(rec, unique, vault_root) if rec[_STORE] == STORE_VAULT else _nc_purge(rec, unique, nc_files)
+        deleted = _vault_purge(rec, unique, vault_root) if rec[_STORE] == STORE_VAULT else _nc_purge(rec, unique, previous, nc_files)
     except PurgeFailed:
         raise
     except Exception:  # noqa: BLE001 - a bug must not leave the claim hanging, and says nothing about paths
         logger.exception("trash purge: unexpected error")
         raise PurgeFailed(_MSG_INCOMPLETE, True) from None
-    if not deleted and previous == _PENDING:
-        # The object was never confirmed in the trash (a MOVE left uncertain): "gone" may only mean it never arrived,
-        # and the original may still be at its old path. Never record that as purged.
-        raise PurgeFailed(_MSG_GONE_PENDING, False)
+    if not deleted and previous not in _OURS:
+        # "Already gone" completes a purge only when we had begun it. For any other record it may mean the record is
+        # wrong (changed store, path, account or base URL) or the object never arrived: it is NOT recorded as purged.
+        raise PurgeFailed(_MSG_NOT_THERE, False)
 
 
 def purge_trash_entry(
@@ -273,6 +304,8 @@ def purge_trash_entry(
         _delete(rec, unique, previous, vault_root, nc_files)
     except PurgeFailed as failed:
         trash.settle_purge(project, trash_id, stamp, incomplete=failed.incomplete, previous=previous)
+        if failed.unreachable:
+            raise StorageUnreachable(str(failed)) from None
         raise ValueError(str(failed)) from None
     except BaseException:
         trash.settle_purge(project, trash_id, stamp, incomplete=True, previous=previous)  # interrupted: unknown state
@@ -284,18 +317,27 @@ def purge_trash_entry(
 
 # ------------------------------------------------------------------ the approved action
 
-def execute_trash_purge(
-    acl: Acl, project: str, trash_id: str, *, approved_by, expires_at, trash: TrashStore, vault_root: Callable[[], Path],
-    nc_files: Callable[[], object], now: datetime | None = None,
-) -> dict:
-    """What an approved outbox action runs (via outbox/execute.py): the request must still be alive (24 h), the
-    approver must be an owner of the project, then purge_trash_entry. Fails closed on anything missing or odd."""
-    when = now or _now()
+def _request_alive(expires_at, created_at, now: datetime) -> bool:
+    """True when the request is within its life: not past its stored expiry AND created no more than ACTION_TTL_HOURS
+    ago (and not in the future). Two independent bounds: a forged expiry alone cannot keep a request alive. Anything
+    missing, odd or without a time zone is not alive."""
     try:
-        if not isinstance(approved_by, str) or not approved_by or datetime.fromisoformat(expires_at) <= when:
-            raise ValueError(_MSG_EXPIRED)
+        expires, created = datetime.fromisoformat(expires_at), datetime.fromisoformat(created_at)
+        return created <= now + _CREATED_SKEW and now < min(expires, created + timedelta(hours=ACTION_TTL_HOURS))
     except (TypeError, ValueError):
-        raise ValueError(_MSG_EXPIRED) from None
+        return False
+
+
+def execute_trash_purge(
+    acl: Acl, project: str, trash_id: str, *, approved_by, expires_at, created_at=None, trash: TrashStore,
+    vault_root: Callable[[], Path], nc_files: Callable[[], object], now: datetime | None = None,
+) -> dict:
+    """What an approved outbox action runs (via outbox/execute.py): the request must still be alive (24 h from its
+    creation, and before its stored expiry), the approver must be an owner of the project, then purge_trash_entry.
+    Fails closed on anything missing or odd."""
+    when = now or _now()
+    if not isinstance(approved_by, str) or not approved_by or not _request_alive(expires_at, created_at, when):
+        raise ValueError(_MSG_EXPIRED)
     try:
         acl.enforce(approved_by, project, "owner")
     except AccessDenied:
@@ -320,20 +362,26 @@ def warn_about_bad_flags(acl: Acl) -> list[str]:
     return bad
 
 
-def _auto_purge_one(trash: TrashStore, project: str, rec: dict, now: datetime, backends: Callable[[str], tuple], audit) -> bool:
+_OK, _FAILED, _DOWN = "purged", "failed", "unreachable"
+
+
+def _auto_purge_one(trash: TrashStore, project: str, rec: dict, now: datetime, backends: Callable[[str], tuple], audit) -> str:
+    """Purge one entry; returns _OK, _FAILED or _DOWN (the storage could not be reached). Never raises."""
     vault_root, nc_files = backends(project)
+    outcome, detail = _OK, ""
     try:
         purge_trash_entry(
             trash, project, rec["id"], purged_by=SYSTEM_PURGER, vault_root=vault_root, nc_files=nc_files, now=now, margin=AUTO_MARGIN,
         )
-        ok, detail = True, ""
+    except StorageUnreachable as exc:
+        outcome, detail = _DOWN, str(exc)
     except ValueError as exc:
-        ok, detail = False, str(exc)
+        outcome, detail = _FAILED, str(exc)
     except Exception:  # noqa: BLE001 - one entry must never stop the run
         logger.exception("auto-purge: unexpected error")
-        ok, detail = False, _MSG_UNEXPECTED
-    _safe_audit(audit, project, ok, detail)
-    return ok
+        outcome, detail = _FAILED, _MSG_UNEXPECTED
+    _safe_audit(audit, project, outcome == _OK, detail)
+    return outcome
 
 
 def _safe_audit(audit, project: str, ok: bool, detail: str) -> None:
@@ -343,10 +391,55 @@ def _safe_audit(audit, project: str, ok: bool, detail: str) -> None:
         logger.exception("auto-purge: the audit entry could not be written")
 
 
-def auto_purge_run(acl: Acl, trash: TrashStore, backends: Callable[[str], tuple], audit, now: datetime | None = None) -> int:
+def _remember_failure(memory: dict, trash_id: str, when: datetime) -> None:
+    """Note that this entry failed: the auto-purge leaves it alone until `when + AUTO_BACKOFF`, and after that tries
+    entries that never failed before it. The memory is bounded (the one that may be retried soonest is dropped first)."""
+    memory[trash_id] = when + AUTO_BACKOFF
+    while len(memory) > AUTO_MEMORY_CAP:
+        del memory[min(memory, key=memory.__getitem__)]
+
+
+def _choose(records: list[dict], memory: dict, when: datetime, budget: int) -> list[dict]:
+    """Entries that never failed first, then those whose back-off is over; those still in back-off are skipped."""
+    fresh = [r for r in records if r["id"] not in memory]
+    retry = [r for r in records if r["id"] in memory and memory[r["id"]] <= when]
+    return (fresh + retry)[:budget]
+
+
+def _run_project(trash: TrashStore, project: str, when: datetime, ctx: tuple, memory: dict, budget: int) -> tuple[int, int]:
+    """One project's share of a run: (entries tried, entries purged). Stops after AUTO_MAX_ERRORS failures, or at once
+    when the storage cannot be reached (no point in going on against a dead storage, and no back-off: the entries are fine)."""
+    backends, audit = ctx
+    candidates = trash.auto_purge_candidates(project, when, AUTO_MARGIN, budget + len(memory))
+    tried = purged = failures = 0
+    for rec in _choose(candidates, memory, when, budget):
+        tried += 1
+        outcome = _auto_purge_one(trash, project, rec, when, backends, audit)
+        if outcome == _OK:
+            purged += 1
+            memory.pop(rec["id"], None)
+        elif outcome == _DOWN:
+            logger.warning("auto-purge: the storage of project %s is unreachable; its run stops here", project)
+            break
+        else:
+            failures += 1
+            _remember_failure(memory, rec["id"], when)
+        if failures >= AUTO_MAX_ERRORS:
+            logger.warning("auto-purge: %d entries of project %s failed; its run stops here", failures, project)
+            break
+    return tried, purged
+
+
+def auto_purge_run(
+    acl: Acl, trash: TrashStore, backends: Callable[[str], tuple], audit, now: datetime | None = None, memory: dict | None = None,
+) -> int:
     """One auto-purge run: for every project with `trash_auto_purge: true`, purge entries due for more than 24 h beyond
-    the 14 days (active or pending_stale), at most AUTO_BATCH in total. Never raises. Returns the number purged."""
+    the 14 days (active, pending_stale or purge_incomplete), at most AUTO_BATCH in total. A project's run stops after
+    AUTO_MAX_ERRORS failed entries or at the first unreachable storage; an entry that failed is left alone for
+    AUTO_BACKOFF (*memory*: id -> earliest next try, kept by the loop between runs, in this process only) so a broken
+    record does not use up the cap or fill the audit log every hour. Never raises. Returns the number purged."""
     when = now or _now()
+    memory = {} if memory is None else memory
     budget, purged = AUTO_BATCH, 0
     for project in sorted(acl.projects):
         if budget <= 0:
@@ -354,12 +447,12 @@ def auto_purge_run(acl: Acl, trash: TrashStore, backends: Callable[[str], tuple]
         if not auto_purge_enabled(acl, project):
             continue
         try:
-            records = trash.auto_purge_candidates(project, when, AUTO_MARGIN, budget)
+            tried, done = _run_project(trash, project, when, (backends, audit), memory, budget)
         except Exception:  # noqa: BLE001 - a broken database must not kill the loop
-            logger.exception("auto-purge: candidates could not be read")
+            logger.exception("auto-purge: the run for a project failed")
             continue
-        budget -= len(records)
-        purged += sum(_auto_purge_one(trash, project, rec, when, backends, audit) for rec in records)
+        budget -= tried
+        purged += done
     return purged
 
 
@@ -384,13 +477,14 @@ async def auto_purge_loop(
     import asyncio
 
     warned = False
+    memory: dict = {}  # entries that failed, between ticks (see auto_purge_run); lost on a restart
     while True:
         try:
             acl = acl_fn()
             if not warned:
                 warn_about_bad_flags(acl)
                 warned = True
-            await asyncio.to_thread(auto_purge_run, acl, trash_fn(), _backends_for(acl, backends_fn), audit_fn(), now_fn() if now_fn else None)
+            await asyncio.to_thread(auto_purge_run, acl, trash_fn(), _backends_for(acl, backends_fn), audit_fn(), now_fn() if now_fn else None, memory)
         except Exception:  # noqa: BLE001 - a failing tick must never end the loop
             logger.exception("trash auto-purge tick failed")
         await asyncio.sleep(tick_seconds)

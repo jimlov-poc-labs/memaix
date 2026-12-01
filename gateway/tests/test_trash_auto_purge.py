@@ -187,13 +187,13 @@ def test_purged_by_audit_and_the_row(rig):
     assert [(r["user"], r["project"], r["ok"], r["detail"]) for r in audited] == [("system:auto-purge", "p", True, "")]
 
 
-def test_only_active_and_pending_stale_entries_are_auto_purged(rig):
+def test_only_active_pending_stale_and_purge_incomplete_entries_are_auto_purged(rig):
     flag(rig, True)
     kinds = {name: rig.vault_entry(f"{name}.md", age_days=60) for name in ("active", "pending", "incomplete", "restoring", "purged", "purging")}
     for name in ("pending", "incomplete", "restoring", "purged", "purging"):
         rig.set_row(kinds[name], status={"incomplete": "purge_incomplete"}.get(name, name), claim_at=trash_store._iso(UTC_NOW()))
-    assert run(rig) == 2
-    assert [rig.row(kinds[n])["status"] for n in kinds] == ["purged", "purged", "purge_incomplete", "restoring", "purged", "purging"]
+    assert run(rig) == 3  # purge_incomplete is retried too (review round 1); restoring, purged and a fresh purging claim are not
+    assert [rig.row(kinds[n])["status"] for n in kinds] == ["purged", "purged", "purged", "restoring", "purged", "purging"]
 
 
 def test_auto_purge_never_touches_nextcloud_without_a_flag_and_deletes_one_folder_with_it(rig):
@@ -227,7 +227,7 @@ def test_the_loop_survives_a_failing_tick_and_keeps_going(rig, monkeypatch):
     flag(rig, True)
     calls = []
 
-    def flaky(acl, trash, backends_, audit, now):
+    def flaky(acl, trash, backends_, audit, now, memory):
         calls.append(1)
         if len(calls) == 1:
             raise RuntimeError("boom")

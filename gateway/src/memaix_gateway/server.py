@@ -2768,14 +2768,14 @@ def _purge_backends(acl, project: str, user: str):
     )
 
 
-def _execute_trash_purge(acl, user, project, trash_id, *, _confirmed=False, _approved_by=None, _expires_at=None):
+def _execute_trash_purge(acl, user, project, trash_id, *, _confirmed=False, _approved_by=None, _expires_at=None, _created_at=None):
     """Outbox executor for an APPROVED trash_purge (outbox/execute.py). Not an MCP tool, and refuses to run unless
-    the outbox says it is confirmed: the approver (decided_by) must be an owner, the request younger than 24 h."""
+    the outbox says it is confirmed: the approver (decided_by) must be an owner, the request younger than 24 h (from created_at)."""
     if _confirmed is not True:
         raise PermissionError("trash_purge only runs from an approved outbox action")
     vault_root, nc_files = _purge_backends(acl, project, _approved_by or user)
     return t_trash_purge.execute_trash_purge(
-        acl, project, trash_id, approved_by=_approved_by, expires_at=_expires_at, trash=_get_trash(),
+        acl, project, trash_id, approved_by=_approved_by, expires_at=_expires_at, created_at=_created_at, trash=_get_trash(),
         vault_root=vault_root, nc_files=nc_files,
     )
 

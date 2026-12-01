@@ -84,6 +84,10 @@ class TransportError(AdapterError):
     request that ended like this may or may not have been carried out."""
 
 
+class Unreachable(TransportError):
+    """The connection to the storage never came through (nothing was sent, so nothing was carried out)."""
+
+
 class NotFound(AdapterError):
     """The source does not exist."""
 
@@ -102,6 +106,47 @@ class TreeTooLarge(AdapterError):
 
 class ReservedPath(ValueError):
     """The path addresses the reserved .trash area."""
+
+
+# Error types that show a request had already gone out (or an answer had started) when the connection failed.
+_SENT_NAMES = frozenset({
+    "ProtocolError", "RemoteDisconnected", "ReadTimeout", "ReadTimeoutError", "ConnectionResetError", "ConnectionAbortedError",
+    "BrokenPipeError", "ChunkedEncodingError", "IncompleteRead", "ResponseError", "TimeoutError",
+})
+_CHAIN_DEPTH = 8
+
+
+def _linked_errors(exc: BaseException):
+    """The errors an error wraps: its arguments, its `reason` (urllib3's MaxRetryError), its cause and its context."""
+    yield from (a for a in exc.args if isinstance(a, BaseException))
+    for link in (getattr(exc, "reason", None), exc.__cause__, exc.__context__):
+        if isinstance(link, BaseException):
+            yield link
+
+
+def _shows_sent(exc: BaseException) -> bool:
+    """True when the error, or one it wraps, says the request may have been sent."""
+    todo, seen = [exc], 0
+    while todo and seen < _CHAIN_DEPTH * 4:
+        current = todo.pop()
+        seen += 1
+        if type(current).__name__ in _SENT_NAMES:
+            return True
+        todo.extend(_linked_errors(current))
+    return False
+
+
+def never_sent(exc: BaseException) -> bool:
+    """True only when the failure happened while connecting, before any request left: a refused or timed-out connection,
+    or a connection error that carries no sign of a request in flight. Anything else (a read timeout, a connection
+    dropped mid-answer, a reset) may have been carried out by the server and is NOT never_sent."""
+    import requests
+
+    if isinstance(exc, (requests.ConnectTimeout, ConnectionRefusedError)):
+        return True
+    if isinstance(exc, requests.ConnectionError):
+        return not _shows_sent(exc)
+    return False
 
 
 def is_trash_name(component: str) -> bool:
@@ -405,7 +450,9 @@ class WebDavFilesAdapter:
         requests exception text carries the full server URL)."""
         try:
             return self._request(method, rel, **kwargs)
-        except (OSError, UnicodeError):  # UnicodeError: a URL or header requests cannot encode
+        except (OSError, UnicodeError) as exc:  # UnicodeError: a URL or header requests cannot encode
+            if never_sent(exc):
+                raise Unreachable("storage unreachable") from None
             raise TransportError("storage request failed") from None
 
     def _propfind(self, rel: str, depth: str) -> list[tuple[str, bool, int | None]]:

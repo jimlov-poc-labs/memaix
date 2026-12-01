@@ -595,6 +595,7 @@ def test_execute_pending_passes_the_approver_and_the_expiry():
     action = {
         "tool": "trash_purge", "memaix_user": "asker", "project": "p", "args": {"trash_id": "a" * 16},
         "decided_by": "approver", "expires_at": "2099-01-01T00:00:00+00:00",
+        "created_at": "2098-12-31T00:00:00+00:00",
     }
 
     def fake(acl, user, project, trash_id, **kw):
@@ -602,7 +603,10 @@ def test_execute_pending_passes_the_approver_and_the_expiry():
         return {"ok": True}
 
     assert execute_pending(None, action, tools={"trash_purge": fake}) == {"ok": True}
-    assert seen == {"user": "asker", "kw": {"_approved_by": "approver", "_expires_at": "2099-01-01T00:00:00+00:00", "_confirmed": True}}
+    assert seen == {
+        "user": "asker",
+        "kw": {"_approved_by": "approver", "_expires_at": "2099-01-01T00:00:00+00:00", "_created_at": "2098-12-31T00:00:00+00:00", "_confirmed": True},
+    }
     other = {**action, "tool": "email_send"}
     seen.clear()
     execute_pending(None, other, tools={"email_send": fake})
@@ -830,8 +834,9 @@ def test_a_missing_vault_is_nothing_deleted_and_active_again(rig):
     assert rig.in_trash(tid)
 
 
-def test_an_entry_that_is_already_gone_is_recorded_as_purged(rig):
+def test_an_entry_that_is_already_gone_is_recorded_as_purged_when_our_own_purge_had_begun(rig):
     tid = rig.vault_entry()
+    rig.set_row(tid, status="purge_incomplete")  # "gone" completes a purge only after a purge of ours was begun
     os.unlink(rig.vault / ".trash" / rig.unique_dir(tid) / "docs" / "a.md")
     os.rmdir(rig.vault / ".trash" / rig.unique_dir(tid) / "docs")
     os.rmdir(rig.vault / ".trash" / rig.unique_dir(tid))
@@ -846,8 +851,9 @@ def test_a_pending_entry_whose_object_never_arrived_is_not_recorded_as_purged(ri
     (entry / "docs" / "a.md").unlink()
     (entry / "docs").rmdir()
     entry.rmdir()
-    with pytest.raises(ValueError, match="the entry is kept"):
+    with pytest.raises(ValueError, match="nothing was deleted"):
         tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: rig.vault, nc_files=lambda: None)
+    assert rig.row(tid)["status"] == "pending"
     assert rig.row(tid)["status"] == "pending"
 
 
@@ -988,8 +994,9 @@ def test_a_nextcloud_backend_that_cannot_be_built_leaves_the_entry_active(rig):
     assert rig.row(tid)["status"] == "active"
 
 
-def test_a_nextcloud_entry_that_is_already_gone_is_purged_but_a_pending_one_is_kept(rig):
+def test_a_nextcloud_entry_that_is_already_gone_is_purged_after_our_own_purge_but_a_pending_one_is_kept(rig):
     tid = rig.nc_entry()
+    rig.set_row(tid, status="purge_incomplete")
     pending = rig.nc_entry("docs/p.md")
     for t in (tid, pending):
         for key in [k for k in [*rig.nc.files, *rig.nc.dirs] if k.startswith(".trash/" + rig.unique_dir(t))]:
@@ -998,7 +1005,7 @@ def test_a_nextcloud_entry_that_is_already_gone_is_purged_but_a_pending_one_is_k
     rig.set_row(pending, status="pending")
     tp.purge_trash_entry(rig.trash, "p", tid, purged_by="alice", vault_root=lambda: None, nc_files=lambda: rig.ad)
     assert rig.row(tid)["status"] == "purged"
-    with pytest.raises(ValueError, match="the entry is kept"):
+    with pytest.raises(ValueError, match="nothing was deleted"):
         tp.purge_trash_entry(rig.trash, "p", pending, purged_by="alice", vault_root=lambda: None, nc_files=lambda: rig.ad)
     assert rig.row(pending)["status"] == "pending"
 

@@ -27,7 +27,7 @@ def _default_dispatch() -> dict[str, Callable]:
 
 
 # Tools whose executor needs to know WHO approved (not who queued): the approver and the action's expiry are
-# passed as _approved_by/_expires_at from the claimed row (decided_by, expires_at).
+# passed as _approved_by/_expires_at/_created_at from the claimed row (decided_by, expires_at, created_at).
 _APPROVER_AWARE = frozenset({"trash_purge"})
 
 _LINK_KEYS = ("invite_url", "reset_url")
@@ -56,7 +56,9 @@ def execute_pending(acl, action: dict, *, tools: dict[str, Callable] | None = No
         return {"error": f"no executor registered for tool: {tool_name!r}"}
 
     extra = (
-        {"_approved_by": action.get("decided_by"), "_expires_at": action.get("expires_at")}
+        {
+            "_approved_by": action.get("decided_by"), "_expires_at": action.get("expires_at"), "_created_at": action.get("created_at"),
+        }
         if tool_name in _APPROVER_AWARE else {}
     )
     try:
