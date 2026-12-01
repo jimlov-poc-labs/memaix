@@ -113,7 +113,9 @@ def test_hard_link_without_overwrite_gives_the_same_clear_answer(acl, vault, tra
 ])
 def test_case_or_unicode_rename_with_overwrite_never_trashes_the_source(acl, vault, trash, src, other):
     """On a case- or normalisation-insensitive filesystem (macOS APFS) the two spellings are one
-    file: the move is refused. Where they are two files (Linux) it is the normal overwrite."""
+    file: the move is refused. Where they are two files (Linux) it is the normal overwrite, except
+    that two Unicode forms of one name are refused too (the vault treats them as one name).
+    Either way the source is never sent to the trash."""
     put(vault, src, b"new")
     insensitive = _same_inode(vault / src, vault / other)
     if insensitive:
@@ -123,9 +125,17 @@ def test_case_or_unicode_rename_with_overwrite_never_trashes_the_source(acl, vau
         assert rows(trash) == [] and trash_files(vault) == []
     else:
         put(vault, other, b"old")
-        res = mv(acl, trash, "carl", src, other, overwrite=True)
-        assert res["replaced_trash_id"] and (vault / other).read_bytes() == b"new"
-        assert len(trash_files(vault)) == 1
+        try:
+            res = mv(acl, trash, "carl", src, other, overwrite=True)
+        except ValueError as exc:
+            # The vault folds Unicode forms like every other path check (NFC and NFD are one name
+            # to it, although two files here): refusing is the safe answer and nothing may move.
+            assert _MSG_SAME in str(exc)
+            assert (vault / src).read_bytes() == b"new" and (vault / other).read_bytes() == b"old"
+            assert rows(trash) == [] and trash_files(vault) == []
+        else:
+            assert res["replaced_trash_id"] and (vault / other).read_bytes() == b"new"
+            assert len(trash_files(vault)) == 1
 
 
 def test_a_folder_moved_into_itself_by_other_spelling_says_so(acl, vault, trash):
