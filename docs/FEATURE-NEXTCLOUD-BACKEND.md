@@ -264,8 +264,8 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
 - **`trash_list(project, limit=100, offset=0)`** (collaborator): projektets aktiva poster (trash_id,
   original_path, kind, file_count, deleted_by, client_id, deleted_at, reason, purge_after, shares_revoked, status).
   `status` är `active`, `pending_stale` för en radering vars flytt lämnades osäker och är äldre än 5 minuter (posten
-  har `original_path`; `trash_restore` kontrollerar delningar på objektet i `.trash` först och städar bort posten om
-  objektet aldrig flyttades), eller `restoring_stale` för en post vars återställning påbörjades för mer än 5 minuter
+  har `original_path`; `trash_restore` återkallar delningar på objektet i `.trash` först; finns objektet inte där behålls
+  posten och felet säger det, ingenting tas bort automatiskt), eller `restoring_stale` för en post vars återställning påbörjades för mer än 5 minuter
   sedan utan att slutföras; den kan återställas på nytt (nya försöket tar över claimen atomärt). Under de första
   5 minuterna av en pågående återställning syns posten inte. Vid ett oväntat fel eller ett misslyckat MOVE släpps claimen direkt; är läget osäkert (storage svarar inte) behålls den medvetet och posten blir `restoring_stale` efter 5 minuter.
   Ett annat projekts soptunna syns aldrig.

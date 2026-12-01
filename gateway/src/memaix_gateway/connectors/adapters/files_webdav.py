@@ -167,7 +167,7 @@ def _normalise_base(base_url: str) -> str:
     m = _URL_RE.fullmatch(base_url.strip())
     if m is None:
         return base_url.rstrip("/") + "/"
-    path = quote_from_bytes(unquote_to_bytes(m["path"] or "/"), safe="/")
+    path = quote_from_bytes(unquote_to_bytes(m["path"] or "/"), safe="/:@!$&'()*+,;=~")  # RFC 3986 sub-delims stay as they are
     return m["head"] + path.rstrip("/") + "/"
 
 

@@ -552,20 +552,16 @@ def _revoke_late_shares(files, rec: dict) -> None:
         raise ValueError("share links on the trashed object could not be verified or revoked; nothing was restored; try again") from None
 
 
-def _reconcile_missing(files, trash, project: str, user: str, rec: dict, dest: str, dest_stat: dict | None) -> dict | None:
+def _reconcile_missing(trash, project: str, user: str, rec: dict, dest: str, dest_stat: dict | None) -> dict | None:
     """The trash object is gone. A restore that moved it but never recorded it
     (restoring, state unknown at the time) is finished when the object is at the
-    target; a pending entry whose MOVE never happened is dropped when the object
-    is still at its original place. Returns the result of a finished restore."""
+    target. Returns the result of a finished restore, else None. (A pending entry
+    is never dropped on the strength of "the source is still there": a slow
+    server-side MOVE may land in the trash later.)"""
     if rec["status"] == STATUS_RESTORING and dest_stat is not None and dest_stat["type"] == rec["kind"]:
         if trash.claim_restore(project, rec["id"]):
             trash.finish_restore(project, rec["id"], user)
             return _restored(rec, dest)
-    if rec["status"] == STATUS_PENDING:
-        original = _storage(files.stat, clean_path(rec["original_path"]))
-        if original is not None:
-            _discard_pending(trash, project, rec["id"])
-            raise ValueError("this object was never moved to the trash; the pending entry was removed")
     return None
 
 
@@ -585,9 +581,11 @@ def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: 
     dest_stat = _storage(_files.stat, dest)
     in_trash = _storage(_files.stat_trash, rec["trash_path"]) is not None
     if not in_trash:
-        done = _reconcile_missing(_files, _trash, project, user_id, rec, dest, dest_stat)
+        done = _reconcile_missing(_trash, project, user_id, rec, dest, dest_stat)
         if done is not None:
             return done
+    if not in_trash and rec["status"] == STATUS_PENDING:
+        raise ValueError("the object is not in the trash area (the move may never have happened); the entry is kept")
     if dest_stat is not None:
         raise ValueError("destination is occupied; pass another to_path")
     if not in_trash:

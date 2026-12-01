@@ -61,6 +61,7 @@ class _Nc:
         self.ocs_params: list[dict | None] = []
         self.fail_move = False
         self.fail_mkcol = False
+        self.posted: list = []
         self.defer_move = False  # the client times out and the server carries the MOVE out LATER (complete_deferred)
         self.deferred: tuple[str, dict] | None = None
         self.fail_share_delete_after: int | None = None
@@ -121,7 +122,7 @@ class _Nc:
         if "/ocs/" in url:
             if method == "GET":
                 self.ocs_params.append(kw.get("params"))
-            return self._ocs(method, url)
+            return self._ocs(method, url, **kw)
         rel = unquote(url[len(self.base):]).rstrip("/") if url.startswith(self.base) else None
         assert rel is not None, url
         if method == "PROPFIND":
@@ -193,10 +194,11 @@ class _Nc:
         self.deferred = None
         self._move(rel, headers)
 
-    def _ocs(self, method, url):
+    def _ocs(self, method, url, **kw):
         if method == "GET":
             return _Resp(200, body={"ocs": {"meta": {"statuscode": 200}, "data": [dict(s) if isinstance(s, dict) else s for s in self.shares]}})
         if method == "POST":
+            self.posted.append(kw.get("data"))
             return _Resp(200, body={"ocs": {"meta": {"statuscode": 200}, "data": {"url": "https://h/s/TOK", "token": "TOK"}}})
         assert method == "DELETE"
         if self.fail_share_delete_after is not None and self._deleted_shares >= self.fail_share_delete_after:
@@ -1605,6 +1607,7 @@ def test_share_link_with_literal_and_encoded_base(ad2, nc2):
     nc2.put("a.md", b"1")
     res = ad2.create_share_link("a.md", expire_days=3)
     assert res["token"] == "TOK"
+    assert nc2.posted[-1]["path"] == nc2.share_root + "a.md"  # the folder part of the base, decoded, in front
 
 
 def test_normalised_base_is_the_same_for_literal_and_encoded():
@@ -1675,10 +1678,11 @@ def test_unicode_error_during_a_delete_move_says_uncertain_and_leaks_nothing(acl
         return real(method, url, **kw)
 
     monkeypatch.setattr(nc, "request", request)
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(ValueError, match="uncertain") as exc:
         rm(acl, ad, trash, "carl", "a.md")
     assert "secret" not in str(exc.value)
     assert "a.md" in nc.files
+    assert [r["status"] for r in _rows(trash)] == ["pending"]
 
 
 def test_destination_and_trash_folders_are_prepared_before_any_share_is_revoked(acl, ad, nc, trash):
@@ -1755,8 +1759,9 @@ def _age(trash, trash_id, column, seconds):
     from memaix_gateway import trash_store as ts
 
     old = ts._iso(ts._now() - timedelta(seconds=seconds))
+    sql = {"deleted_at": "UPDATE trash SET deleted_at=? WHERE id=?", "claim_at": "UPDATE trash SET claim_at=? WHERE id=?"}[column]
     with trash._connect() as conn:
-        conn.execute(f"UPDATE trash SET {column}=? WHERE id=?", (old, trash_id))  # noqa: S608 - fixed test column
+        conn.execute(sql, (old, trash_id))
         conn.commit()
 
 
@@ -1792,7 +1797,7 @@ def test_server_finishes_the_move_after_the_client_timed_out(acl, ad, nc, trash)
     assert t.trash_list(acl, "carl", "p", _trash=trash) == []
 
 
-def test_pending_entry_whose_move_never_happened_is_cleaned_up_by_restore(acl, ad, nc, trash):
+def test_pending_entry_with_no_object_in_the_trash_is_kept_never_dropped(acl, ad, nc, trash):
     nc.put("a.md", b"1")
     nc.defer_move = True
     with pytest.raises(ValueError, match="uncertain"):
@@ -1800,10 +1805,14 @@ def test_pending_entry_whose_move_never_happened_is_cleaned_up_by_restore(acl, a
     (row,) = _rows(trash)
     _age(trash, row["id"], "deleted_at", 301)
     assert [i["status"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == ["pending_stale"]
-    with pytest.raises(ValueError, match="never moved to the trash"):
+    with pytest.raises(ValueError, match="the entry is kept"):
         t.trash_restore(acl, "carl", "p", row["id"], _files=ad, _trash=trash)
     assert nc.files == {"a.md": b"1"}
-    assert _rows(trash) == []
+    assert [r["status"] for r in _rows(trash)] == ["pending"]
+    nc.complete_deferred()  # the slow server MOVE lands after all: the kept entry is what makes it restorable
+    t.trash_restore(acl, "carl", "p", row["id"], _files=ad, _trash=trash)
+    assert nc.files == {"a.md": b"1"}
+    assert [r["status"] for r in _rows(trash)] == ["restored"]
 
 
 def test_pending_entry_restore_revokes_a_share_made_in_the_trash_meanwhile(acl, ad, nc, trash):
@@ -1944,10 +1953,12 @@ def test_claim_time_is_kept_apart_from_the_restore_time(acl, ad, nc, trash):
     out = rm(acl, ad, trash, "carl", "a.md")
     assert trash.claim_restore("p", out["trash_id"]) is True
     (row,) = _rows(trash)
-    assert row["claim_at"] and row["restored_at"] is None
+    assert row["claim_at"]
+    assert row["restored_at"] is None
     trash.release_restore("p", out["trash_id"])
     (row,) = _rows(trash)
-    assert row["claim_at"] is None and row["status"] == "active"
+    assert row["claim_at"] is None
+    assert row["status"] == "active"
 
 
 # 7. text
@@ -1997,3 +2008,11 @@ def test_reindex_after_a_folder_move_reads_at_most_the_cap(acl, ad, nc, trash, t
     refs = store.refs("p", "nc_file")
     assert len(refs) == 4  # 3 re-indexed + the unrelated one
     assert not [r for r in refs if r.startswith("/d/")]  # no stale ref under the old path is left
+
+
+def test_base_with_at_sign_and_plus_in_the_account_name_is_left_alone():
+    for base in ("https://h/remote.php/dav/files/jimmy@x.se/", "https://h/remote.php/dav/files/a+b/Ärende%20x/".replace("Ä", "%C3%84")):
+        assert WebDavFilesAdapter(base, "u", "pw")._base_url == base
+    assert WebDavFilesAdapter("https://h/remote.php/dav/files/jimmy@x.se/Ärende #1", "u", "pw")._base_url == (
+        "https://h/remote.php/dav/files/jimmy@x.se/%C3%84rende%20%231/"
+    )
