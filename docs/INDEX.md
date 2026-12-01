@@ -37,6 +37,7 @@ Läs i den ordning som passar din roll.
    · [FEATURE-CONNECTOR-FRAMEWORK.md](FEATURE-CONNECTOR-FRAMEWORK.md) — funktion #7: pluggbara backend-adaptrar (design + byggspec).
    · [FEATURE-MAIL-DIALOG.md](FEATURE-MAIL-DIALOG.md) — dialogbaserad mejlklient över alla lådor + sändupplåsning per session (byggspec).
    · [FEATURE-NEXTCLOUD-BACKEND.md](FEATURE-NEXTCLOUD-BACKEND.md) — funktion #8: Nextcloud som förstklassig backend (design + byggspec).
+   · [DESIGN-SINGLE-MASTER-FILE-STORE.md](DESIGN-SINGLE-MASTER-FILE-STORE.md) — design: ett enda fillager (Nextcloud) bakom oförändrade `files_*`-verktyg, router, sökindex, migrering, byggplan (utkast).
    · [FEATURE-PM-ENGINE.md](FEATURE-PM-ENGINE.md) — funktion #9: PM-planeringsmotor & agent (byggspec).
    · [FEATURE-LLM-ENGINE.md](FEATURE-LLM-ENGINE.md) — funktion #10: LLM-motorn — server-side modell, verktygsbrygga, egen chatt (design + byggspec).
    · [SELF-IMPROVING-SYSTEM.md](SELF-IMPROVING-SYSTEM.md) — inriktning: självövervakning, minnestrappan, destillatrutin, eval-svit (loopar över befintliga organ).
@@ -130,6 +131,7 @@ Läs i den ordning som passar din roll.
 | Pluggbara integrationer / backend-adaptrar? | FEATURE-CONNECTOR-FRAMEWORK |
 | Mejl i dialog: översikt, flaggor, arkiv, svara, sändupplåsning? | FEATURE-MAIL-DIALOG |
 | Nextcloud som förstklassig backend? | FEATURE-NEXTCLOUD-BACKEND |
+| Ett enda fillager i Nextcloud bakom `files_*` (design)? | DESIGN-SINGLE-MASTER-FILE-STORE |
 | Avancerad PM-motor (kritisk linje, what-if)? | FEATURE-PM-ENGINE |
 | Juridik, GDPR & ansvar? | LEGAL |
 | Licenser (komponenter + vår kod)? | LICENSING |
