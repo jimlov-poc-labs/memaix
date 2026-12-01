@@ -16,12 +16,14 @@ be for the local vault.
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import date, timedelta
 from urllib.parse import quote, unquote, urlsplit
 
 import defusedxml.ElementTree as ET
 
+from ... import vault_fs
 from ...paths import validate_relative_path
 
 # Search skips any file above this size — avoids downloading huge binaries
@@ -45,6 +47,49 @@ class FileExists(Exception):
     """put_stream refused to overwrite an existing file."""
 
 
+# --- Trash (FEATURE-NEXTCLOUD-BACKEND.md "Flytt, radering och soptunna") ----
+# ".trash" at the root of the project's Nextcloud folder is reserved: only the
+# private trash_* adapter methods below may address it. Every public method
+# funnels its path through _safe_rel, which refuses it, so no tool (read, write,
+# search, share, move, delete, upload, report) can reach or write into it.
+TRASH_DIR = ".trash"
+
+# Hard caps: a runaway tree must fail closed, never be walked without limit.
+MAX_TREE_ENTRIES = 10_000
+MAX_TREE_DEPTH = 64
+
+_SHARE_ID_RE = re.compile(r"\d{1,20}")
+_MOVE_ATTEMPTS = 5
+
+
+class AdapterError(Exception):
+    """Fixed-message backend error. Never carries a server URL, account name,
+    path or file content (the text reaches the client and the audit log)."""
+
+
+class NotFound(AdapterError):
+    """The source does not exist."""
+
+
+class TargetExists(AdapterError):
+    """The destination already exists (a MOVE never overwrites)."""
+
+
+class TreeTooLarge(AdapterError):
+    """A folder holds more entries than MAX_TREE_ENTRIES (or is too deep)."""
+
+
+class ReservedPath(ValueError):
+    """The path addresses the reserved .trash area."""
+
+
+def is_trash_name(component: str) -> bool:
+    """True if one path component names the reserved trash folder, however it
+    is spelled (case, unicode compatibility forms, zero-width characters,
+    trailing dots/spaces, NTFS stream suffix) -- same folding as vault_fs."""
+    return vault_fs._fold(component.strip()) == TRASH_DIR
+
+
 # Longer than the 15 s default: a 10 MB upload over a slow link legitimately
 # takes a while. (connect, read) as requests expects.
 PUT_STREAM_TIMEOUT = (10, 120)
@@ -53,7 +98,7 @@ PUT_STREAM_TIMEOUT = (10, 120)
 MAX_PATH_CHARS = 1024
 
 
-def _safe_rel(path: str, *, allow_root: bool = False) -> str:
+def _safe_rel(path: str, *, allow_root: bool = False, allow_trash: bool = False) -> str:
     """Validate a WebDAV path and return it percent-encoded for the URL.
 
     Only a listing may address the collection root (allow_root); read/write
@@ -77,7 +122,21 @@ def _safe_rel(path: str, *, allow_root: bool = False) -> str:
         raise ValueError(f"path contains forbidden characters: {path!r}")
     if any(seg in ("", ".", "..") for seg in p.split("/")):
         raise ValueError(f"invalid path segment: {path!r}")
+    if not allow_trash and is_trash_name(p.split("/", 1)[0]):
+        raise ReservedPath("reserved path")
     return quote(p, safe="/")
+
+
+def clean_path(path: str, *, allow_root: bool = False) -> str:
+    """Validated, normalised relative path ("a/b/c", no leading/trailing
+    slash, not percent-encoded) for the move/delete/trash tools. Errors carry
+    a fixed message only -- never the offending path."""
+    try:
+        return unquote(_safe_rel(path, allow_root=allow_root))
+    except ReservedPath:
+        raise ValueError("reserved path: the trash area is not accessible") from None
+    except ValueError:
+        raise ValueError("invalid path") from None
 
 
 class WebDavFilesAdapter:
@@ -129,7 +188,7 @@ class WebDavFilesAdapter:
         entries = [
             {"name": href.rsplit("/", 1)[-1], "type": "dir" if is_dir else "file", "size": None if is_dir else size}
             for href, is_dir, size in parsed
-            if href != self_href
+            if href != self_href and not (rel == "" and is_trash_name(href.rsplit("/", 1)[-1]))
         ]
         return sorted(entries, key=lambda e: (e["type"] == "file", e["name"]))
 
@@ -283,6 +342,226 @@ class WebDavFilesAdapter:
             raise ValueError(f"share refused by Nextcloud: {meta.get('message') or 'unknown error'}")
         out = resp.json()["ocs"]["data"]
         return {"url": out["url"], "token": out.get("token"), "expires": expires}
+
+    # ------------------------------------------------------------------
+    # Move / trash / shares (FEATURE-NEXTCLOUD-BACKEND.md "Flytt, radering och
+    # soptunna"). Deliberately NO delete method: nothing here can destroy data.
+    # A MOVE always carries "Overwrite: F", so an existing destination makes the
+    # server refuse (412) instead of replacing it.
+    # ------------------------------------------------------------------
+
+    def _dav(self, method: str, rel: str, **kwargs):
+        """_request with transport errors reduced to a fixed message (a
+        requests exception text carries the full server URL)."""
+        try:
+            return self._request(method, rel, **kwargs)
+        except OSError:
+            raise AdapterError("storage request failed") from None
+
+    def _propfind(self, rel: str, depth: str) -> list[tuple[str, bool, int | None]]:
+        """Strict PROPFIND: any non-207 answer or unreadable body raises (a
+        silent empty result would undercount a tree). Returns (href, is_dir, size)."""
+        body = (
+            '<?xml version="1.0"?><d:propfind xmlns:d="DAV:">'
+            "<d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"
+        )
+        resp = self._dav("PROPFIND", rel, headers={"Depth": depth, "Content-Type": "application/xml"}, data=body)
+        if resp.status_code == 404:
+            raise NotFound("not found")
+        if resp.status_code not in (200, 207):
+            raise AdapterError(f"storage returned HTTP {resp.status_code}")
+        try:
+            root = ET.fromstring(resp.text)
+        except ET.ParseError:
+            raise AdapterError("unreadable storage response") from None
+        parsed: list[tuple[str, bool, int | None]] = []
+        for response in root:
+            if not response.tag.endswith("response"):
+                continue
+            href_el = next((e for e in response.iter() if e.tag.endswith("href")), None)
+            if href_el is None or not href_el.text:
+                raise AdapterError("unreadable storage response")
+            is_dir = any(e.tag.endswith("collection") for e in response.iter())
+            size_el = next((e for e in response.iter() if e.tag.endswith("getcontentlength")), None)
+            size = int(size_el.text) if size_el is not None and size_el.text and size_el.text.isdigit() else None
+            parsed.append((unquote(href_el.text.rstrip("/")), is_dir, size))
+        return parsed
+
+    def _stat_rel(self, rel: str) -> dict | None:
+        try:
+            parsed = self._propfind(rel, "0")
+        except NotFound:
+            return None
+        if not parsed:
+            raise AdapterError("unreadable storage response")
+        _href, is_dir, size = parsed[0]
+        return {"type": "dir" if is_dir else "file", "size": None if is_dir else size}
+
+    def stat(self, path: str) -> dict | None:
+        """{"type": "file"|"dir", "size": n|None}, or None when absent."""
+        return self._stat_rel(_safe_rel(path))
+
+    def _children(self, rel: str) -> list[tuple[str, bool, int | None]]:
+        parsed = self._propfind(rel, "1")
+        if not parsed:
+            return []
+        self_href = min(parsed, key=lambda t: t[0].count("/"))[0]
+        out = []
+        for href, is_dir, size in parsed:
+            name = href.rsplit("/", 1)[-1]
+            if href == self_href or not name:
+                continue
+            if rel == "" and is_trash_name(name):
+                continue
+            out.append((name, is_dir, size))
+        return out
+
+    def iter_tree(self, path: str, *, allow_root: bool = False):
+        """Lazily yield every file and folder below *path* (depth-first,
+        Depth-1 PROPFIND per folder). Strict: any error propagates, so a caller
+        never mistakes a failed listing for an empty folder. Entries:
+        {"path": "a/b/c", "type": "file"|"dir", "size": n|None}."""
+        top = _safe_rel(path, allow_root=allow_root)
+        stack: list[tuple[str, int]] = [(unquote(top), 0)]
+        while stack:
+            rel, depth = stack.pop()
+            if depth > MAX_TREE_DEPTH:
+                raise TreeTooLarge("folder tree too deep")
+            for name, is_dir, size in self._children(quote(rel, safe="/")):
+                child = f"{rel}/{name}" if rel else name
+                yield {"path": child, "type": "dir" if is_dir else "file", "size": None if is_dir else size}
+                if is_dir:
+                    stack.append((child, depth + 1))
+
+    def walk_tree(self, path: str, *, max_entries: int | None = None, allow_root: bool = False) -> list[dict]:
+        """The whole tree below *path* as a list. More than *max_entries*
+        entries (or a tree deeper than MAX_TREE_DEPTH) raises TreeTooLarge: a
+        count that might be short is never returned."""
+        cap = MAX_TREE_ENTRIES if max_entries is None else max_entries
+        entries: list[dict] = []
+        for entry in self.iter_tree(path, allow_root=allow_root):
+            entries.append(entry)
+            if len(entries) > cap:
+                raise TreeTooLarge("folder holds too many entries")
+        return entries
+
+    def _move_rel(self, src_rel: str, dst_rel: str) -> None:
+        try:
+            self._ensure_parents(dst_rel)
+        except Exception:  # noqa: BLE001 - requests errors embed the server URL
+            raise AdapterError("cannot create the destination folders") from None
+        headers = {"Destination": self._base_url + dst_rel, "Overwrite": "F"}
+        for attempt in range(_MOVE_ATTEMPTS):
+            resp = self._dav("MOVE", src_rel, headers=headers)
+            if resp.status_code == 423 and attempt < _MOVE_ATTEMPTS - 1:
+                _sleep(0.05 * 2**attempt)
+                continue
+            break
+        code = resp.status_code
+        if code in (201, 204):
+            return
+        if code == 404:
+            raise NotFound("not found")
+        if code == 412:
+            raise TargetExists("destination already exists")
+        if code == 409:
+            raise AdapterError("cannot move: a destination folder is missing or a file is in the way")
+        if code == 423:
+            raise AdapterError("cannot move: source or destination is locked, try again")
+        if code == 403:
+            raise AdapterError("move refused by storage")
+        raise AdapterError(f"storage returned HTTP {code}")
+
+    def move(self, from_path: str, to_path: str) -> None:
+        """Rename/move a file or folder. Creates missing destination folders.
+        Never overwrites (Overwrite: F): an existing destination raises
+        TargetExists, so callers that replace a file must move the old one to the
+        trash first. Neither path may address .trash."""
+        self._move_rel(_safe_rel(from_path), _safe_rel(to_path))
+
+    @staticmethod
+    def _trash_rel(trash_path: str) -> str:
+        rel = _safe_rel(trash_path, allow_trash=True)
+        parts = rel.split("/")
+        # Exactly ".trash/<stamp-id>/<original path...>": the server builds this
+        # string; anything else (other casing, no entry folder) is refused.
+        if len(parts) < 3 or parts[0] != TRASH_DIR:
+            raise ValueError("invalid trash path")
+        return rel
+
+    def move_to_trash(self, path: str, trash_path: str) -> None:
+        """Move *path* (never inside .trash) to *trash_path* (always inside it)."""
+        self._move_rel(_safe_rel(path), self._trash_rel(trash_path))
+
+    def restore_from_trash(self, trash_path: str, to_path: str) -> None:
+        """Move *trash_path* back out to *to_path* (never inside .trash)."""
+        self._move_rel(self._trash_rel(trash_path), _safe_rel(to_path))
+
+    def stat_trash(self, trash_path: str) -> dict | None:
+        return self._stat_rel(self._trash_rel(trash_path))
+
+    def _ocs_request(self, method: str, url: str, **kwargs):
+        headers = {"OCS-APIRequest": "true", "Accept": "application/json"}
+        try:
+            if self._http is not None:
+                return self._http.request(method, url, headers=headers, **kwargs)
+            import requests
+
+            return requests.request(method, url, headers=headers, auth=(self._username, self._password), timeout=15, **kwargs)
+        except OSError:
+            raise AdapterError("share request failed") from None
+
+    def list_shares(self, path: str, *, subfiles: bool = False) -> list[dict]:
+        """Public link shares (shareType 3) on *path*, and with subfiles on
+        everything below it. Lists the account's own shares and filters by path
+        here: OCS's own subfiles filter is not recursive, so relying on it could
+        miss a link deep in a folder. Returns {"id", "expires"} -- never the
+        token or URL. Any error raises: a share that might be missed must stop
+        the caller."""
+        rel = unquote(_safe_rel(path))
+        endpoint, folder = self._ocs_context()
+        base = "/" + "/".join(x for x in (folder, rel) if x)
+        resp = self._ocs_request("GET", endpoint)
+        if resp.status_code != 200:
+            raise AdapterError(f"share listing failed (HTTP {resp.status_code})")
+        try:
+            payload = resp.json()["ocs"]
+            ok = payload["meta"]["statuscode"] in (100, 200)
+            rows = payload["data"]
+        except (ValueError, KeyError, TypeError):
+            raise AdapterError("unreadable share listing") from None
+        if not ok or not isinstance(rows, list):
+            raise AdapterError("share listing refused by storage")
+        return [self._share_summary(r) for r in rows if self._share_matches(r, base, subfiles)]
+
+    @staticmethod
+    def _share_matches(row, base: str, subfiles: bool) -> bool:
+        if not isinstance(row, dict) or str(row.get("share_type")) != "3":
+            return False
+        shared = str(row.get("path") or "").rstrip("/")
+        return shared == base or (subfiles and shared.startswith(base + "/"))
+
+    @staticmethod
+    def _share_summary(row: dict) -> dict:
+        sid = str(row.get("id", ""))
+        if not _SHARE_ID_RE.fullmatch(sid):
+            raise AdapterError("unreadable share listing")
+        expiry = row.get("expiration")
+        return {"id": sid, "expires": expiry[:10] if isinstance(expiry, str) and expiry else None}
+
+    def delete_share(self, share_id: str) -> None:
+        """Revoke one share (OCS). This is the only HTTP DELETE the adapter
+        sends, and it targets the OCS shares API, never a file. An already
+        revoked share (404) counts as done."""
+        sid = str(share_id)
+        if not _SHARE_ID_RE.fullmatch(sid):
+            raise ValueError("invalid share id")
+        endpoint, _folder = self._ocs_context()
+        resp = self._ocs_request("DELETE", f"{endpoint}/{sid}")
+        if resp.status_code == 404:
+            return
+        if resp.status_code != 200:
+            raise AdapterError(f"share revoke failed (HTTP {resp.status_code})")
 
     def _walk(self, path: str):
         try:
