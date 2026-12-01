@@ -184,8 +184,7 @@ _KEEP_OUT = [
     ":(exclude,icase,glob).memaix*/**",
     ":(exclude,icase,glob)**/.memaix*",
     ":(exclude,icase,glob)**/.memaix*/**",
-    ":(exclude,icase,glob).trash",
-    ":(exclude,icase,glob).trash/**",
+    # (`**/` also matches the root; a bare `.trash` pathspec makes `git add` fail with "paths are ignored")
     ":(exclude,icase,glob)**/.trash",
     ":(exclude,icase,glob)**/.trash/**",
     ":(exclude,icase,glob)*/.gitignore",

@@ -310,6 +310,9 @@ linje, slack och risker. `plan_commit` (owner) fryser baseline för senare `pm_v
 **"Flytta eller radera en fil."**
 `nc_files_move(project, "utkast/kap1.md", "granskat/kap1.md")` flyttar (och döper om). `nc_files_delete(project, "gammalt/rapport.md", reason="ersatt av ny version")` raderar inte på riktigt: filen ligger kvar i projektets soptunna i 14 dagar och alla delningar på den (publika länkar och delningar till användare/grupper) tas bort direkt och inga delningar återställs vid återställning. `trash_list(project)` visar soptunnan och `trash_restore(project, trash_id)` tar tillbaka filen. En hel mapp kräver att man anger `recursive=true` och exakt antal filer (`expected_count`), så att inget försvinner av misstag. Ägare återställer allt, medarbetare bara det de själva raderat.
 
+**"Flytta eller radera en fil i valvet."**
+`files_move(project, "utkast/kap1.md", "granskat/kap1.md")` och `files_delete(project, "gammalt/rapport.md", reason="ersatt")` fungerar som Nextcloud-varianterna men på projektets lokala valv: filen hamnar i soptunnan i 14 dagar och kan återställas med `trash_restore` (`trash_list` visar både valvets och Nextclouds soptunna). Minne, backlog, PM och onboarding-prompten går inte att flytta eller radera så; de har egna verktyg. Att skriva över en befintlig fil under `decisions/` eller `agent/` (eller en fil som heter `*-approved*`/`*-draft-N*`) kräver `protected=true`; nya filer där skapas som vanligt.
+
 ---
 
 ## 8. Drift

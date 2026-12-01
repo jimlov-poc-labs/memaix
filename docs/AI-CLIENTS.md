@@ -422,7 +422,9 @@ Nextcloud-appen med underkategorierna i sig (till exempel `production`, `review`
 sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <projekt>/production/fil.md`.
 
 - **Text:** `nc_files_write(project, path, content, create_only)`. Saknade mappar skapas.
-  `create_only=true` vägrar skriva över en befintlig fil.
+  `create_only=true` vägrar skriva över en befintlig fil. Att skriva över en BEFINTLIG fil under `decisions/`
+  eller `agent/`, eller en fil som heter `*-approved*` eller `*-draft-N*`, kräver `protected=true` (gäller även
+  `nc_files_write_binary` och `files_write`); nya filer där skapas utan flaggan. Fråga användaren först.
 - **Binärt (PDF, EPUB, bilder):** `nc_files_write_binary(project, path, content_base64)`. Standard-
   base64 med `=`-padding (blanksteg ignoreras), högst 5 MB per anrop, skriver aldrig över om inte
   `create_only=false`. Svaret ger `size` och `sha256`; kontrollera med `nc_files_read_binary`.
@@ -438,6 +440,11 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   soptunnan (`pending_stale` = en radering vars flytt blev osäker), `trash_restore(project, trash_id)` återställer; inga delningar återställs. Sökvägar under `decisions/` eller `agent/` och filer
   som heter `*-approved*` eller `*-draft-N*` kräver `protected=true`; fråga användaren först. `.trash` (även `.Trash`/`.TRASH`) går inte att
   nå med andra verktyg.
+- **Samma i valvet:** `files_move(project, from_path, to_path)` och `files_delete(project, path, reason)` fungerar som
+  `nc_files_move`/`nc_files_delete` men på projektets lokala valv (inga delningar). `memory/`, `backlog/`, `pm/` och
+  onboarding-prompten kan aldrig flyttas eller raderas så (använd `memory_*`, `backlog_*`, `pm_*`), inte heller
+  profilfiler, symlänkar eller reserverade namn. `trash_list` visar både valvets och Nextclouds soptunna (fältet
+  `store`) och `trash_restore(project, trash_id)` återställer från rätt lager.
 - **AI-klienter och länkar:** en länk fungerar i webbläsare och med `curl`. Det är inte säkert att en
   AI-klients webbläsning kan läsa den (Gemini-appen kunde det inte). Det pålitliga är att klienten
   läser filen via MCP (`nc_files_read`) eller att du bifogar filen själv.

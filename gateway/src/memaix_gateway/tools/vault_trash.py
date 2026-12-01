@@ -79,6 +79,10 @@ _MSG_FAILED = "the operation failed; nothing was changed"
 _MSG_PLATFORM = "this platform cannot move files safely (no directory file descriptors)"
 _MSG_NO_VAULT = "the vault is not available"
 _MSG_PROTECTED_INSIDE = "protected files inside this folder: pass protected=true to confirm this change"
+_MSG_RESTORE_UNKNOWN = (
+    "the restore may or may not have happened (the state is uncertain); "
+    "check the files before trying again, or ask an admin"
+)
 _MSG_UNVERIFIED = "the move could not be verified (the state is uncertain); check the files before trying again"
 
 
@@ -97,9 +101,14 @@ def _lock_for(root: Path) -> threading.Lock:
         return _LOCKS.setdefault(str(root), threading.Lock())
 
 
+# Decided once, at import, from the real functions (not from whatever os.rename is later).
+_DIR_FD_OK = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and all(
+    f in os.supports_dir_fd for f in (os.rename, os.mkdir, os.stat)
+)
+
+
 def _require_dir_fd() -> None:
-    needed = (os.rename, os.mkdir, os.stat)
-    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and all(f in os.supports_dir_fd for f in needed)):
+    if not _DIR_FD_OK:
         raise ValueError(_MSG_PLATFORM)
 
 
@@ -256,7 +265,9 @@ def _stat_dict(root: Path, parts: tuple[str, ...]) -> dict | None:
 
 def _rename(root: Path, src: tuple[str, ...], dst: tuple[str, ...], *, create_dst: bool) -> None:
     """The one rename. Both parents are opened without following links, the target
-    must be absent, and the move is os.rename between the two descriptors."""
+    must be absent, and the move is os.rename between the two descriptors. A ValueError
+    is a refusal BEFORE anything moved; an OSError means the rename itself failed (the
+    caller reads the real state)."""
     with _open_dir(root, src[:-1]) as sfd, _open_dir(root, dst[:-1], create=create_dst) as dfd:
         if _lstat(dfd, dst[-1]) is not None:
             raise ValueError(_MSG_EXISTS)
@@ -279,6 +290,14 @@ def _check_child(rel: tuple[str, ...], entry: os.DirEntry, src: tuple[str, ...] 
             raise ValueError(_MSG_INSIDE)
 
 
+def _list_dir(path: Path) -> list[os.DirEntry]:
+    try:
+        with os.scandir(path) as it:
+            return sorted(it, key=lambda e: e.name)
+    except OSError:
+        raise ValueError(_MSG_FAILED) from None
+
+
 def _scan_dir(
     root: Path, where: tuple[str, ...], *, src: tuple[str, ...] | None = None, dst: tuple[str, ...] | None = None,
 ) -> list[tuple[str, ...]]:
@@ -293,11 +312,7 @@ def _scan_dir(
         folders += 1
         if folders > MAX_FOLDERS or depth > MAX_TREE_DEPTH:
             raise ValueError(_MSG_TOO_LARGE)
-        try:
-            entries = sorted(os.scandir(root.joinpath(*where, *rel)), key=lambda e: e.name)
-        except OSError:
-            raise ValueError(_MSG_FAILED) from None
-        for entry in entries:
+        for entry in _list_dir(root.joinpath(*where, *rel)):
             seen += 1
             if seen > MAX_TREE_ENTRIES:
                 raise ValueError(_MSG_TOO_LARGE)
@@ -327,15 +342,15 @@ class _Ctx:
     client_id: str
 
 
-def _trash_move(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], trash_parts: tuple[str, ...]) -> None:
-    """Rename into .trash. The pending record exists already: it is dropped only
-    when the rename certainly did not happen, and kept when that is unknown."""
-    try:
-        _rename(ctx.root, parts, trash_parts, create_dst=False)
-        _verify_moved(ctx.root, parts, trash_parts)
-        return
-    except (OSError, ValueError) as exc:
-        failure = exc
+_MSG_TRASH_UNKNOWN = (
+    "the move to the trash may or may not have happened (the state is uncertain); "
+    "a pending trash entry was kept (see trash_list); check the file before trying again, or ask an admin"
+)
+
+
+def _settle_trash_failure(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], trash_parts: tuple[str, ...], exc: Exception) -> None:
+    """The rename into .trash raised OSError: read the disk. Returns when the move did
+    happen; otherwise drops the pending record (certain failure) or keeps it (unknown)."""
     try:
         state = nt._probe_move(
             lambda: _stat_dict(ctx.root, parts), lambda: _stat_dict(ctx.root, trash_parts), dst_unique=True,
@@ -345,14 +360,27 @@ def _trash_move(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], trash_parts: t
     if state == nt.MOVED:
         return  # it happened despite the error: carry on and activate the record
     if state == nt.UNKNOWN:
-        raise ValueError(
-            "the move to the trash may or may not have happened (the state is uncertain); "
-            "a pending trash entry was kept (see trash_list); check the file before trying again, or ask an admin"
-        ) from None
+        raise ValueError(_MSG_TRASH_UNKNOWN) from None
     nt._discard_pending(ctx.trash, ctx.project, trash_id)
     if state == nt.GONE:
         raise ValueError(_MSG_NOT_FOUND) from None
-    raise nt._fixed(failure, "the move to the trash failed; nothing was moved") from None
+    raise nt._fixed(exc, "the move to the trash failed; nothing was moved") from None
+
+
+def _trash_move(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], trash_parts: tuple[str, ...]) -> None:
+    """Rename into .trash. The pending record exists already: it is dropped only
+    when the rename certainly did not happen, and kept when that is unknown."""
+    try:
+        _rename(ctx.root, parts, trash_parts, create_dst=False)
+    except ValueError:  # refused before anything moved
+        nt._discard_pending(ctx.trash, ctx.project, trash_id)
+        raise
+    except OSError as exc:
+        _settle_trash_failure(ctx, trash_id, parts, trash_parts, exc)
+    try:
+        _verify_moved(ctx.root, parts, trash_parts)
+    except ValueError:
+        raise ValueError(_MSG_TRASH_UNKNOWN) from None
 
 
 def _move_back(ctx: _Ctx, trash_parts: tuple[str, ...], parts: tuple[str, ...]) -> bool:
@@ -509,6 +537,21 @@ def _plan_move(vault: Path, root: Path, src: tuple[str, ...], dst: tuple[str, ..
     return _MovePlan(kind, involved, dst_kind is not None)
 
 
+def _move_checked(root: Path, src: tuple[str, ...], dst: tuple[str, ...], replaced: str | None) -> None:
+    """The rename, then proof that it happened; failures say what the disk shows."""
+    note = "; the previous destination is in the trash and can be restored" if replaced else ""
+    try:
+        _rename(root, src, dst, create_dst=True)
+    except ValueError as exc:  # refused before anything moved
+        raise ValueError(f"{exc}{note}") from None
+    except OSError as exc:
+        _settle_failed_move(root, src, dst, exc, replaced)
+    try:
+        _verify_moved(root, src, dst)
+    except ValueError:
+        raise ValueError(f"{_MSG_UNVERIFIED}{note}") from None
+
+
 def _settle_failed_move(root: Path, src: tuple[str, ...], dst: tuple[str, ...], exc: Exception, replaced: str | None) -> None:
     """The rename raised: decide from the disk what really happened. Returns (so
     the caller reports success) only when the object is at the target."""
@@ -545,11 +588,7 @@ def files_move(
         if plan.target_exists:
             ctx = _Ctx(root, _trash, project, user_id, _client_id)
             replaced = _trash_object(ctx, dst, "file", 1, _REPLACED_REASON)["trash_id"]
-        try:
-            _rename(root, src, dst, create_dst=True)
-            _verify_moved(root, src, dst)
-        except (OSError, ValueError) as exc:  # noqa: BLE001 - mapped to fixed text below
-            _settle_failed_move(root, src, dst, exc, replaced)
+        _move_checked(root, src, dst, replaced)
     return {
         "moved": True, "from": nt._slash("/".join(src)), "to": nt._slash("/".join(dst)), "kind": plan.kind,
         "protected": plan.involved, "replaced_trash_id": replaced,
@@ -594,10 +633,7 @@ def _restore_failure(root: Path, src: tuple[str, ...], dest: tuple[str, ...], ex
     except ValueError:
         state = nt.UNKNOWN
     if state == nt.UNKNOWN:
-        return ValueError(
-            "the restore may or may not have happened (the state is uncertain); "
-            "check the files before trying again, or ask an admin"
-        ), True
+        return ValueError(_MSG_RESTORE_UNKNOWN), True
     if state == nt.GONE:
         return ValueError(_MSG_NOT_FOUND), False
     if state == nt.NOT_MOVED:
@@ -605,22 +641,37 @@ def _restore_failure(root: Path, src: tuple[str, ...], dest: tuple[str, ...], ex
     return None, False
 
 
-def _restore_claimed(ctx: _Ctx, rec: dict, src: tuple[str, ...], dest: tuple[str, ...]) -> None:
-    """Rename out of .trash while the record is claimed; the claim is released on any exit that leaves the entry unsettled."""
-    settled = False
+class _Unknown(ValueError):
+    """The restore may or may not have happened: the claim on the entry is kept."""
+
+
+def _restore_rename(ctx: _Ctx, src: tuple[str, ...], dest: tuple[str, ...]) -> None:
+    """The rename out of .trash. Returns when the object is at the destination; raises
+    _Unknown when the state is uncertain, any other ValueError when it certainly did not move."""
     try:
-        try:
-            _rename(ctx.root, src, dest, create_dst=True)
-            _verify_moved(ctx.root, src, dest)
-        except (OSError, ValueError) as exc:  # noqa: BLE001 - mapped to fixed text below
-            error, settled = _restore_failure(ctx.root, src, dest, exc)
-            if error is not None:
-                raise error from None
-        settled = True
-        ctx.trash.finish_restore(ctx.project, rec["id"], ctx.user)
-    finally:
-        if not settled:
-            ctx.trash.release_restore(ctx.project, rec["id"])
+        _rename(ctx.root, src, dest, create_dst=True)
+    except OSError as exc:
+        error, unknown = _restore_failure(ctx.root, src, dest, exc)
+        if error is not None:
+            raise (_Unknown(str(error)) if unknown else error) from None
+    try:
+        _verify_moved(ctx.root, src, dest)
+    except ValueError:
+        raise _Unknown(_MSG_RESTORE_UNKNOWN) from None
+
+
+def _restore_claimed(ctx: _Ctx, rec: dict, src: tuple[str, ...], dest: tuple[str, ...]) -> None:
+    """Rename out of .trash while the record is claimed. The claim is released when the
+    object certainly did not move (a refusal, a failure), kept when the state is unknown
+    (it turns stale after 5 minutes and can then be retried), and finished on success."""
+    try:
+        _restore_rename(ctx, src, dest)
+    except _Unknown:
+        raise
+    except Exception:
+        ctx.trash.release_restore(ctx.project, rec["id"])
+        raise
+    ctx.trash.finish_restore(ctx.project, rec["id"], ctx.user)
 
 
 def trash_restore_vault(acl: Acl, user_id: str, project: str, trash_id: str, to_path: str | None = None, *, _trash) -> dict:
