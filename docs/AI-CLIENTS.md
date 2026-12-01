@@ -431,9 +431,9 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   efteråt med samma sökväg. Alltid skrivskyddad, alltid utgångsdatum (standard 7 dagar, högst 90),
   bara projektägare. Alla med länken kan läsa innehållet, så skapa en bara när ägaren ber om det,
   använd kortast möjliga giltighetstid och lägg den aldrig i manus, beslutsfiler eller commits.
-- **Flytta och radera:** `nc_files_move(project, from_path, to_path)` flyttar/döper om (nekar om målet finns,
+- **Flytta och radera:** `nc_files_move(project, from_path, to_path)` flyttar/döper om (nekar om målet finns; referenssökning är avstängd som standard, slå på med `check_references=true`;
   `overwrite=true` lägger det gamla målet i soptunnan först). `nc_files_delete(project, path, reason)` raderar
-  aldrig på riktigt: filen hamnar i soptunnan i 14 dagar och dess publika länkar återkallas. En mapp kräver
+  aldrig på riktigt: filen hamnar i soptunnan i 14 dagar och alla delningar på den (länkar, e-post, användare, grupper) återkallas. En mapp kräver
   `recursive=true` och `expected_count=<antal filer>`; utan dem får du bara antal och urval. `trash_list` visar
   soptunnan, `trash_restore(project, trash_id)` återställer. Sökvägar under `decisions/` eller `agent/` och filer
   som heter `*-approved*` eller `*-draft-N*` kräver `protected=true`; fråga användaren först. `.trash` går inte att

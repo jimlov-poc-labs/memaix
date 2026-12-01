@@ -226,25 +226,41 @@ roll för minne/backlog/PM (`memory/`, `backlog/`, `pm/`, onboarding), som forts
 Bakgrund: klienter ska kunna flytta och "radera" filer i Nextcloud utan att något kan gå förlorat. Fas 1
 gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, ingen automatisk rensning).
 
-- **`nc_files_move(project, from_path, to_path, overwrite=false, check_references=true, protected=false)`**
+- **`nc_files_move(project, from_path, to_path, overwrite=false, check_references=false, protected=false)`**
   (collaborator). Nekar om målet finns; med `overwrite=true` flyttas det gamla målet *först* till soptunnan
   (bara fil över fil). Skapar saknade mappar. Källa = mål, mål inuti källan och tom/rot-sökväg nekas.
-  MOVE skickas alltid med `Overwrite: F`. Svaret ger gamla och nya sökvägen, hur många publika länkar som
-  berörs (antal + utgångsdatum, aldrig token/URL; en delning följer filen vid MOVE) och, best effort, vilka
-  textfiler som nämner den gamla sökvägen (skannar högst 200 filer under 200 kB, högst 20 träffar, annars
-  `partial: true`).
+  MOVE skickas alltid med `Overwrite: F` och en egen längre timeout (10 s anslutning, 120 s läsning; bara för MOVE).
+  "Mål inuti källa" gäller bara verklig prefixrelation på hela sökvägskomponenter; ett rent skiftlägesbyte
+  (`Rapport.md` -> `rapport.md`) är en vanlig flytt (Nextcloud är skiftlägeskänsligt) medan ett rent unicode-formsbyte
+  (NFC/NFD) är samma sökväg och nekas. En mapp som innehåller en skyddad fil kräver `protected=true` (samma
+  `walk_tree`-kontroll som vid radering, tak 10 000 poster och 500 mappar, fail closed). Svaret ger gamla och nya
+  sökvägen, hur många delningar som berörs (antal per typ + utgångsdatum, aldrig token/URL; en delning följer
+  filen vid MOVE) och, bara med `check_references=true` (av som standard: 406 anrop för en flytt var för dyrt),
+  best effort vilka textfiler som nämner den gamla sökvägen (högst 100 filläsningar under 200 kB, högst 100
+  listade mappar, högst 20 träffar, annars `partial: true`).
 - **`nc_files_delete(project, path, reason, recursive=false, expected_count=null, protected=false)`**
   (collaborator) raderar *aldrig* på riktigt: objektet flyttas till `.trash/<UTC ÅÅÅÅMMDDTHHMMSSZ>-<trash_id>/<ursprunglig
   sökväg>` i samma konto. `reason` krävs (1-500 tecken). En mapp kräver `recursive=true` *och* `expected_count`
   lika med det verkliga antalet filer; annars returneras `{deleted: false, count, sample (högst 20), needs}` och
-  inget händer. Trädet räknas med Depth-1-PROPFIND, tak 10 000 poster; över taket nekas anropet (fail closed).
-  Ordning: (1) räkna och validera, (2) återkalla alla publika delningslänkar (OCS shareType 3) på objektet och
-  allt under det, (3) MOVE till `.trash`, (4) skriv soptunnans post. Misslyckas (4) flyttas objektet tillbaka;
-  misslyckas (3) ligger länkarna kvar återkallade och felet anger hur många. Utan (2) skulle en raderad fil förbli
-  publikt läsbar. Adaptern har ingen `DELETE` mot WebDAV; den enda HTTP DELETE som skickas är OCS-återkallelsen
+  inget händer. Trädet räknas med Depth-1-PROPFIND, tak 10 000 poster och 500 listade mappar (felet börjar med
+  `too_large`; ta mappen i mindre delar); över taket nekas anropet (fail closed). Sökvägen i soptunnan får inte
+  överstiga 1 024 tecken; kontrolleras *före* delningar återkallas eller något flyttas.
+  Ordning: (1) räkna och validera, (2) återkalla ALLA delningar (OCS: användare 0, grupp 1, länk 3, e-postlänk 4,
+  övriga) på objektet och allt under det, (3) MOVE till `.trash`, (4) lista delningar på den nya platsen igen och
+  återkalla det som finns kvar; går det inte att verifiera eller återkalla flyttas objektet tillbaka och anropet
+  nekas (fail closed), (5) skriv soptunnans post. Misslyckas (5) flyttas objektet tillbaka;
+  misslyckas (3) ligger delningarna kvar återkallade och felet anger hur många. Efter ett fel i MOVE (t.ex. timeout
+  efter lyckad flytt) läses faktiskt läge från lagringen (källa och mål) innan felet väljs: flytten slutförs om den
+  skett, "not found" om källan försvunnit (t.ex. en kapplöpande radering), och ett fast fel som säger att läget är
+  osäkert om det inte går att avgöra. Utan (2) skulle en raderad fil förbli läsbar för mottagarna; `shares_revoked`
+  räknar per typ (`public`, `email`, `user`, `group`, `other`) plus `count` och `expires`. Delningar av
+  *föräldramappen* (t.ex. projektets huvudmapp) berörs inte, och `trash_restore` återskapar inga delningar. Adaptern har ingen `DELETE` mot WebDAV; den enda HTTP DELETE som skickas är OCS-återkallelsen
   av en delning.
 - **`trash_list(project, limit=100, offset=0)`** (collaborator): projektets aktiva poster (trash_id,
-  original_path, kind, file_count, deleted_by, client_id, deleted_at, reason, purge_after, shares_revoked).
+  original_path, kind, file_count, deleted_by, client_id, deleted_at, reason, purge_after, shares_revoked, status).
+  `status` är `active`, eller `restoring_stale` för en post vars återställning påbörjades för mer än 5 minuter
+  sedan utan att slutföras; den kan återställas på nytt (nya försöket tar över claimen atomärt). Under de första
+  5 minuterna av en pågående återställning syns posten inte. Vid oväntat fel under återställning släpps claimen.
   Ett annat projekts soptunna syns aldrig.
 - **`trash_restore(project, trash_id, to_path=null)`** (collaborator): flyttar tillbaka (samma bytes). Nekar om
   målet är upptaget. Delningslänkar återställs inte. Projektägaren (och admin) återställer allt; en collaborator
@@ -253,7 +269,7 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   med index på `(project, status)`. `purge_after = deleted_at + 14 dagar` räknas av servern; klienten kan inte
   påverka den. Posterna ligger varken i valvet eller i Nextcloud, så ingen filverktyg kan ändra dem.
   `client_id` hämtas ur den verifierade OAuth-token, aldrig ur verktygsargument.
-- **`.trash/` är reserverat:** första sökvägskomponenten `.trash` nekas (skiftläge, unicode-former, nollbredd,
+- **`.trash/` är reserverat:** en sökvägskomponent som är exakt det normaliserade namnet `.trash`, på VILKET djup som helst, nekas (skiftläge, unicode-former, nollbredd,
   efterföljande punkt/blank, backslash, `..`, `//`) i *adaptern* (`_safe_rel`), så läsning, skrivning, sök, delning,
   uppladdning, rapportgenerering, flytt och radering alla stoppas av samma kod. Rotlistan och sök-/walk-vandringen
   döljer mappen och sökindexet indexerar den aldrig. Bara `trash_restore` (via adapterns privata trash-metoder) når den.
@@ -267,6 +283,17 @@ gäller bara Nextcloud-lagret (inga valvsverktyg, ingen purge, ingen spegling, i
   respektive `trash_restore` (samma roll- och skyddskontroller). Ett torrkört mapp-anrop loggas inte. Sökindexet
   tar bort gamla sökvägen och indexerar nya för det som redan var indexerat (`nc_file`). Att ångra en
   överskrivande flytt för inte tillbaka det gamla målet; ta det ur soptunnan.
+- **Ej gjort / gäller (begränsningar):**
+  - Delas den Nextcloud-mapp som projektet bor i med andra Nextcloud-användare ser de `.trash`; gatewayn kan inte förhindra det.
+  - Soptunnans databas (`MEMAIX_TRASH_DB`) måste med i backup; utan den går inget i `.trash` att återställa.
+  - Återställda filer indexeras inte om (kör `search_reindex` eller skriv filen igen).
+  - Att ångra en överskrivande flytt för inte tillbaka det gamla målet; ta det ur soptunnan.
+  - `nc_files_write` och `nc_files_write_binary(create_only=false)` kan fortfarande skriva över skyddade filer. Känt glapp utanför fas 1 (noterat i backlog).
+  - Alla delningar på ett raderat objekt tas bort och återskapas inte vid restore. Delningar av föräldramappen berörs inte.
+  - Procent-kodade varianter som `%2etrash` behandlas som literalt namn och blir en vanlig mapp (de nekas inte, men når aldrig `.trash`).
+  - Omförsöket vid 423 Locked är bara testat mot fejken; Nextcloud gav inget 423 i parallella prov.
+  - Claim-tiden för en återställning lagras i kolumnen `restored_at` medan status är `restoring` (ingen schemaändring).
+  - Kostnadstak: referenssökning och mappträd-räkning har små tak (se ovan); ingen ny kvotinfrastruktur.
 - **Ej gjort (fas 2+):** valvsverktyg (`files_move/delete`), riktig rensning efter `purge_after`, spegling/`sync_mode`,
   automatisk rensning, återindexering av återställda filer (kör `search_reindex`-flödet eller skriv filen igen).
 

@@ -410,7 +410,10 @@ def nc_files_move(
     _flag(overwrite, "overwrite")
     _flag(check_references, "check_references")
     _flag(protected, "protected")
-    _supports(_files, "stat", "walk_tree", "list_shares", "list_trash_shares", "delete_share", "move", "move_to_trash", "restore_from_trash", "stat_trash", "iter_tree")
+    _supports(
+        _files, "stat", "walk_tree", "list_shares", "list_trash_shares", "delete_share", "move", "move_to_trash",
+        "restore_from_trash", "stat_trash", "iter_tree",
+    )
     src, dst = clean_path(from_path), clean_path(to_path)
     kind, involved, target_exists = _plan_move(_files, src, dst, overwrite, protected)
     shares = _share_summary(_storage(_files.list_shares, src, subfiles=kind == "dir"))
