@@ -520,13 +520,21 @@ def nc_files_move(
 
 # ------------------------------------------------------------- trash_list / restore
 
-def trash_list(acl: Acl, user_id: str, project: str, limit: int = 100, offset: int = 0, *, _trash) -> list[dict]:
-    """This project's trash entries only: active ones, plus stale ones (a restore or a
-    delete left in an uncertain state for more than 5 minutes), marked in status."""
+def trash_list(
+    acl: Acl, user_id: str, project: str, limit: int = 100, offset: int = 0, include_purged: bool = False, *, _trash,
+) -> list[dict]:
+    """This project's trash entries only: active ones, plus stale ones (a restore or a delete left
+    in an uncertain state for more than 5 minutes), marked in status. Each says purge_eligible. The
+    owner also sees entries a purge left incomplete, and with include_purged=true the purged ones
+    (kept as records); anyone else asking for include_purged is refused."""
     acl.enforce(user_id, project, "collaborator")
     lim = _page_int(limit, "limit", 1, MAX_LIST_LIMIT)
     off = _page_int(offset, "offset", 0, None)
-    return _trash.list_active(project, lim, off)
+    purged = _flag(include_purged, "include_purged")
+    owner = _is_owner(acl, user_id, project)
+    if purged and not owner:
+        raise AccessDenied("only the project owner may list purged entries")
+    return _trash.list_active(project, lim, off, include_incomplete=owner, include_purged=purged)
 
 
 def _owned_record(acl: Acl, user: str, project: str, trash_id, trash, store: str = STORE_NAME) -> dict:

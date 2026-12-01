@@ -75,6 +75,7 @@ APPROVAL_ROLE: dict[str, str] = {
     "project_member_set": "owner",
     "user_invite": "owner",
     "user_reset_link": "owner",
+    "trash_purge": "owner",  # real deletion of a trashed object; also refused over MCP/elicitation (server.py _WEB_ONLY_TOOLS)
 }
 
 

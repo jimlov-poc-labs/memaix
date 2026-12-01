@@ -13,8 +13,10 @@ def _default_dispatch() -> dict[str, Callable]:
     from ..tools import access as t_access
     from ..tools import calendar as t_calendar
     from ..tools import email as t_email
+    from .. import server as t_server  # the executor needs the trash store and the storage backends the server builds
 
     return {
+        "trash_purge": t_server._execute_trash_purge,
         "email_send": t_email.email_send,
         "calendar_create": t_calendar.calendar_create,
         "calendar_update": t_calendar.calendar_update,
@@ -23,6 +25,10 @@ def _default_dispatch() -> dict[str, Callable]:
         "user_reset_link": t_access.user_reset_link,
     }
 
+
+# Tools whose executor needs to know WHO approved (not who queued): the approver and the action's expiry are
+# passed as _approved_by/_expires_at from the claimed row (decided_by, expires_at).
+_APPROVER_AWARE = frozenset({"trash_purge"})
 
 _LINK_KEYS = ("invite_url", "reset_url")
 
@@ -49,12 +55,17 @@ def execute_pending(acl, action: dict, *, tools: dict[str, Callable] | None = No
     if fn is None:
         return {"error": f"no executor registered for tool: {tool_name!r}"}
 
+    extra = (
+        {"_approved_by": action.get("decided_by"), "_expires_at": action.get("expires_at")}
+        if tool_name in _APPROVER_AWARE else {}
+    )
     try:
         return fn(
             acl,
             action["memaix_user"],
             action["project"],
             **action["args"],
+            **extra,
             _confirmed=True,
         )
     except Exception as exc:  # noqa: BLE001 - surfaced to caller as a result dict
