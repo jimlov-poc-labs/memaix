@@ -47,7 +47,8 @@ STORE_NEXTCLOUD = "nextcloud"
 _STORE = "store"
 _PENDING = "pending"  # the outbox status of a waiting action, the answer key, and the trash status of an unconfirmed delete
 _TRASH_ID = "trash_id"
-_PREVIEW_KEYS = ("original_path", "kind", "file_count", _STORE, "deleted_by", "deleted_at", "purge_after")
+_PATH = "original_path"
+_PREVIEW_KEYS = (_PATH, "kind", "file_count", _STORE, "deleted_by", "deleted_at", "purge_after")
 ACTION_TTL_HOURS = 24  # a purge request that nobody approved within a day is dead (fail closed in the executor)
 _CREATED_SKEW = timedelta(seconds=5)  # created_at keeps microseconds, the server clock here does not
 AUTO_MARGIN = timedelta(hours=24)  # auto-purge waits this long after the 14 days
@@ -161,7 +162,7 @@ def preview_fields(rec: dict) -> dict:
     """What the approver sees: the object's identity, never its content. Bidi control characters in the path (which
     could make it read differently) are shown as <U+XXXX>; the record, and so the object that is deleted, is unchanged."""
     shown = {key: rec[key] for key in _PREVIEW_KEYS}
-    shown["original_path"] = _BIDI_RE.sub(lambda m: f"<U+{ord(m.group()):04X}>", str(shown["original_path"]))
+    shown[_PATH] = _BIDI_RE.sub(lambda m: f"<U+{ord(m.group()):04X}>", str(shown[_PATH]))
     return {**shown, "warning": WARNING}
 
 
