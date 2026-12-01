@@ -22,21 +22,28 @@ carries them (PR 1 / PR 4).
 
 from __future__ import annotations
 
+import logging
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from . import config, vault_fs
+from . import file_store_cache as cache_mod
 from .acl import Acl
 from .connectors.adapters import files_webdav as dav
 from .tools import files as t_files
 from .tools import nc_files as t_nc
 from .tools.nc_trash import PROTECTED_OVERWRITE_MSG
 
+LAYER_NEXTCLOUD = "nextcloud"
+LAYER_VAULT = "vault"
+_log = logging.getLogger(__name__)
 GATE_KEY = "file_store_routing"
 ACTIVE_KEY = "file_store_active"
 FREEZE_KEY = "file_store_freeze"
+KEY_CACHED = "cached"
+KEY_AGE = "age_s"
 
 MAX_PATH_CHARS = 1024
 MAX_WRITE_BYTES = vault_fs.MAX_WRITE_BYTES
@@ -63,6 +70,8 @@ _MESSAGES = {
     "unsupported": "not supported by this file store",
     "wrong_layer": "path belongs to the other file layer",
     "cross_store": "moved across stores is not supported",
+    "search_too_large": "too_large: narrow the path",
+    "invalid_query": f"query must be 1-{dav.MAX_QUERY_CHARS} characters",
 }
 
 
@@ -95,6 +104,11 @@ def _memaix_cfg(memaix_cfg: dict | None) -> dict:
     return cfg
 
 
+def current_cfg() -> dict:
+    """The `memaix` section of memaix.yaml as the router reads it (read once per tool call)."""
+    return _memaix_cfg(None)
+
+
 def gate_on(memaix_cfg: dict | None = None) -> bool:
     """The global gate `file_store_routing` in memaix.yaml (default off)."""
     return _strict_bool(_memaix_cfg(memaix_cfg).get(GATE_KEY))
@@ -106,15 +120,15 @@ def file_store_mode(acl: Acl, project: str, memaix_cfg: dict | None = None) -> s
     Everything else is "vault" (today's behaviour). A non-boolean gate or marker
     raises FileStoreError("invalid_config")."""
     if not gate_on(memaix_cfg):
-        return "vault"
+        return LAYER_VAULT
     if not acl.resource(project, "files"):
-        return "vault"
+        return LAYER_VAULT
     active = _strict_bool(acl.resource(project, ACTIVE_KEY))
     try:
         single = t_files.single_file_store(acl, project)
     except ValueError:
         raise FileStoreError("invalid_config") from None
-    return "nextcloud" if (active and single) else "vault"
+    return LAYER_NEXTCLOUD if (active and single) else LAYER_VAULT
 
 
 def is_frozen(acl: Acl, project: str) -> bool:
@@ -177,17 +191,17 @@ def _layer_for(parts: tuple[str, ...], op: str) -> tuple[str, str]:
     """(layer, reason) for a cleaned path in nextcloud mode. Raises FileStoreError for the
     paths that go nowhere: reserved names and look-alikes of owner-managed state."""
     if not parts:
-        return "nextcloud", "root"
+        return LAYER_NEXTCLOUD, "root"
     if t_files._is_exact_state(parts) or vault_fs.is_profile(parts):
-        return "vault", "state"
+        return LAYER_VAULT, "state"
     if len(parts) == 1 and parts[0] in t_files._STATE_DIRS and op in READ_OPS:
-        return "vault", "state_dir"
+        return LAYER_VAULT, "state_dir"
     # Look-alikes (Memory/x, MEMORY~1, folded forms): over-blocked, never sent to Nextcloud.
     if vault_fs.is_owner_write_only(parts):
         raise FileStoreError("reserved")
     if vault_fs.is_reserved_root(parts[0]) or any(vault_fs.is_trash_name(p) for p in parts):
         raise FileStoreError("reserved")
-    return "nextcloud", "user"
+    return LAYER_NEXTCLOUD, "user"
 
 
 def route(acl: Acl, project: str, path: object, *, op: str, memaix_cfg: dict | None = None) -> Route:
@@ -202,12 +216,12 @@ def route(acl: Acl, project: str, path: object, *, op: str, memaix_cfg: dict | N
         raise FileStoreError("invalid_path")
     memaix_cfg = _memaix_cfg(memaix_cfg)  # read the config once per call
     if not gate_on(memaix_cfg):
-        return Route("vault", path, "gate_off")
+        return Route(LAYER_VAULT, path, "gate_off")
     mode = file_store_mode(acl, project, memaix_cfg)
     if op in WRITE_OPS and is_frozen(acl, project):
         raise FileStoreError("frozen")
-    if mode == "vault":
-        return Route("vault", path, "vault_mode")
+    if mode == LAYER_VAULT:
+        return Route(LAYER_VAULT, path, "vault_mode")
     parts = clean_rel(path, allow_root=op in ROOT_OPS)
     layer, reason = _layer_for(parts, op)
     return Route(layer, "/".join(parts), reason)
@@ -225,6 +239,18 @@ def route_move(acl: Acl, project: str, src: object, dst: object, *, memaix_cfg: 
 # --- Interface and results -------------------------------------------------------
 
 
+def _meta_fields(out: dict, etag: str | None, modified: str | None, age_s: int | None) -> dict:
+    """The additive, optional fields of a listing entry or a stat answer."""
+    if etag is not None:
+        out["etag"] = etag
+    if modified is not None:
+        out["modified"] = modified
+    if age_s is not None:
+        out[KEY_CACHED] = True
+        out[KEY_AGE] = age_s
+    return out
+
+
 @dataclass(frozen=True)
 class Entry:
     name: str
@@ -232,14 +258,12 @@ class Entry:
     size: int | None
     etag: str | None = None
     modified: str | None = None
+    age_s: int | None = None  # set only when the entry came from the read cache
 
     def as_dict(self) -> dict:
-        out: dict = {"name": self.name, "type": self.type, "size": self.size}
-        if self.etag is not None:
-            out["etag"] = self.etag
-        if self.modified is not None:
-            out["modified"] = self.modified
-        return out
+        return _meta_fields(
+            {"name": self.name, "type": self.type, "size": self.size}, self.etag, self.modified, self.age_s
+        )
 
 
 @dataclass(frozen=True)
@@ -248,6 +272,12 @@ class Stat:
     size: int | None
     etag: str | None = None
     modified: str | None = None
+    age_s: int | None = None  # set only when the answer came from the read cache
+
+    def as_dict(self, path: str) -> dict:
+        return _meta_fields(
+            {"exists": True, "path": path, "type": self.type, "size": self.size}, self.etag, self.modified, self.age_s
+        )
 
 
 @dataclass(frozen=True)
@@ -309,7 +339,7 @@ def _no_etag(if_match: str | None) -> None:
 class VaultStore(_Base):
     """Thin wrapper around tools/files.py (no logic change)."""
 
-    layer = "vault"
+    layer = LAYER_VAULT
 
     def list(self, rel: str) -> list[Entry]:
         self._enforce()
@@ -386,6 +416,10 @@ class VaultStore(_Base):
             raise FileStoreError("unavailable") from None
 
 
+_OK, _SHADOWED, _UNUSABLE = "ok", "shadowed", "unusable"
+_Rows = list[dict]  # alias: inside the store classes `list` is the method
+
+
 def _map_dav_error(exc: Exception, *, write: bool = False) -> FileStoreError:
     """Adapter/transport failures to a fixed-text FileStoreError. str(exc) never travels
     on: requests errors carry the server URL and the account name."""
@@ -395,6 +429,8 @@ def _map_dav_error(exc: Exception, *, write: bool = False) -> FileStoreError:
         return FileStoreError("too_large")
     if isinstance(exc, dav.ReservedPath):
         return FileStoreError("reserved")
+    if isinstance(exc, (dav.SearchTooLarge, dav.TreeTooLarge)):
+        return FileStoreError("search_too_large")
     if isinstance(exc, dav.NotFound):
         return FileStoreError("not_found")
     if isinstance(exc, (dav.TargetExists, dav.FileExists)):
@@ -413,48 +449,131 @@ class NcStore(_Base):
     """Nextcloud behind the same interface. `files` is the connector (FilesBackend,
     normally WebDavFilesAdapter). Only usable for paths the router gives to Nextcloud."""
 
-    layer = "nextcloud"
+    layer = LAYER_NEXTCLOUD
 
-    def __init__(self, acl: Acl, user_id: str, project: str, files, memaix_cfg: Callable[[], dict] | None = None) -> None:
+    def __init__(
+        self, acl: Acl, user_id: str, project: str, files, memaix_cfg: Callable[[], dict] | None = None,
+        cache: cache_mod.ReadCache | None = None,
+    ) -> None:
         super().__init__(acl, user_id, project, memaix_cfg)
         self._files = files
+        self._cache = cache_mod.DEFAULT_CACHE if cache is None else cache
+
+    # -- raw backend access (metadata-aware when the adapter offers it) ----------------
+
+    def _raw_stat(self, path: str) -> dict | None:
+        if not path:
+            return {"type": "dir", "size": None}
+        info = getattr(self._files, "stat_info", None)
+        return info(path) if info is not None else self._files.stat(path)
+
+    def _raw_list(self, path: str) -> _Rows:
+        info = getattr(self._files, "list_info", None)
+        return info(path or "/") if info is not None else self._files.list_files(path or "/")
+
+    @staticmethod
+    def _classify(rel: str, name: object) -> str:
+        """"ok", "shadowed" (the router gives the name to the vault or refuses it: silent) or "unusable"
+        (a server name that is not one clean component: counted and logged)."""
+        try:
+            parts = clean_rel(name)
+        except FileStoreError:
+            return _UNUSABLE
+        if len(parts) != 1:
+            return _UNUSABLE
+        if rel != "":
+            return _OK
+        try:
+            return _OK if _layer_for(parts, "list")[0] == LAYER_NEXTCLOUD else _SHADOWED
+        except FileStoreError:  # reserved or a look-alike of state
+            return _SHADOWED
+
+    def _rows(self, path: str) -> _Rows | None:
+        """The listing rows of a folder, or the one row of a file; None when the path is absent."""
+        st = self._raw_stat(path)
+        if st is None:
+            return None
+        if st["type"] == "file":
+            return [{**st, "name": path.rsplit("/", 1)[-1]}]
+        return self._raw_list(path)
+
+    def _entries(self, path: str, rows: _Rows) -> tuple[Entry, ...]:
+        kept: list[Entry] = []
+        unusable = 0
+        for r in rows:
+            verdict = self._classify(path, r.get("name"))
+            if verdict == _OK:
+                kept.append(Entry(r["name"], r["type"], r["size"], r.get("etag"), r.get("modified")))
+            elif verdict == _UNUSABLE:
+                unusable += 1
+        if unusable:
+            _log.warning("file store: %d unusable names omitted from a listing of project %s", unusable, self._project)
+        return tuple(kept)
 
     def list(self, rel: str) -> list[Entry]:
         self._enforce()
         path = self._route(rel, "list")
+        hit = self._cache.get_meta(self._project, cache_mod.KIND_LIST, path)
+        if hit is not None:
+            return [replace(e, age_s=hit[1]) for e in hit[0]]
+        gen = self._cache.generation()
         try:
-            st: dict | None = self._files.stat(path) if path else {"type": "dir", "size": None}
-            if st is None:
-                return []  # missing path: empty, as the vault does
-            if st["type"] == "file":
-                return [Entry(path.rsplit("/", 1)[-1], "file", st["size"])]
-            rows = self._files.list_files(path or "/")
+            rows = self._rows(path)
         except Exception as exc:
             raise _map_dav_error(exc) from None
-        return [Entry(r["name"], r["type"], r["size"]) for r in rows]
+        if rows is None:
+            return []  # absent: never cached, a folder made in Nextcloud must show at once
+        entries = self._entries(path, rows)
+        self._cache.put_meta(self._project, cache_mod.KIND_LIST, path, entries, 120 * len(entries), gen)
+        return list(entries)
 
     def stat(self, rel: str) -> Stat | None:
         self._enforce()
         path = self._route(rel, "stat")
+        hit = self._cache.get_meta(self._project, cache_mod.KIND_STAT, path)
+        if hit is not None:
+            return replace(hit[0], age_s=hit[1])
+        gen = self._cache.generation()
         try:
-            st: dict | None = self._files.stat(path) if path else {"type": "dir", "size": None}
+            st = self._raw_stat(path)
         except Exception as exc:
             raise _map_dav_error(exc) from None
-        return None if st is None else Stat(st["type"], st["size"])
+        if st is None:
+            return None  # an absence is never cached: a file made in Nextcloud must show at once
+        result = Stat(st["type"], st["size"], st.get("etag"), st.get("modified"))
+        self._cache.put_meta(self._project, cache_mod.KIND_STAT, path, result, 120, gen)
+        return result
+
+    def _fetch_text(self, path: str, max_bytes: int) -> tuple[bytes, str | None]:
+        """(bytes, etag). With a cached copy the server validates it (If-None-Match): the cache
+        can only save the transfer, never serve a stale text."""
+        conditional = getattr(self._files, "read_text_conditional", None)
+        if conditional is None:
+            return self._files.read_binary(path, max_bytes), None
+        cached = self._cache.get_text(self._project, path)
+        data, etag = conditional(path, max_bytes, cached[0] if cached else None)
+        if data is None:
+            if cached is None:  # a 304 nobody asked for: fail closed
+                raise FileStoreError("unavailable")
+            return cached[1].encode("utf-8"), etag
+        return data, etag
 
     def read_text(self, rel: str, *, max_bytes: int = MAX_READ_BYTES) -> ReadResult:
         self._enforce()
         path = self._route(rel, "read")
+        gen = self._cache.generation()
         try:
-            data = self._files.read_binary(path, max_bytes)
+            data, etag = self._fetch_text(path, max_bytes)
         except Exception as exc:
             raise _map_dav_error(exc) from None
         if len(data) > max_bytes:
             raise FileStoreError("too_large")
         try:
-            return ReadResult(data.decode("utf-8"))  # strict: no guessing at encodings
+            text = data.decode("utf-8")  # strict: no guessing at encodings
         except UnicodeDecodeError:
             raise FileStoreError("not_text") from None
+        self._cache.put_text(self._project, path, etag, text, gen)
+        return ReadResult(text, etag)
 
     def write_text(
         self, rel: str, text: str, *, create_only: bool = False, if_match: str | None = None, protected: bool = False
@@ -477,13 +596,33 @@ class NcStore(_Base):
             raise FileStoreError("exists" if create_only else "protected") from None
         except Exception as exc:
             raise _map_dav_error(exc, write=True) from None
+        finally:
+            self._cache.invalidate(self._project, path)  # also after an uncertain outcome
         return WriteResult(path)
 
     def search(self, query: str, rel: str = "") -> SearchResult:
         self._enforce()
         path = self._route(rel, "search")
+        if not isinstance(query, str) or not query.strip() or len(query) > dav.MAX_QUERY_CHARS:
+            raise FileStoreError("invalid_query")
         try:
             rows = self._files.search_files(query, path or "/")
         except Exception as exc:
             raise _map_dav_error(exc) from None
-        return SearchResult([{**r, "path": str(r["path"]).lstrip("/")} for r in rows])
+        return SearchResult(self._clean_hits(rows))
+
+    @staticmethod
+    def _clean_hits(rows: _Rows) -> _Rows:
+        """Hits are data from Nextcloud: a path that is not clean, or that the router would give to the
+        vault or refuse (a shadowed `memory/` folder in Nextcloud), is dropped; every hit is marked
+        `untrusted` because its lines were written by whoever can write to the folder (decision 8)."""
+        out = []
+        for r in rows:
+            try:
+                parts = clean_rel(str(r["path"]))
+                layer = _layer_for(parts, "search")[0]
+            except (FileStoreError, KeyError):
+                continue
+            if layer == LAYER_NEXTCLOUD:
+                out.append({**r, "path": "/".join(parts), "untrusted": True})
+        return out
