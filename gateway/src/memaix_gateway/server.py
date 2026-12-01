@@ -405,9 +405,16 @@ def _is_nc_trash_ref(path) -> bool:
     return is_trash_name(first)
 
 
+# A moved folder can hold thousands of indexed files; each re-index is a download plus an
+# embedding. At most this many are re-read per move; the rest only lose their old refs.
+REINDEX_MOVE_MAX = 200
+
+
 def _reindex_nc_move(user, project, tail, kwargs, result) -> None:
     """After nc_files_move: drop the old nc_file refs (also those below a moved
-    folder) and index the new location -- but only for what was indexed before."""
+    folder) and index the new location -- but only for what was indexed before, and
+    at most REINDEX_MOVE_MAX files per move (the rest are dropped from the index, not
+    re-read, and logged: search then finds them again after they are next written)."""
     if not isinstance(result, dict) or not result.get("moved"):
         return
     from .search.index import index_delete, index_upsert
@@ -415,11 +422,16 @@ def _reindex_nc_move(user, project, tail, kwargs, result) -> None:
     store = _get_search_store()
     old, new = result["from"].strip("/"), result["to"].strip("/")
     backend = _get_nc_files(project, user)
+    reindexed = skipped = 0
     for ref in store.refs(project, "nc_file"):
         bare = ref.strip("/")
         if bare != old and not bare.startswith(old + "/"):
             continue
         index_delete(store, project, "nc_file", ref)
+        if reindexed >= REINDEX_MOVE_MAX:
+            skipped += 1
+            continue
+        reindexed += 1
         new_bare = new + bare[len(old):]
         new_ref = ("/" + new_bare) if ref.startswith("/") else new_bare
         try:
@@ -428,6 +440,8 @@ def _reindex_nc_move(user, project, tail, kwargs, result) -> None:
             logger.warning("search reindex after move could not read the new file", exc_info=True)
             continue
         index_upsert(store, _get_search_embedder(), project, "nc_file", new_ref, new_ref, text)
+    if skipped:
+        logger.warning("search reindex after a folder move: %d indexed files were dropped without being re-read (cap %d)", skipped, REINDEX_MOVE_MAX)
 
 
 def _reindex_nc_delete(user, project, tail, kwargs, result) -> None:
@@ -2613,8 +2627,8 @@ def trash_list(project: str, limit: int = 100, offset: int = 0) -> list:
 def trash_restore(project: str, trash_id: str, to_path: str | None = None) -> dict:
     """Restore a trashed file or folder (same bytes) to its original path, or to
     to_path. Refuses if the destination is occupied. The project owner may restore
-    anything; a collaborator only what they deleted themselves. Public share links
-    are not restored."""
+    anything; a collaborator only what they deleted themselves. No shares are
+    restored (all kinds are revoked when an object is deleted)."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()

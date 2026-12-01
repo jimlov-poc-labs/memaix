@@ -51,13 +51,18 @@ class _Resp:
 class _Nc:
     """Fake Nextcloud: WebDAV (PROPFIND/MKCOL/PUT/GET/MOVE) plus OCS shares."""
 
-    def __init__(self):
+    def __init__(self, base: str = BASE, share_root: str = "/"):
+        self.base = base  # the encoded URL the "server" lives at
+        self.share_root = share_root  # OCS paths are relative to the user's root: the folder part of the base, if any
         self.files: dict[str, bytes] = {}
         self.dirs: set[str] = set()
         self.shares: list[dict] = []
         self.calls: list[tuple[str, str, dict]] = []
         self.ocs_params: list[dict | None] = []
         self.fail_move = False
+        self.fail_mkcol = False
+        self.defer_move = False  # the client times out and the server carries the MOVE out LATER (complete_deferred)
+        self.deferred: tuple[str, dict] | None = None
         self.fail_share_delete_after: int | None = None
         self._deleted_shares = 0
         self.timeout_after_move: str | None = None  # "ok": MOVE done, then a timeout; "dead": ... and storage stays unreachable
@@ -77,7 +82,7 @@ class _Nc:
 
     def add_share(self, path: str, expires: str | None = "2026-12-24 00:00:00", share_type: int = 3) -> str:
         sid = str(100 + len(self.shares))
-        self.shares.append({"id": sid, "share_type": share_type, "path": "/" + path, "expiration": expires, "token": "TOK" + sid})
+        self.shares.append({"id": sid, "share_type": share_type, "path": self.share_root + path, "expiration": expires, "token": "TOK" + sid})
         return sid
 
     def exists(self, rel: str) -> bool:
@@ -109,12 +114,15 @@ class _Nc:
 
     def request(self, method, url, **kw):
         self.calls.append((method, url, kw.get("headers", {})))
+        # what requests would need to send it: URL and header values encode as ASCII/latin-1 (no UnicodeEncodeError)
+        assert url.isascii(), url
+        assert all(str(v).isascii() for v in kw.get("headers", {}).values()), kw.get("headers")
         self.timeouts.append((method, kw.get("timeout")))
         if "/ocs/" in url:
             if method == "GET":
                 self.ocs_params.append(kw.get("params"))
             return self._ocs(method, url)
-        rel = unquote(url[len(BASE):]).rstrip("/") if url.startswith(BASE) else None
+        rel = unquote(url[len(self.base):]).rstrip("/") if url.startswith(self.base) else None
         assert rel is not None, url
         if method == "PROPFIND":
             if self.propfind_dead:
@@ -123,6 +131,8 @@ class _Nc:
                 return _Resp(404)
             return self._xml(rel, kw["headers"]["Depth"])
         if method == "MKCOL":
+            if self.fail_mkcol:
+                return _Resp(500)
             if self.exists(rel):
                 return _Resp(405)
             self.dirs.add(rel)
@@ -135,13 +145,17 @@ class _Nc:
                 return _Resp(404)
             return _Resp(200, self.files[rel].decode("utf-8", "replace"))
         if method == "MOVE":
+            if self.defer_move:
+                self.deferred = (rel, kw["headers"])
+                raise TimeoutError("timed out https://h/remote.php/dav/files/u/")
             return self._move(rel, kw["headers"])
         raise AssertionError(f"unexpected {method}")
 
     def _move(self, rel: str, headers: dict) -> _Resp:
         if self.before_move is not None:
             self.before_move(rel)
-        dst = unquote(headers["Destination"][len(BASE):])
+        assert headers["Destination"].startswith(self.base), headers["Destination"]
+        dst = unquote(headers["Destination"][len(self.base):])
         assert headers["Overwrite"] == "F"
         if self.fail_move:
             return _Resp(500)
@@ -160,8 +174,9 @@ class _Nc:
                 self.dirs.discard(key)
                 self.dirs.add(new)
         for sh in self.shares:  # a share follows the file
-            if sh["path"] == "/" + rel or sh["path"].startswith("/" + rel + "/"):
-                sh["path"] = "/" + dst + sh["path"][len(rel) + 1:]
+            root = self.share_root
+            if sh["path"] == root + rel or sh["path"].startswith(root + rel + "/"):
+                sh["path"] = root + dst + sh["path"][len(root) + len(rel):]
         if self.after_move is not None:
             self.after_move(dst)
         self.move_count += 1
@@ -171,9 +186,18 @@ class _Nc:
             raise TimeoutError("timed out https://h/remote.php/dav/files/u/")
         return _Resp(201)
 
+    def complete_deferred(self) -> None:
+        assert self.deferred is not None
+        self.defer_move = False
+        rel, headers = self.deferred
+        self.deferred = None
+        self._move(rel, headers)
+
     def _ocs(self, method, url):
         if method == "GET":
-            return _Resp(200, body={"ocs": {"meta": {"statuscode": 200}, "data": [dict(s) for s in self.shares]}})
+            return _Resp(200, body={"ocs": {"meta": {"statuscode": 200}, "data": [dict(s) if isinstance(s, dict) else s for s in self.shares]}})
+        if method == "POST":
+            return _Resp(200, body={"ocs": {"meta": {"statuscode": 200}, "data": {"url": "https://h/s/TOK", "token": "TOK"}}})
         assert method == "DELETE"
         if self.fail_share_delete_after is not None and self._deleted_shares >= self.fail_share_delete_after:
             return _Resp(500)
@@ -547,6 +571,13 @@ def test_move_failure_reports_state(acl, ad, nc, trash):
 
 
 class _BrokenTrash(TrashStore):
+    """The record is written (pending) but cannot be activated after the MOVE."""
+
+    def activate(self, *a, **kw):
+        raise RuntimeError(f"disk full {SECRET}")
+
+
+class _NoInsertTrash(TrashStore):
     def add(self, **kw):
         raise RuntimeError(f"disk full {SECRET}")
 
@@ -1188,7 +1219,7 @@ def _age_restoring(trash, trash_id, seconds):
 
     old = ts._iso(ts._now() - timedelta(seconds=seconds))
     with trash._connect() as conn:
-        conn.execute("UPDATE trash SET restored_at=? WHERE id=?", (old, trash_id))
+        conn.execute("UPDATE trash SET claim_at=? WHERE id=?", (old, trash_id))
         conn.commit()
 
 
@@ -1524,3 +1555,445 @@ def test_rollback_move_that_times_out_after_success_is_reported_as_moved_back(ac
         rm(acl, ad, trash, "carl", "a.md")
     assert "ask an admin" not in str(exc.value)
     assert "a.md" in nc.files
+
+
+# ===================================================================== review round 3 (varv 2)
+# 1. A hand-written base URL (spaces, en dash, a-ring/umlauts, '#') must work as well as the encoded one.
+
+LIT_BASE = "https://h/remote.php/dav/files/u/Memaix – proj åäö #1/"
+ENC_BASE = "https://h/remote.php/dav/files/u/Memaix%20%E2%80%93%20proj%20%C3%A5%C3%A4%C3%B6%20%231/"
+SHARE_ROOT = "/Memaix – proj åäö #1/"
+BASES = [pytest.param((BASE, "/"), id="plain"), pytest.param((LIT_BASE, SHARE_ROOT), id="literal"), pytest.param((ENC_BASE, SHARE_ROOT), id="encoded")]
+
+
+@pytest.fixture(params=BASES)
+def nc2(request):
+    base, root = request.param
+    fake = _Nc(base=ENC_BASE if base != BASE else BASE, share_root=root)
+    fake.configured_base = base
+    return fake
+
+
+@pytest.fixture()
+def ad2(nc2):
+    return WebDavFilesAdapter(nc2.configured_base, "u", "pw", _http=nc2)
+
+
+def test_move_delete_restore_with_literal_and_encoded_base(acl, ad2, nc2, trash):
+    nc2.put("a/x.md", b"1")
+    out = mv(acl, ad2, trash, "carl", "/a/x.md", "/b/ö #y.md")
+    assert nc2.files["b/ö #y.md"] == b"1"
+    nc2.add_share("b/ö #y.md")
+    gone = rm(acl, ad2, trash, "carl", "b/ö #y.md")
+    assert nc2.shares == []
+    assert not [k for k in nc2.files if not k.startswith(".trash")]
+    t.trash_restore(acl, "carl", "p", gone["trash_id"], _files=ad2, _trash=trash)
+    assert nc2.files["b/ö #y.md"] == b"1"
+    assert out["moved"] is True
+
+
+def test_folder_delete_revokes_shares_below_with_literal_and_encoded_base(acl, ad2, nc2, trash):
+    nc2.put("d/å/f.md", b"1")
+    nc2.add_share("d/å/f.md")
+    nc2.add_share("d", share_type=0)
+    out = rm(acl, ad2, trash, "carl", "d", recursive=True, expected_count=1)
+    assert nc2.shares == []
+    assert out["shares_revoked"]["count"] == 2
+
+
+def test_share_link_with_literal_and_encoded_base(ad2, nc2):
+    nc2.put("a.md", b"1")
+    res = ad2.create_share_link("a.md", expire_days=3)
+    assert res["token"] == "TOK"
+
+
+def test_normalised_base_is_the_same_for_literal_and_encoded():
+    a = WebDavFilesAdapter(LIT_BASE, "u", "pw")
+    b = WebDavFilesAdapter(ENC_BASE, "u", "pw")
+    assert a._base_url == b._base_url == ENC_BASE
+    assert WebDavFilesAdapter(BASE.rstrip("/"), "u", "pw")._base_url == BASE
+
+
+def test_literal_base_through_real_requests_reaches_the_server_encoded():
+    """requests itself refuses a non-latin-1 header and cuts a URL at '#': drive a real
+    socket, not the fake, so the Unicode failure of the first review round cannot return."""
+    import http.server
+    import threading
+
+    seen: list[tuple[str, str, str | None]] = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def _any(self):
+            seen.append((self.command, self.path, self.headers.get("Destination")))
+            self.send_response(405 if self.command == "MKCOL" else 201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_MOVE = do_MKCOL = _any
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        host = f"http://127.0.0.1:{srv.server_port}"
+        adapter = WebDavFilesAdapter(host + "/remote.php/dav/files/u/Memaix – proj åäö #1/", "u", "pw")
+        adapter.move("a.md", "b.md")
+        adapter.move_to_trash("c.md", ".trash/20260101T000000Z-aaaaaaaaaaaaaaaa/c.md")
+    finally:
+        srv.shutdown()
+    enc = "/remote.php/dav/files/u/Memaix%20%E2%80%93%20proj%20%C3%A5%C3%A4%C3%B6%20%231/"
+    moves = [(p, d) for m, p, d in seen if m == "MOVE"]
+    assert moves[0] == (enc + "a.md", host + enc + "b.md")
+    assert moves[1] == (enc + "c.md", host + enc + ".trash/20260101T000000Z-aaaaaaaaaaaaaaaa/c.md")
+
+
+def test_unicode_error_in_the_transport_layer_becomes_the_fixed_transport_error():
+    class Http:
+        def request(self, *a, **k):
+            raise UnicodeEncodeError("latin-1", "https://secret.example/Memaix – x", 0, 1, "boom https://secret.example")
+
+    adapter = WebDavFilesAdapter(BASE, "u", "pw", _http=Http())
+    for call in (
+        lambda: adapter.move("a.md", "b.md"), lambda: adapter.stat("a.md"), lambda: adapter.list_shares("a.md"),
+        lambda: adapter.delete_share("5"), lambda: adapter.create_share_link("a.md", expire_days=3),
+    ):
+        with pytest.raises(fw.TransportError) as exc:
+            call()
+        assert "secret" not in str(exc.value)
+        assert str(exc.value) in ("storage request failed", "share request failed")
+
+
+def test_unicode_error_during_a_delete_move_says_uncertain_and_leaks_nothing(acl, ad, nc, trash, monkeypatch):
+    nc.put("a.md", b"1")
+    real = nc.request
+
+    def request(method, url, **kw):
+        if method == "MOVE":
+            raise UnicodeEncodeError("latin-1", "https://secret.example", 0, 1, "boom https://secret.example")
+        return real(method, url, **kw)
+
+    monkeypatch.setattr(nc, "request", request)
+    with pytest.raises(ValueError) as exc:
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "secret" not in str(exc.value)
+    assert "a.md" in nc.files
+
+
+def test_destination_and_trash_folders_are_prepared_before_any_share_is_revoked(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md")
+    nc.fail_mkcol = True
+    with pytest.raises(ValueError):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert len(nc.shares) == 1  # nothing revoked
+    assert "a.md" in nc.files
+    assert not [c for c in nc.calls if c[0] in ("DELETE", "MOVE")]
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+def test_unusable_destination_is_refused_before_any_share_is_revoked(acl, ad, nc, trash, monkeypatch):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md")
+
+    def refuse(rel):
+        raise fw.AdapterError("invalid destination")
+
+    monkeypatch.setattr(ad, "_destination", refuse)
+    with pytest.raises(ValueError, match="invalid destination"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert len(nc.shares) == 1
+    assert not [c for c in nc.calls if c[0] in ("DELETE", "MOVE")]
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+@pytest.mark.parametrize("base", ["https://h/remote.php/dav/files/u/Memaix – x/", "https://h/a b/", "https://h/a\nb/"])
+def test_destination_that_is_not_plain_ascii_is_refused(base):
+    adapter = WebDavFilesAdapter(BASE, "u", "pw")
+    adapter._base_url = base  # bypass the normalisation
+    with pytest.raises(fw.AdapterError, match="invalid destination"):
+        adapter._destination("x.md")
+
+
+# 5. An unreadable share row stops the caller (fail closed)
+
+@pytest.mark.parametrize("row", ["junk", None, 7, {"id": "5"}, {"id": "5", "path": None}, {"id": "5", "path": ""}, {"id": "5", "path": 3}])
+def test_unreadable_share_row_fails_the_first_listing_before_anything_is_changed(acl, ad, nc, trash, row):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md")
+    nc.shares.append(row)
+    with pytest.raises(ValueError, match="unreadable share listing"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "a.md" in nc.files
+    assert len([s for s in nc.shares if isinstance(s, dict) and s.get("id") == "100"]) == 1
+    assert not [c for c in nc.calls if c[0] in ("DELETE", "MOVE")]
+
+
+def test_unreadable_share_row_after_the_move_puts_the_object_back(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.after_move = lambda dst: nc.shares.append({"id": "9"})  # a row without a path appears after the MOVE
+    with pytest.raises(ValueError, match="moved back"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "a.md" in nc.files
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+def test_insert_failure_before_the_move_changes_nothing_but_the_shares(acl, ad, nc, tmp_path):
+    nc.put("a/b.md", b"1")
+    broken = _NoInsertTrash(tmp_path / "noinsert.db")
+    with pytest.raises(ValueError, match="nothing was moved") as exc:
+        rm(acl, ad, broken, "carl", "a/b.md")
+    assert nc.files == {"a/b.md": b"1"}
+    assert "MOVE" not in nc.dav_methods()
+    assert SECRET not in str(exc.value)
+
+
+# ===================================================== 2-4, 6: MOVE state, pending record, reconcile
+
+def _age(trash, trash_id, column, seconds):
+    from memaix_gateway import trash_store as ts
+
+    old = ts._iso(ts._now() - timedelta(seconds=seconds))
+    with trash._connect() as conn:
+        conn.execute(f"UPDATE trash SET {column}=? WHERE id=?", (old, trash_id))  # noqa: S608 - fixed test column
+        conn.commit()
+
+
+def _rows(trash):
+    with trash._connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT id, status, claim_at, restored_at FROM trash")]
+
+
+def test_server_finishes_the_move_after_the_client_timed_out(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md")
+    nc.defer_move = True
+    with pytest.raises(ValueError, match="uncertain") as exc:
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "nothing was moved" not in str(exc.value)
+    assert "pending" in str(exc.value)
+    assert nc.shares == []
+    (row,) = _rows(trash)
+    assert row["status"] == "pending"
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []  # in flight: not shown for the first 5 minutes
+
+    nc.complete_deferred()  # the server finally does it
+    assert "a.md" not in nc.files
+    assert [k for k in nc.files if k.startswith(".trash/")]
+    _age(trash, row["id"], "deleted_at", 301)
+    (item,) = t.trash_list(acl, "carl", "p", _trash=trash)
+    assert item["status"] == "pending_stale"
+    assert item["original_path"] == "/a.md"
+    assert item["trash_id"] == row["id"]
+    res = t.trash_restore(acl, "carl", "p", row["id"], _files=ad, _trash=trash)
+    assert res["restored"] is True
+    assert nc.files["a.md"] == b"1"
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+def test_pending_entry_whose_move_never_happened_is_cleaned_up_by_restore(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.defer_move = True
+    with pytest.raises(ValueError, match="uncertain"):
+        rm(acl, ad, trash, "carl", "a.md")
+    (row,) = _rows(trash)
+    _age(trash, row["id"], "deleted_at", 301)
+    assert [i["status"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == ["pending_stale"]
+    with pytest.raises(ValueError, match="never moved to the trash"):
+        t.trash_restore(acl, "carl", "p", row["id"], _files=ad, _trash=trash)
+    assert nc.files == {"a.md": b"1"}
+    assert _rows(trash) == []
+
+
+def test_pending_entry_restore_revokes_a_share_made_in_the_trash_meanwhile(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.defer_move = True
+    with pytest.raises(ValueError, match="uncertain"):
+        rm(acl, ad, trash, "carl", "a.md")
+    nc.complete_deferred()
+    (row,) = _rows(trash)
+    nc.add_share([k for k in nc.files if k.startswith(".trash/")][0])
+    _age(trash, row["id"], "deleted_at", 301)
+    t.trash_restore(acl, "carl", "p", row["id"], _files=ad, _trash=trash)
+    assert nc.shares == []
+
+
+def test_certain_failure_drops_the_pending_record_and_says_nothing_was_moved(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.fail_move = True
+    with pytest.raises(ValueError, match="nothing was moved"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert _rows(trash) == []
+
+
+def test_successful_delete_leaves_one_active_record(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert out["status"] == "active"
+    assert [r["status"] for r in _rows(trash)] == ["active"]
+
+
+def test_vanished_source_after_an_http_error_drops_the_pending_record(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.before_move = lambda rel: (nc.files.pop("a.md"), None)[1]  # someone else got it first: MOVE answers 404
+    with pytest.raises(ValueError, match="not found"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert _rows(trash) == []
+
+
+def test_timeout_with_source_still_there_is_unknown_not_nothing_moved(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.defer_move = True
+    with pytest.raises(ValueError) as exc:
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "nothing was moved" not in str(exc.value)
+    assert "a.md" in nc.files
+
+
+def test_plain_move_timeout_with_source_still_there_is_unknown(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.defer_move = True
+    with pytest.raises(ValueError, match="uncertain"):
+        mv(acl, ad, trash, "carl", "a.md", "b.md")
+
+
+# 3. both source and target present
+
+def test_probe_both_present_is_unknown_unless_the_target_is_unique():
+    here = {"type": "file", "size": 1}
+    assert t._probe_move(lambda: here, lambda: here) == t.UNKNOWN
+    assert t._probe_move(lambda: here, lambda: here, dst_unique=True) == t.MOVED
+    assert t._probe_move(lambda: here, lambda: None) == t.NOT_MOVED
+    assert t._probe_move(lambda: here, lambda: None, uncertain=True) == t.UNKNOWN
+    assert t._probe_move(lambda: None, lambda: None) == t.GONE
+    assert t._probe_move(lambda: None, lambda: None, uncertain=True) == t.UNKNOWN
+    assert t._probe_move(lambda: None, lambda: here, uncertain=True) == t.MOVED
+
+
+def test_delete_move_whose_source_reappeared_is_recorded_as_moved(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.timeout_after_move = "ok"
+    nc.after_move = lambda dst: nc.put("a.md", b"new")  # the source name is back when the client checks
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert out["deleted"] is True
+    assert [i["trash_id"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == [out["trash_id"]]
+
+
+def test_plain_move_with_source_and_target_both_present_is_uncertain(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.timeout_after_move = "ok"
+    nc.after_move = lambda dst: nc.put("a.md", b"new")
+    with pytest.raises(ValueError, match="uncertain"):
+        mv(acl, ad, trash, "carl", "a.md", "b.md")
+
+
+# 4. the rollback after a failed activation verifies like every other move back
+
+def test_rollback_after_failed_record_that_times_out_is_reported_as_rolled_back(acl, ad, nc, tmp_path):
+    nc.put("a.md", b"1")
+    broken = _BrokenTrash(tmp_path / "broken3.db")
+    nc.timeout_after_move = "ok"
+    nc.timeout_on_moves = {2}  # 1 = the move to the trash, 2 = the move back
+    with pytest.raises(ValueError, match="rolled back") as exc:
+        rm(acl, ad, broken, "carl", "a.md")
+    assert "ask an admin" not in str(exc.value)
+    assert "a.md" in nc.files
+    assert _rows(broken) == []
+
+
+# 6. an unknown restore that did move the object is finished by the next try
+
+def test_unknown_restore_that_moved_is_finished_by_the_next_restore(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    nc.timeout_after_move = "dead"
+    with pytest.raises(ValueError, match="uncertain"):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    nc.propfind_dead = False
+    nc.timeout_after_move = None
+    assert "a.md" in nc.files
+    _age(trash, out["trash_id"], "claim_at", 301)
+    assert [i["status"] for i in t.trash_list(acl, "carl", "p", _trash=trash)] == ["restoring_stale"]
+    res = t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert res["restored"] is True
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+    (row,) = _rows(trash)
+    assert row["status"] == "restored"
+    assert row["restored_at"]
+
+
+def test_active_entry_with_missing_trash_object_is_not_finished_even_if_the_target_exists(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    for key in [k for k in nc.files if k.startswith(".trash/")]:
+        nc.files.pop(key)
+    nc.put("a.md", b"other")
+    with pytest.raises(ValueError, match="occupied"):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert [r["status"] for r in _rows(trash)] == ["active"]
+    nc.files.pop("a.md")
+    with pytest.raises(ValueError, match="missing from storage"):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+
+
+# 10. claim_at is the claim time, restored_at only the real restore time
+
+def test_claim_time_is_kept_apart_from_the_restore_time(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert trash.claim_restore("p", out["trash_id"]) is True
+    (row,) = _rows(trash)
+    assert row["claim_at"] and row["restored_at"] is None
+    trash.release_restore("p", out["trash_id"])
+    (row,) = _rows(trash)
+    assert row["claim_at"] is None and row["status"] == "active"
+
+
+# 7. text
+
+def test_restore_note_says_no_shares_of_any_kind_are_restored(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    res = t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert res["shares_restored"] is False
+    assert "no share links of any kind are restored" in res["note"]
+    assert "Public share links are not restored" not in (t.trash_restore.__doc__ or "")
+    assert "are not restored" not in (server.trash_restore.__doc__ or "")
+
+
+# 9. folder move over the folder cap
+
+def test_move_of_a_folder_over_the_folder_cap_gives_an_honest_message(acl, ad, nc, trash, monkeypatch):
+    monkeypatch.setattr(t, "DELETE_MAX_FOLDERS", 2)
+    for name in ("a", "b", "c"):
+        nc.put(f"d/{name}/x.md", b"1")
+    with pytest.raises(ValueError, match="move its contents in parts or ask an owner") as exc:
+        mv(acl, ad, trash, "carl", "d", "e")
+    assert "smaller parts" not in str(exc.value)
+    assert "d/a/x.md" in nc.files
+    with pytest.raises(ValueError, match="smaller parts"):  # delete keeps its own wording
+        rm(acl, ad, trash, "carl", "d")
+
+
+# 8. the search re-index after a folder move is capped
+
+def test_reindex_after_a_folder_move_reads_at_most_the_cap(acl, ad, nc, trash, tmp_path, monkeypatch):
+    from memaix_gateway.search.index import index_upsert
+
+    store = EmbeddingStore.for_path(tmp_path / "idx2.db")
+    monkeypatch.setattr(server, "_get_search_store", lambda: store)
+    monkeypatch.setattr(server, "_get_search_embedder", lambda: None)
+    monkeypatch.setattr(server, "_get_nc_files", lambda project, user: ad)
+    monkeypatch.setattr(server, "REINDEX_MOVE_MAX", 3)
+    for i in range(7):
+        nc.put(f"d/f{i}.md", b"text")
+        index_upsert(store, None, "p", "nc_file", f"/d/f{i}.md", f"/d/f{i}.md", "text")
+    index_upsert(store, None, "p", "nc_file", "/other/x.md", "/other/x.md", "keep")
+    res = t.nc_files_move(acl, "carl", "p", "d", "e", _files=ad, _trash=trash)
+    reads_before = len([c for c in nc.calls if c[0] == "GET"])
+    server._maybe_index_for_search("carl", "p", "nc_files_move", ("d", "e"), {}, res)
+    assert len([c for c in nc.calls if c[0] == "GET"]) - reads_before == 3
+    refs = store.refs("p", "nc_file")
+    assert len(refs) == 4  # 3 re-indexed + the unrelated one
+    assert not [r for r in refs if r.startswith("/d/")]  # no stale ref under the old path is left

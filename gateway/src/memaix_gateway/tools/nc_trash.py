@@ -26,9 +26,11 @@ from ..connectors.adapters.files_webdav import (
     AdapterError,
     NotFound,
     TargetExists,
+    TransportError,
     TreeTooLarge,
     clean_path,
 )
+from ..trash_store import STATUS_PENDING, STATUS_RESTORING
 
 logger = logging.getLogger(__name__)
 
@@ -96,20 +98,43 @@ def _supports(files, *methods: str) -> None:
         raise ValueError("this files backend cannot move or trash files")
 
 
+TOO_LARGE_MSG = "too_large: folder holds too many entries (limit 10000) or sub-folders (limit 500); handle it in smaller parts"
+MOVE_TOO_LARGE_MSG = (
+    "too_large: folder holds too many entries (limit 10000) or sub-folders (limit 500), too large to check for protected "
+    "files; move its contents in parts or ask an owner to raise the limit"
+)
+
+
+def _storage_error(exc: Exception) -> ValueError | None:
+    """The fixed ValueError for an adapter error, or None for anything else."""
+    if isinstance(exc, NotFound):
+        return ValueError("not found")
+    if isinstance(exc, TargetExists):
+        return ValueError("destination already exists")
+    if isinstance(exc, TreeTooLarge):
+        return ValueError(TOO_LARGE_MSG)
+    if isinstance(exc, AdapterError):
+        return ValueError(str(exc))
+    return None
+
+
 def _storage(fn, *args, **kwargs):
     """Run an adapter call; map its errors to fixed ValueErrors."""
     try:
         return fn(*args, **kwargs)
-    except NotFound:
-        raise ValueError("not found") from None
-    except TargetExists:
-        raise ValueError("destination already exists") from None
-    except TreeTooLarge:
-        raise ValueError(
-            "too_large: folder holds too many entries (limit 10000) or sub-folders (limit 500); handle it in smaller parts"
-        ) from None
-    except AdapterError as exc:
-        raise ValueError(str(exc)) from None
+    except Exception as exc:
+        mapped = _storage_error(exc)
+        if mapped is None:
+            raise
+        raise mapped from None
+
+
+def _uncertain(exc: Exception) -> bool:
+    """True when a failed MOVE may nevertheless have been carried out: the storage
+    did not answer (timeout, connection loss). An HTTP answer (any AdapterError
+    that is not a TransportError), a refusal before the request was sent
+    (ValueError) or a bug in our own code is a definite "no"."""
+    return isinstance(exc, (TransportError, OSError))
 
 
 def _is_owner(acl: Acl, user: str, project: str) -> bool:
@@ -171,14 +196,23 @@ def _revoke_shares(files, rel: str, kind: str) -> list[dict]:
 def _move_back(files, trash_path: str, rel: str) -> bool:
     try:
         files.restore_from_trash(trash_path, rel)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         logger.exception("moving the object back out of the trash failed")
         # A timeout can follow a move that did happen: ask the storage before saying it failed.
-        return _probe_move(lambda: files.stat_trash(trash_path), lambda: files.stat(rel)) == MOVED
+        return _probe_move(lambda: files.stat_trash(trash_path), lambda: files.stat(rel), uncertain=_uncertain(exc)) == MOVED
     return True
 
 
-def _recheck_shares(files, rel: str, trash_path: str, kind: str) -> list[dict]:
+def _discard_pending(trash, project: str, trash_id: str) -> None:
+    """Best effort: a pending row that stays behind is shown as pending_stale and
+    cleaned up by trash_restore, so a failure here is logged, not raised."""
+    try:
+        trash.discard_pending(project, trash_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("could not drop the pending trash record")
+
+
+def _recheck_shares(files, trash, project: str, trash_id: str, rel: str, trash_path: str, kind: str) -> list[dict]:
     """After the MOVE: list every share on the object at its new place and
     revoke any that are left (a link made in the meantime, or one the first
     listing missed). If that cannot be verified or done, the object goes back
@@ -190,6 +224,7 @@ def _recheck_shares(files, rel: str, trash_path: str, kind: str) -> list[dict]:
     except Exception:  # noqa: BLE001 - adapter/requests text must not reach the client
         logger.exception("share links could not be verified after the move")
         if _move_back(files, trash_path, rel):
+            _discard_pending(trash, project, trash_id)
             raise ValueError(
                 "share links could not be verified or revoked after the move; "
                 "the object was moved back and nothing was deleted; try again"
@@ -204,76 +239,109 @@ def _recheck_shares(files, rel: str, trash_path: str, kind: str) -> list[dict]:
 MOVED, NOT_MOVED, GONE, UNKNOWN = "moved", "not_moved", "gone", "unknown"
 
 
-def _probe_move(stat_src, stat_dst) -> str:
-    """What a MOVE that ended in an error actually did. A timeout can follow a
-    MOVE the server completed, so the answer comes from the storage itself:
-    source still there -> not moved; source gone and target there -> moved;
-    both gone -> the object vanished (another request got it first);
-    the storage does not answer -> unknown."""
+def _probe_move(stat_src, stat_dst, *, uncertain: bool = False, dst_unique: bool = False) -> str:
+    """What a MOVE that ended in an error actually did, read from the storage.
+    Target there and source gone -> moved. Target there and source too -> unknown
+    (moved, or the target was there before), except when the target is a unique
+    path the server built (dst_unique: the trash): then it was moved. Target
+    absent: source there -> not moved, source gone -> the object vanished.
+    uncertain=True (the MOVE got no HTTP answer, so the server may still be
+    working on it or finish later): "target absent" proves nothing, so the answer
+    is unknown. The storage does not answer -> unknown."""
     try:
         src, dst = stat_src(), stat_dst()
     except Exception:  # noqa: BLE001
         return UNKNOWN
-    if src is not None:
-        return NOT_MOVED
-    return MOVED if dst is not None else GONE
+    if dst is not None:
+        return MOVED if src is None or dst_unique else UNKNOWN
+    if uncertain:
+        return UNKNOWN
+    return NOT_MOVED if src is not None else GONE
 
 
-def _move_to_trash(files, rel: str, trash_path: str, revoked: int) -> None:
+def _move_to_trash(files, trash, project: str, trash_id: str, rel: str, trash_path: str, revoked: int) -> None:
+    """MOVE to the trash. The pending record already exists: it is dropped only
+    when the MOVE certainly did not happen, and kept when that is unknown."""
     try:
         files.move_to_trash(rel, trash_path)
-    except Exception:  # noqa: BLE001 - fixed message only
-        state = _probe_move(lambda: files.stat(rel), lambda: files.stat_trash(trash_path))
+    except Exception as exc:  # noqa: BLE001 - fixed message only
+        state = _probe_move(
+            lambda: files.stat(rel), lambda: files.stat_trash(trash_path), uncertain=_uncertain(exc), dst_unique=True,
+        )
         if state == MOVED:
-            return  # the move happened despite the error: carry on and record it
+            return  # the move happened despite the error: carry on and activate the record
         shares = f"{revoked} share links were revoked; " if revoked else ""
+        if state == UNKNOWN:
+            raise ValueError(
+                f"{shares}the move to the trash may or may not have happened (the state is uncertain); "
+                "a pending trash entry was kept (see trash_list); check the file before trying again, or ask an admin"
+            ) from None
+        _discard_pending(trash, project, trash_id)
         if state == GONE:
             raise ValueError("not found") from None
-        if state == NOT_MOVED:
-            raise ValueError(f"{shares}the move to the trash failed; nothing was moved") from None
-        raise ValueError(
-            f"{shares}the move to the trash may or may not have happened "
-            "(the state is uncertain and nothing was recorded); check the file before trying again, or ask an admin"
-        ) from None
+        raise ValueError(f"{shares}the move to the trash failed; nothing was moved") from None
 
 
-def _record_or_roll_back(files, trash, rel: str, trash_path: str, **row) -> dict:
+def _activate(files, trash, project: str, trash_id: str, rel: str, trash_path: str, revoked: list[dict]) -> dict:
+    """Make the pending record active. If that fails the object goes back (the
+    pending record, if it cannot be dropped, is cleaned up by trash_restore)."""
     try:
-        return trash.add(trash_path=trash_path, original_path=_slash(rel), **row)
+        rec = trash.activate(project, trash_id, _share_summary(revoked))
+        if rec is not None:
+            return rec
+        logger.error("the pending trash record was gone before it could be activated")
     except Exception:  # noqa: BLE001 - DB text must not reach the client
-        logger.exception("trash record could not be written")
-    try:
-        files.restore_from_trash(trash_path, rel)
-    except Exception:  # noqa: BLE001
+        logger.exception("trash record could not be activated")
+    if not _move_back(files, trash_path, rel):
         raise ValueError(
             "the deletion could not be recorded and the rollback failed: the object is in the trash area; ask an admin"
         ) from None
+    _discard_pending(trash, project, trash_id)
     raise ValueError("the deletion could not be recorded; the move was rolled back (revoked share links stay revoked)")
 
 
 def _trash_object(files, trash, *, project: str, user: str, client_id: str, rel: str, kind: str, count: int, reason: str) -> dict:
     """Steps 2-4 of a delete: revoke shares, MOVE to .trash, record. The caller
-    has already counted and validated (step 1)."""
+    has already counted and validated (step 1). The trash record is written as
+    pending BEFORE the MOVE (a MOVE the server finishes after the client gave up
+    must never leave an object in .trash without a record) and becomes active
+    once the MOVE is confirmed."""
     trash_id = secrets.token_hex(8)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     trash_path = f".trash/{stamp}-{trash_id}/{rel}"
     if len(trash_path) > MAX_PATH_CHARS:  # before any side effect: no share is revoked, nothing is moved
         raise ValueError("path too long to move to the trash (limit 1024 characters in the trash area)")
+    _storage(files.prepare_trash_move, rel, trash_path)  # Destination built, trash folders made: still no side effect on the data
     revoked = _revoke_shares(files, rel, kind)
-    _move_to_trash(files, rel, trash_path, len(revoked))
-    revoked = revoked + _recheck_shares(files, rel, trash_path, kind)
-    return _record_or_roll_back(
-        files, trash, rel, trash_path, trash_id=trash_id, project=project, store=STORE_NAME, kind=kind,
-        file_count=count, deleted_by=user, client_id=client_id, reason=reason, shares_revoked=_share_summary(revoked),
-    )
+    try:
+        trash.add(
+            trash_id=trash_id, project=project, store=STORE_NAME, original_path=_slash(rel), trash_path=trash_path, kind=kind,
+            file_count=count, deleted_by=user, client_id=client_id, reason=reason, shares_revoked=_share_summary(revoked),
+            status=STATUS_PENDING,
+        )
+    except Exception:  # noqa: BLE001 - DB text must not reach the client
+        logger.exception("pending trash record could not be written")
+        shares = f"{len(revoked)} share links were revoked; " if revoked else ""
+        raise ValueError(f"{shares}the deletion could not be recorded; nothing was moved") from None
+    _move_to_trash(files, trash, project, trash_id, rel, trash_path, len(revoked))
+    revoked = revoked + _recheck_shares(files, trash, project, trash_id, rel, trash_path, kind)
+    return _activate(files, trash, project, trash_id, rel, trash_path, revoked)
 
 
 # ------------------------------------------------------------------ nc_files_delete
 
-def _walk_files(files, rel: str) -> list[str]:
+def _walk_files(files, rel: str, too_large: str = TOO_LARGE_MSG) -> list[str]:
     """Every file path below folder *rel*, with hard caps (10 000 entries,
     DELETE_MAX_FOLDERS folders). Over a cap: a fixed error, never a short list."""
-    tree = _storage(files.walk_tree, rel, max_folders=DELETE_MAX_FOLDERS)
+    try:
+        tree = files.walk_tree(rel, max_folders=DELETE_MAX_FOLDERS)
+    except TreeTooLarge:
+        raise ValueError(too_large) from None
+    except Exception as exc:
+        mapped = _storage_error(exc)
+        if mapped is None:
+            raise
+        raise mapped from None
     return sorted(e["path"] for e in tree if e["type"] == "file")
 
 
@@ -368,7 +436,7 @@ def _plan_move(files, src: str, dst: str, overwrite: bool, protected: bool) -> t
     src_stat = _storage(files.stat, src)
     if src_stat is None:
         raise ValueError("not found")
-    if src_stat["type"] == "dir" and any(_matches_name_pattern(p) for p in _walk_files(files, src)):
+    if src_stat["type"] == "dir" and any(_matches_name_pattern(p) for p in _walk_files(files, src, MOVE_TOO_LARGE_MSG)):
         # Same rule as delete: a protected file anywhere inside the folder needs the flag. The result
         # reports protected=True so the undo (which replays it) carries the flag too.
         if not protected:
@@ -384,14 +452,18 @@ def _plan_move(files, src: str, dst: str, overwrite: bool, protected: bool) -> t
 
 
 def _fixed(exc: Exception, text: str) -> ValueError:
-    """The error to show: our own ValueErrors pass through, anything else becomes fixed text."""
+    """The error to show: adapter errors become their fixed text, our own ValueErrors
+    pass through, anything else becomes the given fixed text."""
+    mapped = _storage_error(exc)
+    if mapped is not None:
+        return mapped
     return exc if isinstance(exc, ValueError) else ValueError(text)
 
 
 def _settle_failed_move(files, src: str, dst: str, exc: Exception, replaced: str | None) -> None:
     """The MOVE raised: decide from the storage what really happened. Returns
     (so the caller reports success) only when the object is at the target."""
-    state = _probe_move(lambda: files.stat(src), lambda: files.stat(dst))
+    state = _probe_move(lambda: files.stat(src), lambda: files.stat(dst), uncertain=_uncertain(exc))
     if state == MOVED:
         return
     note = "; the previous destination is in the trash and can be restored" if replaced else ""
@@ -429,7 +501,7 @@ def nc_files_move(
             reason="replaced by nc_files_move overwrite=true",
         )["trash_id"]
     try:
-        _storage(_files.move, src, dst)
+        _files.move(src, dst)
     except Exception as exc:  # noqa: BLE001 - mapped to fixed text below
         _settle_failed_move(_files, src, dst, exc, replaced)
     return {
@@ -441,7 +513,8 @@ def nc_files_move(
 # ------------------------------------------------------------- trash_list / restore
 
 def trash_list(acl: Acl, user_id: str, project: str, limit: int = 100, offset: int = 0, *, _trash) -> list[dict]:
-    """Active trash entries of THIS project only."""
+    """This project's trash entries only: active ones, plus stale ones (a restore or a
+    delete left in an uncertain state for more than 5 minutes), marked in status."""
     acl.enforce(user_id, project, "collaborator")
     lim = _page_int(limit, "limit", 1, MAX_LIST_LIMIT)
     off = _page_int(offset, "offset", 0, None)
@@ -468,24 +541,67 @@ def _restore_target(rec: dict, to_path: str | None) -> str:
     return dest
 
 
+def _revoke_late_shares(files, rec: dict) -> None:
+    """A pending entry never got its after-MOVE share check: do it before the
+    object leaves the trash. Fail closed (nothing is claimed or moved)."""
+    try:
+        for share in files.list_trash_shares(rec["trash_path"], subfiles=rec["kind"] == "dir"):
+            files.delete_share(share["id"])
+    except Exception:  # noqa: BLE001 - adapter/requests text must not reach the client
+        logger.exception("share links on a pending trash entry could not be verified")
+        raise ValueError("share links on the trashed object could not be verified or revoked; nothing was restored; try again") from None
+
+
+def _reconcile_missing(files, trash, project: str, user: str, rec: dict, dest: str, dest_stat: dict | None) -> dict | None:
+    """The trash object is gone. A restore that moved it but never recorded it
+    (restoring, state unknown at the time) is finished when the object is at the
+    target; a pending entry whose MOVE never happened is dropped when the object
+    is still at its original place. Returns the result of a finished restore."""
+    if rec["status"] == STATUS_RESTORING and dest_stat is not None and dest_stat["type"] == rec["kind"]:
+        if trash.claim_restore(project, rec["id"]):
+            trash.finish_restore(project, rec["id"], user)
+            return _restored(rec, dest)
+    if rec["status"] == STATUS_PENDING:
+        original = _storage(files.stat, clean_path(rec["original_path"]))
+        if original is not None:
+            _discard_pending(trash, project, rec["id"])
+            raise ValueError("this object was never moved to the trash; the pending entry was removed")
+    return None
+
+
+def _restored(rec: dict, dest: str) -> dict:
+    return {
+        "restored": True, "trash_id": rec["id"], "path": _slash(dest), "kind": rec["kind"],
+        "shares_restored": False, "note": "no share links of any kind are restored; create new ones with nc_share_link",
+    }
+
+
 def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: str | None = None, *, _files, _trash) -> dict:
-    """Move a trashed object back (same bytes). Public share links are not restored."""
+    """Move a trashed object back (same bytes). No shares are restored."""
     acl.enforce(user_id, project, "collaborator")
-    _supports(_files, "stat", "stat_trash", "restore_from_trash")
+    _supports(_files, "stat", "stat_trash", "restore_from_trash", "list_trash_shares", "delete_share")
     rec = _owned_record(acl, user_id, project, trash_id, _trash)
     dest = _restore_target(rec, to_path)
-    if _storage(_files.stat, dest) is not None:
+    dest_stat = _storage(_files.stat, dest)
+    in_trash = _storage(_files.stat_trash, rec["trash_path"]) is not None
+    if not in_trash:
+        done = _reconcile_missing(_files, _trash, project, user_id, rec, dest, dest_stat)
+        if done is not None:
+            return done
+    if dest_stat is not None:
         raise ValueError("destination is occupied; pass another to_path")
-    if _storage(_files.stat_trash, rec["trash_path"]) is None:
+    if not in_trash:
         raise ValueError("the trashed object is missing from storage")
+    if rec["status"] == STATUS_PENDING:
+        _revoke_late_shares(_files, rec)
     if not _trash.claim_restore(project, rec["id"]):
         raise ValueError("no such trash entry")
     settled = False  # True once the entry's fate is decided; until then the claim is released on ANY exit
     try:
         try:
-            _storage(_files.restore_from_trash, rec["trash_path"], dest)
+            _files.restore_from_trash(rec["trash_path"], dest)
         except Exception as exc:  # noqa: BLE001 - mapped to fixed text below
-            state = _probe_move(lambda: _files.stat_trash(rec["trash_path"]), lambda: _files.stat(dest))
+            state = _probe_move(lambda: _files.stat_trash(rec["trash_path"]), lambda: _files.stat(dest), uncertain=_uncertain(exc))
             if state == UNKNOWN:
                 settled = True  # keep the claim: it turns "stale" after 5 minutes and can then be retried
                 raise ValueError(
@@ -501,7 +617,4 @@ def trash_restore(acl: Acl, user_id: str, project: str, trash_id: str, to_path: 
     finally:
         if not settled:
             _trash.release_restore(project, rec["id"])
-    return {
-        "restored": True, "trash_id": rec["id"], "path": _slash(dest), "kind": rec["kind"],
-        "shares_restored": False, "note": "share links are not restored; create new ones with nc_share_link",
-    }
+    return _restored(rec, dest)

@@ -20,7 +20,7 @@ import re
 import time
 import unicodedata
 from datetime import date, timedelta
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, quote_from_bytes, unquote, unquote_to_bytes, urlsplit
 
 import defusedxml.ElementTree as ET
 
@@ -74,6 +74,11 @@ def _nfc(text: str) -> str:
 class AdapterError(Exception):
     """Fixed-message backend error. Never carries a server URL, account name,
     path or file content (the text reaches the client and the audit log)."""
+
+
+class TransportError(AdapterError):
+    """The storage did not answer (timeout, connection error, unusable URL). A
+    request that ended like this may or may not have been carried out."""
 
 
 class NotFound(AdapterError):
@@ -149,11 +154,29 @@ def clean_path(path: str, *, allow_root: bool = False) -> str:
         raise ValueError("invalid path") from None
 
 
+_URL_RE = re.compile(r"(?P<head>[A-Za-z][A-Za-z0-9+.\-]*://[^/]*)(?P<path>/.*)?", re.DOTALL)
+
+
+def _normalise_base(base_url: str) -> str:
+    """The base URL with its path percent-encoded exactly once. A hand-written
+    base with spaces, dashes, a-ring/umlauts or '#' ("…/files/u/Memaix – proj/") and
+    an already encoded one ("…/Memaix%20%E2%80%93%20proj/") end up identical, so
+    every URL and the MOVE Destination header built from it is plain ASCII (requests
+    refuses a non-latin-1 header and cuts a URL at a literal '#'). A literal '%XX' in
+    a folder name is read as already encoded."""
+    m = _URL_RE.fullmatch(base_url.strip())
+    if m is None:
+        return base_url.rstrip("/") + "/"
+    path = quote_from_bytes(unquote_to_bytes(m["path"] or "/"), safe="/")
+    return m["head"] + path.rstrip("/") + "/"
+
+
 class WebDavFilesAdapter:
     """Implements connectors.base.FilesBackend against a WebDAV collection."""
 
     def __init__(self, base_url: str, username: str, password: str, *, _http=None) -> None:
-        self._base_url = base_url.rstrip("/") + "/"
+        self._base_url = _normalise_base(base_url)
+        self._prepared: set[str] = set()  # trash paths whose parent folders prepare_trash_move already created
         self._username = username
         self._password = password
         self._http = _http  # injected for tests: object with .request(method, url, **kw)
@@ -337,13 +360,7 @@ class WebDavFilesAdapter:
         data = {"path": full, "shareType": 3, "permissions": 1, "expireDate": expires}
         if password:
             data["password"] = password
-        headers = {"OCS-APIRequest": "true", "Accept": "application/json"}
-        if self._http is not None:
-            resp = self._http.request("POST", endpoint, data=data, headers=headers)
-        else:
-            import requests
-
-            resp = requests.post(endpoint, data=data, headers=headers, auth=(self._username, self._password), timeout=15)
+        resp = self._ocs_request("POST", endpoint, data=data)
         if resp.status_code == 404:
             raise ValueError(f"not found: {path}")
         resp.raise_for_status()
@@ -365,8 +382,8 @@ class WebDavFilesAdapter:
         requests exception text carries the full server URL)."""
         try:
             return self._request(method, rel, **kwargs)
-        except OSError:
-            raise AdapterError("storage request failed") from None
+        except (OSError, UnicodeError):  # UnicodeError: a URL or header requests cannot encode
+            raise TransportError("storage request failed") from None
 
     def _propfind(self, rel: str, depth: str) -> list[tuple[str, bool, int | None]]:
         """Strict PROPFIND: any non-207 answer or unreadable body raises (a
@@ -463,12 +480,23 @@ class WebDavFilesAdapter:
                 raise TreeTooLarge("folder holds too many entries")
         return entries
 
-    def _move_rel(self, src_rel: str, dst_rel: str) -> None:
-        try:
-            self._ensure_parents(dst_rel)
-        except Exception:  # noqa: BLE001 - requests errors embed the server URL
-            raise AdapterError("cannot create the destination folders") from None
-        headers = {"Destination": self._base_url + dst_rel, "Overwrite": "F"}
+    def _destination(self, dst_rel: str) -> str:
+        """The MOVE Destination URL, checked before anything is changed: the base
+        is already normalised and dst_rel is percent-encoded, so it must be plain
+        printable ASCII; anything else is refused (fail closed)."""
+        url = self._base_url + dst_rel
+        if not url.isascii() or any(ord(c) < 33 or ord(c) == 127 for c in url):
+            raise AdapterError("invalid destination")
+        return url
+
+    def _move_rel(self, src_rel: str, dst_rel: str, *, parents_ready: bool = False) -> None:
+        destination = self._destination(dst_rel)
+        if not parents_ready:
+            try:
+                self._ensure_parents(dst_rel)
+            except Exception:  # noqa: BLE001 - requests errors embed the server URL
+                raise AdapterError("cannot create the destination folders") from None
+        headers = {"Destination": destination, "Overwrite": "F"}
         for attempt in range(_MOVE_ATTEMPTS):
             resp = self._dav("MOVE", src_rel, headers=headers, timeout=MOVE_TIMEOUT)
             if resp.status_code == 423 and attempt < _MOVE_ATTEMPTS - 1:
@@ -507,9 +535,25 @@ class WebDavFilesAdapter:
             raise ValueError("invalid trash path")
         return rel
 
+    def prepare_trash_move(self, path: str, trash_path: str) -> None:
+        """Everything a move_to_trash needs, done BEFORE anything is changed
+        (before a caller revokes shares): both paths validated, the Destination
+        built and checked, the trash folders created. Raises on any problem."""
+        _safe_rel(path)
+        dst = self._trash_rel(trash_path)
+        self._destination(dst)
+        try:
+            self._ensure_parents(dst)
+        except Exception:  # noqa: BLE001 - requests errors embed the server URL
+            raise AdapterError("cannot create the destination folders") from None
+        self._prepared.add(dst)
+
     def move_to_trash(self, path: str, trash_path: str) -> None:
         """Move *path* (never inside .trash) to *trash_path* (always inside it)."""
-        self._move_rel(_safe_rel(path), self._trash_rel(trash_path))
+        dst = self._trash_rel(trash_path)
+        ready = dst in self._prepared
+        self._prepared.discard(dst)
+        self._move_rel(_safe_rel(path), dst, parents_ready=ready)
 
     def restore_from_trash(self, trash_path: str, to_path: str) -> None:
         """Move *trash_path* back out to *to_path* (never inside .trash)."""
@@ -526,8 +570,8 @@ class WebDavFilesAdapter:
             import requests
 
             return requests.request(method, url, headers=headers, auth=(self._username, self._password), timeout=15, **kwargs)
-        except OSError:
-            raise AdapterError("share request failed") from None
+        except (OSError, UnicodeError):
+            raise TransportError("share request failed") from None
 
     def list_shares(self, path: str, *, subfiles: bool = False) -> list[dict]:
         """EVERY share on *path* (user 0, group 1, link 3, e-mail link 4,
@@ -566,9 +610,10 @@ class WebDavFilesAdapter:
 
     @staticmethod
     def _share_matches(row, base: str, subfiles: bool) -> bool:
-        if not isinstance(row, dict):
-            return False
-        shared = _nfc(str(row.get("path") or "")).rstrip("/")
+        # A row that cannot be read might be a share on this very object: stop, never skip it.
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str) or not row["path"]:
+            raise AdapterError("unreadable share listing")
+        shared = _nfc(row["path"]).rstrip("/")
         want = _nfc(base).rstrip("/")
         return shared == want or (subfiles and shared.startswith(want + "/"))
 
