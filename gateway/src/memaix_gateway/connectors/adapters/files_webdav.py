@@ -63,6 +63,8 @@ MAX_TREE_DEPTH = 64
 _SHARE_ID_RE = re.compile(r"\d{1,20}")
 SHARE_KINDS = {"0": "user", "1": "group", "3": "public", "4": "email"}  # anything else (federated, circle, ...) = "other"
 _MOVE_ATTEMPTS = 5
+_MSG_UNREADABLE_STORAGE = "unreadable storage response"
+_MSG_UNREADABLE_SHARES = "unreadable share listing"
 # (connect, read): moving a big folder can take far longer than the 15 s default.
 # MOVE only; every other request keeps the default.
 MOVE_TIMEOUT = (10, 120)
@@ -170,6 +172,18 @@ def _normalise_base(base_url: str) -> str:
         return base_url.rstrip("/") + "/"
     path = quote_from_bytes(unquote_to_bytes(m["path"] or "/"), safe="/:@!$&'()*+,;=~")  # RFC 3986 sub-delims stay as they are
     return m["head"] + path.rstrip("/") + "/"
+
+
+def _check_tree_limits(listed: int, depth: int, max_folders: int | None) -> None:
+    """The per-folder guards of iter_tree: the folder-count cap, then the depth cap."""
+    if max_folders is not None and listed > max_folders:
+        raise TreeTooLarge("too many folders")
+    if depth > MAX_TREE_DEPTH:
+        raise TreeTooLarge("folder tree too deep")
+
+
+def _tree_entry(path: str, is_dir: bool, size: int | None) -> dict:
+    return {"path": path, "type": "dir" if is_dir else "file", "size": None if is_dir else size}
 
 
 class WebDavFilesAdapter:
@@ -401,14 +415,14 @@ class WebDavFilesAdapter:
         try:
             root = ET.fromstring(resp.text)
         except ET.ParseError:
-            raise AdapterError("unreadable storage response") from None
+            raise AdapterError(_MSG_UNREADABLE_STORAGE) from None
         parsed: list[tuple[str, bool, int | None]] = []
         for response in root:
             if not response.tag.endswith("response"):
                 continue
             href_el = next((e for e in response.iter() if e.tag.endswith("href")), None)
             if href_el is None or not href_el.text:
-                raise AdapterError("unreadable storage response")
+                raise AdapterError(_MSG_UNREADABLE_STORAGE)
             is_dir = any(e.tag.endswith("collection") for e in response.iter())
             size_el = next((e for e in response.iter() if e.tag.endswith("getcontentlength")), None)
             size = int(size_el.text) if size_el is not None and size_el.text and size_el.text.isdigit() else None
@@ -421,7 +435,7 @@ class WebDavFilesAdapter:
         except NotFound:
             return None
         if not parsed:
-            raise AdapterError("unreadable storage response")
+            raise AdapterError(_MSG_UNREADABLE_STORAGE)
         _href, is_dir, size = parsed[0]
         return {"type": "dir" if is_dir else "file", "size": None if is_dir else size}
 
@@ -457,13 +471,10 @@ class WebDavFilesAdapter:
         while stack:
             rel, depth = stack.pop()
             listed += 1
-            if max_folders is not None and listed > max_folders:
-                raise TreeTooLarge("too many folders")
-            if depth > MAX_TREE_DEPTH:
-                raise TreeTooLarge("folder tree too deep")
+            _check_tree_limits(listed, depth, max_folders)
             for name, is_dir, size in self._children(quote(rel, safe="/")):
                 child = f"{rel}/{name}" if rel else name
-                yield {"path": child, "type": "dir" if is_dir else "file", "size": None if is_dir else size}
+                yield _tree_entry(child, is_dir, size)
                 if is_dir:
                     stack.append((child, depth + 1))
 
@@ -610,7 +621,7 @@ class WebDavFilesAdapter:
             ok = payload["meta"]["statuscode"] in (100, 200)
             rows = payload["data"]
         except (ValueError, KeyError, TypeError):
-            raise AdapterError("unreadable share listing") from None
+            raise AdapterError(_MSG_UNREADABLE_SHARES) from None
         if not ok or not isinstance(rows, list):
             raise AdapterError("share listing refused by storage")
         return [self._share_summary(r) for r in rows if self._share_matches(r, base, subfiles)]
@@ -619,7 +630,7 @@ class WebDavFilesAdapter:
     def _share_matches(row, base: str, subfiles: bool) -> bool:
         # A row that cannot be read might be a share on this very object: stop, never skip it.
         if not isinstance(row, dict) or not isinstance(row.get("path"), str) or not row["path"]:
-            raise AdapterError("unreadable share listing")
+            raise AdapterError(_MSG_UNREADABLE_SHARES)
         shared = _nfc(row["path"]).rstrip("/")
         want = _nfc(base).rstrip("/")
         return shared == want or (subfiles and shared.startswith(want + "/"))
@@ -628,7 +639,7 @@ class WebDavFilesAdapter:
     def _share_summary(row: dict) -> dict:
         sid = str(row.get("id", ""))
         if not _SHARE_ID_RE.fullmatch(sid):
-            raise AdapterError("unreadable share listing")
+            raise AdapterError(_MSG_UNREADABLE_SHARES)
         expiry = row.get("expiration")
         return {
             "id": sid, "expires": expiry[:10] if isinstance(expiry, str) and expiry else None,
