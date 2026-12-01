@@ -108,7 +108,7 @@ def _cfg_if_gate_on() -> dict | None:
     gate that is exactly true may change what an existing tool does."""
     try:
         cfg = file_store.current_cfg()
-    except Exception:  # noqa: BLE001 - broken YAML, wrong top-level type, unreadable file: all mean "not on"
+    except Exception:  # noqa: BLE001  # broken YAML, wrong top-level type, unreadable file: all mean "not on"
         _log.warning("file store: configuration unreadable, the routing gate is treated as off")
         return None
     gate = cfg.get(file_store.GATE_KEY)
@@ -150,7 +150,7 @@ def stat_tool(files_for: Callable[[str, str], Any] | None = None) -> Callable:
         acl.enforce(user, project, "collaborator")
         try:
             cfg = file_store.current_cfg()
-        except Exception:  # noqa: BLE001 - never leak a raw YAML error
+        except Exception:  # noqa: BLE001  # never leak a raw YAML error
             raise tool_error(FileStoreError("invalid_config")) from None
         return stat_file(acl, user, project, path, files=_backend_getter(project, user, {}, files_for), cfg=cfg)
 
