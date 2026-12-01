@@ -455,18 +455,15 @@ def test_ncstore_create_only_and_protected(vault):
     assert nc.files["decisions/d.md"] == b"v2"
 
 
-def test_ncstore_write_size_cap_and_etag_unsupported(vault):
+def test_ncstore_write_size_cap_and_bad_arguments(vault):
     nc = FakeNc()
     st = _nc(_acl(vault, **ACTIVE), nc)
     with pytest.raises(FileStoreError) as e:
         st.write_text("a.md", "x" * (fs.MAX_WRITE_BYTES + 1))
     assert e.value.code == "too_large"
     with pytest.raises(FileStoreError) as e:
-        st.write_text("a.md", "x", if_match="abc")
-    assert e.value.code == "unsupported"
-    with pytest.raises(FileStoreError) as e:
         st.write_text("a.md", "x", protected="yes")  # type: ignore[arg-type]
-    assert e.value.code == "invalid_path"
+    assert e.value.code == "invalid_argument"
     assert nc.calls == []
 
 

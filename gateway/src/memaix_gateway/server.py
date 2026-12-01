@@ -151,6 +151,7 @@ _search_store: "EmbeddingStore | None" = None  # type: ignore[name-defined]
 _search_embedder = None
 _search_embedder_loaded = False
 _notify_store: "NotifyStore | None" = None  # type: ignore[name-defined]
+_file_event_store: "FileEventStore | None" = None  # type: ignore[name-defined]
 _trash_store: "TrashStore | None" = None  # type: ignore[name-defined]
 _rules_store: "RulesStore | None" = None  # type: ignore[name-defined]
 _nudge_state: "NudgeState | None" = None  # type: ignore[name-defined]
@@ -345,6 +346,7 @@ def _audited(user: str, project: str, tool: str, fn, *args, idempotency_key: str
     try:
         result = fn(*args, **kwargs)
         _get_audit().log(user, project, tool, True)
+        _maybe_record_file_event(user, project, tool, args[3:], kwargs, result, True)
         _maybe_record_timeline(user, project, tool, args[3:], kwargs, result)
         _maybe_index_for_search(user, project, tool, args[3:], kwargs, result)
         _maybe_publish_internal_event(project, tool, args[3:], kwargs, result)
@@ -353,7 +355,47 @@ def _audited(user: str, project: str, tool: str, fn, *args, idempotency_key: str
         return result
     except Exception as exc:
         _get_audit().log(user, project, tool, False, str(exc))
+        _maybe_record_file_event(user, project, tool, args[3:], kwargs, None, False)
         raise
+
+
+def _get_file_events():
+    global _file_event_store
+    if _file_event_store is None:
+        from .file_events import FileEventStore
+        db_path = Path(os.environ.get("MEMAIX_FILE_EVENTS_DB", str(_data_dir() / "memaix-file-events.db")))
+        _file_event_store = FileEventStore.for_path(db_path)
+    return _file_event_store
+
+
+def _record_file_event(user: str, project: str, tool: str, fields: dict, ok: bool) -> None:
+    """Best-effort file event for a write to a project in nextcloud mode (gate exactly true AND the project active):
+    any other project writes no row and opens no database, so nothing changes for them. Never raises."""
+    try:
+        if t_files_routed.active_cfg(_get_acl(), project) is None:
+            return
+        from .file_events import FileEvent
+
+        _get_file_events().record(FileEvent(
+            project=project, user=user, tool=tool, op=fields["op"], path=fields.get("path") or "", ok=ok,
+            client_id=_caller_client_id(), bytes=fields.get("bytes"),
+        ))
+    except Exception:
+        logger.warning("file event recording failed for tool %r", tool)
+
+
+def _maybe_record_file_event(user: str, project: str, tool: str, tail: tuple, kwargs: dict, result, ok: bool) -> None:
+    from .file_events import FILE_EVENT_HANDLERS
+
+    handler = FILE_EVENT_HANDLERS.get(tool)
+    if handler is None:
+        return
+    try:
+        fields = handler(tail, kwargs, result, ok)
+    except Exception:
+        logger.warning("file event fields failed for tool %r", tool)
+        return
+    _record_file_event(user, project, tool, fields, ok)
 
 
 def _maybe_record_timeline(user: str, project: str, tool: str, tail: tuple, kwargs: dict, result) -> None:
@@ -401,6 +443,9 @@ def _index_backlog_add(acl, user, project, tail, kwargs, result):
 
 def _index_files_write(acl, user, project, tail, kwargs, result):
     path, content = tail[0], tail[1]
+    ref = t_files_routed.routed_nc_rel(acl, project, path)
+    if ref is not None:
+        return ("file", ref, ref, content)
     if vault_fs.is_reserved_rel(path):
         return None
     return ("file", path, path, content)
@@ -409,7 +454,11 @@ def _index_files_write(acl, user, project, tail, kwargs, result):
 def _index_nc_files_write(acl, user, project, tail, kwargs, result):
     # Distinct source_type from local files ("nc_file" vs "file") so a
     # search_all citation tells you unambiguously which backend it lives in.
+    # A project in nextcloud mode indexes as "file" under the cleaned path (design decision 2).
     path, content = tail[0], tail[1]
+    ref = t_files_routed.routed_nc_rel(acl, project, path)
+    if ref is not None:
+        return ("file", ref, ref, content)
     if _is_nc_trash_ref(path):
         return None  # .trash is never indexed
     return ("nc_file", path, path, content)
@@ -1972,15 +2021,22 @@ def files_read(project: str, path: str) -> str:
 
 
 @mcp.tool()
-def files_write(project: str, path: str, content: str, protected: bool = False) -> str:
+def files_write(
+    project: str, path: str, content: str, protected: bool = False, create_only: bool = False, if_match: str | None = None,
+) -> str:
     """Write a file to a project vault.
 
     backlog/, pm/, memory/ and shared/onboarding-interview.md need owner;
     collaborators use the backlog_*, pm_*, memory_* tools, which validate input.
     Overwriting an EXISTING file under decisions/ or agent/, or named *-approved*
     or *-draft-N*, needs protected=true; new files there are created without it.
+    create_only=true refuses to overwrite, and if_match (the ETag from files_stat or
+    files_list) refuses to overwrite a file that has changed since you read it; both only
+    for a project on the Nextcloud file store, where a write of unclear outcome is reported
+    as `uncertain` and never repeated: check the file before you write again.
     """
-    return _tool_call("files_write", project, t_files.write_file, path, content, protected)
+    fn = t_files_routed.dispatch(t_files_routed.legacy_write_file, t_files_routed.write_file, files_for=_nc_backend_for)
+    return _tool_call("files_write", project, fn, path, content, protected, create_only, if_match)
 
 
 @mcp.tool()
@@ -2619,19 +2675,24 @@ def nc_files_read(project: str, path: str) -> str:
 
 
 @mcp.tool()
-def nc_files_write(project: str, path: str, content: str, create_only: bool = False, protected: bool = False) -> str:
+def nc_files_write(
+    project: str, path: str, content: str, create_only: bool = False, protected: bool = False, if_match: str | None = None,
+) -> str:
     """Write a text file (md, txt, ...) to the project's linked Nextcloud files —
     indexed for search_all. Missing folders are created. create_only=true
     refuses to overwrite an existing file (use it for manuscript versions).
     Overwriting an EXISTING file under decisions/ or agent/, or named *-approved*
-    or *-draft-N*, needs protected=true; new files there are created without it."""
+    or *-draft-N*, needs protected=true; new files there are created without it.
+    if_match (the ETag from files_stat) refuses to overwrite a file that changed since you read it;
+    only for a project on the Nextcloud file store."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
+    fn = t_files_routed.dispatch(t_files_routed.legacy_nc_write_file, t_files_routed.nc_write_file)
     return _audited(
-        user, project, "nc_files_write", t_nc_files.nc_files_write, acl, user, project, path, content, create_only,
-        protected, _files=backend,
+        user, project, "nc_files_write", fn, acl, user, project, path, content, create_only, protected, if_match,
+        _files=backend,
     )
 
 
@@ -2648,9 +2709,10 @@ def nc_files_write_binary(
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
+    fn = t_files_routed.guarded(t_nc_files.nc_files_write_binary, t_files_routed.base64_size)
     return _audited(
-        user, project, "nc_files_write_binary", t_nc_files.nc_files_write_binary,
-        acl, user, project, path, content_base64, create_only, protected, _files=backend,
+        user, project, "nc_files_write_binary", fn, acl, user, project, path, content_base64, create_only, protected,
+        _files=backend,
     )
 
 
@@ -2825,8 +2887,9 @@ def nc_generate_report(
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
+    fn = t_files_routed.guarded(t_nc_docgen.nc_generate_report)
     return _audited(
-        user, project, "nc_generate_report", t_nc_docgen.nc_generate_report,
+        user, project, "nc_generate_report", fn,
         acl, user, project, path, kind, audience, scenario_id, period_start, period_end, protected,
         _files=backend, _pm=_get_pm(),
     )

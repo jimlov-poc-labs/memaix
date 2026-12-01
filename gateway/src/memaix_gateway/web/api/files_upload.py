@@ -41,6 +41,7 @@ from starlette.responses import JSONResponse
 from ...acl import AccessDenied, Acl, ServiceClient
 from ...connectors.adapters.files_webdav import AdapterError, FileExists
 from ...paths import validate_relative_path
+from ...tools.files_routed import nc_write_guard
 
 logger = logging.getLogger(__name__)
 
@@ -362,7 +363,9 @@ async def _store(request: Request, sc: ServiceClient, project: str, rel: str, ex
     await sem.acquire()
     try:
         try:
-            await run_in_threadpool(backend.put_stream, rel, spool, size)
+            # In nextcloud mode: router (state paths, frozen), policy hook and cache invalidation; otherwise a no-op.
+            with nc_write_guard(acl, sc.acts_as, project, rel, size=size):
+                await run_in_threadpool(backend.put_stream, rel, spool, size)
         except FileExists as exc:
             raise _Deny("exists", 409, f"refused to overwrite {rel}") from exc
         except ValueError as exc:
@@ -374,6 +377,7 @@ async def _store(request: Request, sc: ServiceClient, project: str, rel: str, ex
         sem.release()
         spool.close()
     _audit(sc.acts_as, project, True, f"uploaded {rel} ({size} bytes, sha256 {sha256[:12]})")
+    _server()._record_file_event(sc.acts_as, project, TOOL_NAME, {"op": "create", "path": rel, "bytes": size}, True)
     return JSONResponse(
         {"project": project, "path": rel, "size": size, "sha256": sha256},
         status_code=201,

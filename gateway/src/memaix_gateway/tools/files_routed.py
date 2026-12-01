@@ -16,17 +16,22 @@ file content); the client's own path is added for `unavailable` and `uncertain`.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from .. import file_store
+from .. import file_store_cache as cache_mod
 from ..file_store import FileStoreError, NcStore, VaultStore
 from ..vault_fs import VaultPathError
+from . import files as t_files
+from . import nc_files as t_nc
 
 _log = logging.getLogger(__name__)
 FilesFor = Callable[[], Any]
 Limiter = Callable[[str, str], None]
 _PATH_SHOWN = 200
+_ROLE = "collaborator"
 _WITH_PATH = frozenset({"unavailable", "uncertain"})
 
 
@@ -71,6 +76,100 @@ def stat_file(acl, user: str, project: str, path: str = "/", *, files: FilesFor,
     if st is None:
         return {"exists": False, "path": r.rel.strip("/")}
     return st.as_dict(r.rel.strip("/"))
+
+
+def _write(
+    acl, user: str, project: str, path: str, content: str, *, create_only: bool, protected: bool, if_match: str | None,
+    files: FilesFor, cfg: dict,
+) -> str:
+    """The routed text write: arguments are validated, the router picks the layer (a frozen project is refused
+    there), the store checks protection and size, runs the policy hook and writes once."""
+    try:
+        file_store.validate_write_args(create_only, protected, if_match)
+        store, r = _pick(acl, user, project, path, file_store.OP_WRITE, files, cfg)
+        store.write_text(r.rel, content, create_only=create_only, if_match=if_match, protected=protected)
+    except (FileStoreError, VaultPathError) as exc:
+        raise _as_tool_error(exc, path) from None
+    return f"ok: {path}"
+
+
+def write_file(
+    acl, user: str, project: str, path: str, content: str, protected: bool = False, create_only: bool = False,
+    if_match: str | None = None, *, files: FilesFor, cfg: dict, **_ignored,
+) -> str:
+    """files_write on a project in nextcloud mode."""
+    return _write(acl, user, project, path, content, create_only=create_only, protected=protected, if_match=if_match, files=files, cfg=cfg)
+
+
+def nc_write_file(
+    acl, user: str, project: str, path: str, content: str, create_only: bool = False, protected: bool = False,
+    if_match: str | None = None, *, files: FilesFor, cfg: dict, **_ignored,
+) -> str:
+    """nc_files_write on a project in nextcloud mode (same write, nc_*'s own argument order)."""
+    return _write(acl, user, project, path, content, create_only=create_only, protected=protected, if_match=if_match, files=files, cfg=cfg)
+
+
+_NEEDS_ROUTING = "create_only and if_match on files_write, and if_match on nc_files_write, need a project on the Nextcloud file store"
+
+
+def legacy_write_file(acl, user: str, project: str, path: str, content: str, protected: bool = False,
+                      create_only: bool = False, if_match: str | None = None):
+    """files_write for a project that is NOT in nextcloud mode: exactly the old call. The two new arguments have no
+    old behaviour to keep, so a non-default value is refused rather than silently ignored (fail closed)."""
+    if create_only is not False or if_match is not None:
+        raise ValueError(_NEEDS_ROUTING)
+    return t_files.write_file(acl, user, project, path, content, protected)
+
+
+def legacy_nc_write_file(acl, user: str, project: str, path: str, content: str, create_only: bool = False,
+                         protected: bool = False, if_match: str | None = None, *, _files):
+    """nc_files_write for a project that is NOT in nextcloud mode: exactly the old call; if_match is refused."""
+    if if_match is not None:
+        raise ValueError(_NEEDS_ROUTING)
+    return t_nc.nc_files_write(acl, user, project, path, content, create_only, protected, _files=_files)
+
+
+@contextmanager
+def nc_write_guard(acl, user: str, project: str, path: object, *, size: int | None = None) -> Iterator[None]:
+    """The router check, the policy hook and the cache invalidation for the Nextcloud writes that do not go
+    through a store (nc_files_write_binary, nc_generate_report, the web upload). Not in nextcloud mode: does nothing.
+    Otherwise, BEFORE the write: the router must give the path to Nextcloud (state paths, look-alikes, reserved
+    names and frozen projects are refused) and the hook must allow it. After the write, whatever happened (an
+    error or an unclear outcome included), the cache entry of the path and its folders is dropped."""
+    cfg = active_cfg(acl, project)
+    if cfg is None:
+        yield
+        return
+    try:
+        r = file_store.route(acl, project, path, op=file_store.OP_WRITE, memaix_cfg=cfg)
+        if r.layer != file_store.LAYER_NEXTCLOUD:
+            raise FileStoreError("wrong_layer")
+        file_store.check_policy(file_store.PolicyContext(project, user, file_store.OP_WRITE, r.rel, None, size, None, r.layer))
+    except (FileStoreError, VaultPathError) as exc:
+        raise _as_tool_error(exc, path) from None
+    try:
+        yield
+    finally:
+        cache_mod.DEFAULT_CACHE.invalidate(project, r.rel)
+
+
+def guarded(legacy: Callable, size_of: Callable[[tuple], int | None] | None = None) -> Callable:
+    """A Nextcloud write tool (path first) with the guard around it. With the gate off, or the project not in
+    nextcloud mode, the call is the legacy call, argument for argument."""
+
+    def call(acl, user: str, project: str, path, *tail, **kw):
+        acl.enforce(user, project, _ROLE)
+        size = size_of(tail) if size_of is not None else None
+        with nc_write_guard(acl, user, project, path, size=size):
+            return legacy(acl, user, project, path, *tail, **kw)
+
+    return call
+
+
+def base64_size(tail: tuple) -> int | None:
+    """Upper bound of the decoded size of the base64 argument (first of *tail*), None when it is not a string."""
+    data = tail[0] if tail else None
+    return len(data) * 3 // 4 if isinstance(data, str) else None
 
 
 def search_files(
@@ -119,21 +218,41 @@ def _cfg_if_gate_on() -> dict | None:
     return None
 
 
+def active_cfg(acl, project: str) -> dict | None:
+    """The config when the project is served by the Nextcloud file store (gate exactly true, project active), else
+    None (= the legacy path, untouched). Broken project markers fail closed with a fixed text."""
+    cfg = _cfg_if_gate_on()
+    if cfg is None:
+        return None
+    try:
+        mode = file_store.file_store_mode(acl, project, cfg)
+    except FileStoreError as exc:
+        raise tool_error(exc) from None
+    return cfg if mode == file_store.LAYER_NEXTCLOUD else None
+
+
+def routed_nc_rel(acl, project: str, path: object) -> str | None:
+    """The cleaned path when the project is in nextcloud mode AND the router gives *path* to Nextcloud, else None.
+    Any doubt (broken config, refused path) is None: the caller keeps its old behaviour."""
+    try:
+        cfg = active_cfg(acl, project)
+        if cfg is None:
+            return None
+        r = file_store.route(acl, project, path, op=file_store.OP_WRITE, memaix_cfg=cfg)
+    except Exception:
+        return None
+    return r.rel if r.layer == file_store.LAYER_NEXTCLOUD else None
+
+
 def dispatch(legacy: Callable, routed: Callable, *, files_for: Callable[[str, str], Any] | None = None,
              limiter: Limiter | None = None) -> Callable:
     """A tool function with the signature of *legacy* that serves projects in nextcloud mode
     through *routed* and everything else through *legacy*, unchanged."""
 
     def call(acl, user: str, project: str, *tail, **kw):
-        acl.enforce(user, project, "collaborator")
-        cfg = _cfg_if_gate_on()
+        acl.enforce(user, project, _ROLE)
+        cfg = active_cfg(acl, project)
         if cfg is None:
-            return legacy(acl, user, project, *tail, **kw)
-        try:
-            mode = file_store.file_store_mode(acl, project, cfg)  # broken project markers fail closed
-        except FileStoreError as exc:
-            raise tool_error(exc) from None
-        if mode != file_store.LAYER_NEXTCLOUD:
             return legacy(acl, user, project, *tail, **kw)
         files = _backend_getter(project, user, kw, files_for)
         extra = {"limiter": limiter} if limiter is not None else {}
@@ -147,7 +266,7 @@ def stat_tool(files_for: Callable[[str, str], Any] | None = None) -> Callable:
     gives every path to the vault. Config that cannot be read fails closed with a fixed text."""
 
     def call(acl, user: str, project: str, path: str = "/") -> dict:
-        acl.enforce(user, project, "collaborator")
+        acl.enforce(user, project, _ROLE)
         try:
             cfg = file_store.current_cfg()
         except Exception:  # noqa: BLE001  # never leak a raw YAML error

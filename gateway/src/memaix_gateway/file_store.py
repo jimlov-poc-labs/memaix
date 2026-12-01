@@ -51,7 +51,8 @@ MAX_READ_BYTES = 5 * 1024 * 1024
 
 READ_OPS = frozenset({"list", "stat", "read", "search"})
 ROOT_OPS = frozenset({"list", "stat", "search"})  # ops that may address the project root
-WRITE_OPS = frozenset({"write", "move", "delete", "restore"})
+OP_WRITE = "write"
+WRITE_OPS = frozenset({OP_WRITE, "move", "delete", "restore"})
 
 # Fixed texts only: never a path, URL, account name or file content.
 _MESSAGES = {
@@ -68,6 +69,12 @@ _MESSAGES = {
     "uncertain": "outcome unknown: check the file before retrying",
     "frozen": "this project's files are frozen for maintenance",
     "unsupported": "not supported by this file store",
+    "stale": "the file changed since you read it: read it again (files_stat) before writing",
+    "invalid_argument": (
+        "invalid argument: create_only and protected must be true or false, "
+        "if_match an ETag from files_stat or files_list (not combined with create_only)"
+    ),
+    "policy_denied": "the file policy refuses this write",
     "wrong_layer": "path belongs to the other file layer",
     "cross_store": "moved across stores is not supported",
     "search_too_large": "too_large: narrow the path",
@@ -310,6 +317,76 @@ class FileStore(Protocol):
     def search(self, query: str, rel: str = "") -> SearchResult: ...
 
 
+# --- Policy hook (design 10.4): runs on every write, after route and protection, before the write ----
+
+
+@dataclass(frozen=True)
+class PolicyContext:
+    project: str
+    user: str
+    op: str  # "write" (move/delete join in PR 5)
+    rel: str
+    to_rel: str | None
+    size: int | None  # UTF-8 bytes of what is written, None when not known beforehand
+    is_new: bool | None  # True when the write is create-only, None when not known (no extra request is made)
+    layer: str
+
+
+@dataclass(frozen=True)
+class PolicyVerdict:
+    action: str  # "allow" | "warn" | "deny"
+    message: str = ""
+
+
+PolicyHook = Callable[[PolicyContext], PolicyVerdict]
+_POLICY_HOOKS: list[PolicyHook] = []  # the standard list is empty: no-op
+_VERDICTS = frozenset({"allow", "warn", "deny"})
+_WARN_SHOWN = 200
+
+
+def register_policy_hook(hook: PolicyHook) -> None:
+    _POLICY_HOOKS.append(hook)
+
+
+def clear_policy_hooks() -> None:
+    _POLICY_HOOKS.clear()
+
+
+def _verdict_of(hook: PolicyHook, ctx: PolicyContext) -> PolicyVerdict:
+    """The hook's verdict; a hook that raises, or answers anything but a PolicyVerdict, denies (fail closed)."""
+    try:
+        verdict = hook(ctx)
+    except Exception:  # a broken policy must never let a write through
+        _log.warning("file store: a policy hook failed, the write is refused")
+        return PolicyVerdict("deny")
+    if not isinstance(verdict, PolicyVerdict) or verdict.action not in _VERDICTS:
+        _log.warning("file store: a policy hook gave an invalid verdict, the write is refused")
+        return PolicyVerdict("deny")
+    return verdict
+
+
+def check_policy(ctx: PolicyContext) -> None:
+    """Raise FileStoreError("policy_denied") when any hook denies. A warning is only logged: the tool's
+    return value is never changed by it. With no hook registered this does nothing."""
+    for hook in tuple(_POLICY_HOOKS):
+        verdict = _verdict_of(hook, ctx)
+        if verdict.action == "deny":
+            raise FileStoreError("policy_denied")
+        if verdict.action == "warn":
+            _log.warning("file store policy warning (%s): %r", ctx.op, str(verdict.message)[:_WARN_SHOWN])
+
+
+def validate_write_args(create_only: object, protected: object, if_match: object) -> None:
+    """Fail closed on a write argument that is not what it should be. An If-Match that is not a clean ETag is
+    refused here, never dropped: that would turn a guarded write into an unconditional overwrite."""
+    if not isinstance(create_only, bool) or not isinstance(protected, bool):
+        raise FileStoreError("invalid_argument")
+    if if_match is None:
+        return
+    if create_only or not isinstance(if_match, str) or if_match.strip() == "*" or dav.clean_etag(if_match) is None:
+        raise FileStoreError("invalid_argument")
+
+
 class _Base:
     layer = ""
 
@@ -329,6 +406,22 @@ class _Base:
 
     def _enforce(self) -> None:
         self._acl.enforce(self._user, self._project, "collaborator")
+
+    def _policy(self, rel: str, size: int | None, create_only: bool) -> None:
+        check_policy(PolicyContext(self._project, self._user, OP_WRITE, rel, None, size, True if create_only else None, self.layer))
+
+
+def _text_size(text: object) -> int:
+    """UTF-8 size of a text to write, checked BEFORE any backend call; anything but text, or too much, is refused."""
+    if not isinstance(text, str):
+        raise FileStoreError("invalid_argument")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise FileStoreError("not_text") from None
+    if size > MAX_WRITE_BYTES:
+        raise FileStoreError("too_large")
+    return size
 
 
 def _no_etag(if_match: str | None) -> None:
@@ -385,13 +478,14 @@ class VaultStore(_Base):
         self, rel: str, text: str, *, create_only: bool = False, if_match: str | None = None, protected: bool = False
     ) -> WriteResult:
         self._enforce()
+        validate_write_args(create_only, protected, if_match)
         _no_etag(if_match)
-        path = self._route(rel, "write")
-        if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_WRITE_BYTES:
-            raise FileStoreError("too_large")
+        path = self._route(rel, OP_WRITE)
+        size = _text_size(text)
+        self._policy(path, size, create_only)
 
         def recheck() -> None:  # inside the vault lock: a switch while we waited is seen here
-            self._route(rel, "write")
+            self._route(rel, OP_WRITE)
             if create_only and self.stat(rel) is not None:
                 raise FileStoreError("exists")
 
@@ -579,25 +673,36 @@ class NcStore(_Base):
         self, rel: str, text: str, *, create_only: bool = False, if_match: str | None = None, protected: bool = False
     ) -> WriteResult:
         self._enforce()
-        _no_etag(if_match)
-        path = self._route(rel, "write")
-        if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_WRITE_BYTES:
-            raise FileStoreError("too_large")
+        validate_write_args(create_only, protected, if_match)
+        path = self._route(rel, OP_WRITE)
+        size = _text_size(text)
         try:
             must_create = t_nc._must_create(path, create_only, protected)
         except ValueError:
             raise FileStoreError("invalid_path") from None
+        if must_create and if_match is not None:
+            raise FileStoreError("protected")  # overwriting a protected path needs protected=true
+        self._policy(path, size, must_create)
+        return self._put(path, text, must_create, create_only, if_match)
+
+    def _put(self, path: str, text: str, must_create: bool, create_only: bool, if_match: str | None) -> WriteResult:
+        """The one PUT. Never repeated here: an unclear outcome is 'uncertain'. The cache entry of the path and
+        its parents is dropped in every outcome, an uncertain one included."""
+        kwargs: dict = {}
+        if must_create:
+            kwargs["create_only"] = True
+        if if_match is not None:
+            kwargs["if_match"] = if_match
         try:
-            if must_create:
-                self._files.write_file(path, text, create_only=True)
-            else:
-                self._files.write_file(path, text)
+            self._files.write_file(path, text, **kwargs)
         except dav.FileExists:
             raise FileStoreError("exists" if create_only else "protected") from None
+        except dav.PreconditionFailed:
+            raise FileStoreError("stale") from None
         except Exception as exc:
             raise _map_dav_error(exc, write=True) from None
         finally:
-            self._cache.invalidate(self._project, path)  # also after an uncertain outcome
+            self._cache.invalidate(self._project, path)
         return WriteResult(path)
 
     def search(self, query: str, rel: str = "") -> SearchResult:
