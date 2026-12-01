@@ -96,7 +96,7 @@ Vad rollerna får göra (sammanfattning — enforce sker på varje verktygsanrop
 |---|---|
 | `reader` | Läsa: `*_list/read/search`, `pm_variance/utilization/report`, `timeline_list`, `outbox_list/get`. |
 | `collaborator` | Skriva innehåll: `backlog_add/score/comment`, `memory_write/append`, `task_add`, `email_create_draft`, `files_write`, `files_move`, `files_delete`, `trash_restore`, `whatif` … |
-| `owner` | Ändra planer/tillstånd: `backlog_set_status`, `resource_add`, `pm_allocate`, `plan_commit`, `email_send`, `deck_sync`, `notes_sync`, godkänna utkorgen. |
+| `owner` | Ändra planer/tillstånd: `backlog_set_status`, `resource_add`, `pm_allocate`, `plan_commit`, `email_send`, `trash_purge` (begära permanent radering; godkänns bara i webben), `deck_sync`, `notes_sync`, godkänna utkorgen. |
 
 **Minst privilegium:** en extern medarbetare bör ha exakt ett projekt. Verifiera isoleringen efter
 varje ACL-ändring (`make doctor` kontrollerar detta).
@@ -309,6 +309,9 @@ linje, slack och risker. `plan_commit` (owner) fryser baseline för senare `pm_v
 
 **"Flytta eller radera en fil."**
 `nc_files_move(project, "utkast/kap1.md", "granskat/kap1.md")` flyttar (och döper om). `nc_files_delete(project, "gammalt/rapport.md", reason="ersatt av ny version")` raderar inte på riktigt: filen ligger kvar i projektets soptunna i 14 dagar och alla delningar på den (publika länkar och delningar till användare/grupper) tas bort direkt och inga delningar återställs vid återställning. `trash_list(project)` visar soptunnan och `trash_restore(project, trash_id)` tar tillbaka filen. En hel mapp kräver att man anger `recursive=true` och exakt antal filer (`expected_count`), så att inget försvinner av misstag. Ägare återställer allt, medarbetare bara det de själva raderat.
+
+**"Rensa soptunnan för gott."**
+Först när en fil legat i soptunnan i 14 dagar kan projektets ägare be om att den tas bort permanent: `trash_purge(project, trash_id)` raderar ingenting själv utan lägger en förfrågan i utkorgen. Du godkänner den i webbens utkorg (`/app/outbox`); det går inte att godkänna via AI-klienten, och en förfrågan som ingen godkänner inom 24 timmar går ut. **Det är oåterkalleligt:** efter godkännandet går filen inte att få tillbaka med `trash_restore` eller tidslinjens ångra. (Nextclouds egen papperskorg kan i sin tur ha en kopia, beroende på Nextclouds inställning.) Vill ägaren i stället att poster som legat mer än 14 dagar + 24 timmar rensas automatiskt, sätts `trash_auto_purge: true` på projektet i `acl.yaml`; det är av som standard och sker utan frågan per post.
 
 **"Flytta eller radera en fil i valvet."**
 `files_move(project, "utkast/kap1.md", "granskat/kap1.md")` och `files_delete(project, "gammalt/rapport.md", reason="ersatt")` fungerar som Nextcloud-varianterna men på projektets lokala valv: filen hamnar i soptunnan i 14 dagar och kan återställas med `trash_restore` (`trash_list` visar både valvets och Nextclouds soptunna). Minne, backlog, PM och onboarding-prompten går inte att flytta eller radera så; de har egna verktyg. Att skriva över en befintlig fil under `decisions/` eller `agent/` (eller en fil som heter `*-approved*`/`*-draft-N*`) kräver `protected=true`; nya filer där skapas som vanligt.

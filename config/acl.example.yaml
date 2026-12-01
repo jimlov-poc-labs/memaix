@@ -55,6 +55,13 @@ projects:
     #     - "@trusted-client.example"    # not on this list, even in 'auto' mode
     #     - "specific@partner.example"
     #
+    # Soptunnan (FEATURE-NEXTCLOUD-BACKEND.md "Rensa soptunnan"): raderade filer ligger i 14 dagar och
+    # rensas sedan bara efter att en ägare godkänt det i webbens utkorg (trash_purge). Vill du i stället att
+    # poster som legat mer än 14 dagar + 24 timmar rensas AUTOMATISKT utan godkännande (max 50 per körning,
+    # varje timme, oåterkalleligt), är det ägarens förhandsbeslut och sätts här. AV om raden saknas.
+    # Måste vara en riktig YAML-boolean: "true", 1 eller något annat ger AV (och en varning i loggen vid start).
+    #   trash_auto_purge: true
+    #
     # Contacts (FEATURE-NEXTCLOUD-BACKEND.md) — enables contacts_search/contacts_get.
     # 'type' defaults to 'carddav' (the only adapter registered today).
     # contacts:

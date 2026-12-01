@@ -224,7 +224,7 @@ def register_defaults() -> None:
             key="files.manage", area="pm",  # grouped visually with project work
             title_key="cap.files.manage.title",
             summary_key="cap.files.manage.summary",
-            tools=("files_list", "files_read", "files_search", "files_write", "files_move", "files_delete", "trash_list", "trash_restore"),
+            tools=("files_list", "files_read", "files_search", "files_write", "files_move", "files_delete", "trash_list", "trash_restore", "trash_purge"),
             example_prompts_key="cap.files.manage.examples",
             needs_role="collaborator", needs_resource="vault",
             tags=("filer", "dokument", "files", "documents"),
@@ -236,7 +236,7 @@ def register_defaults() -> None:
             tools=(
                 "nc_files_list", "nc_files_read", "nc_files_write", "nc_files_write_binary",
                 "nc_files_read_binary", "nc_files_search", "nc_generate_report", "nc_share_link",
-                "nc_files_move", "nc_files_delete", "trash_list", "trash_restore",
+                "nc_files_move", "nc_files_delete", "trash_list", "trash_restore", "trash_purge",
             ),
             example_prompts_key="cap.files.nextcloud.examples",
             needs_role="collaborator", needs_resource="files",

@@ -84,6 +84,10 @@ class TransportError(AdapterError):
     request that ended like this may or may not have been carried out."""
 
 
+class Unreachable(TransportError):
+    """The connection to the storage never came through (nothing was sent, so nothing was carried out)."""
+
+
 class NotFound(AdapterError):
     """The source does not exist."""
 
@@ -92,12 +96,72 @@ class TargetExists(AdapterError):
     """The destination already exists (a MOVE never overwrites)."""
 
 
+class Redirected(AdapterError):
+    """The storage answered a request with a redirect (never followed for a DELETE): nothing was done."""
+
+
 class TreeTooLarge(AdapterError):
     """A folder holds more entries than MAX_TREE_ENTRIES (or is too deep)."""
 
 
 class ReservedPath(ValueError):
     """The path addresses the reserved .trash area."""
+
+
+# Error types that show a request had already gone out (or an answer had started) when the connection failed.
+_SENT_NAMES = frozenset({
+    "ProtocolError", "RemoteDisconnected", "ReadTimeout", "ReadTimeoutError", "ConnectionResetError", "ConnectionAbortedError",
+    "BrokenPipeError", "ChunkedEncodingError", "IncompleteRead", "ResponseError", "TimeoutError",
+})
+_CHAIN_DEPTH = 8
+
+
+def _linked_errors(exc: BaseException):
+    """The errors an error wraps: its arguments, its `reason` (urllib3's MaxRetryError), its cause and its context."""
+    yield from (a for a in exc.args if isinstance(a, BaseException))
+    for link in (getattr(exc, "reason", None), exc.__cause__, exc.__context__):
+        if isinstance(link, BaseException):
+            yield link
+
+
+def _chain_has(exc: BaseException, test) -> bool:
+    """True when the error, or one it wraps, satisfies `test`."""
+    todo, seen = [exc], 0
+    while todo and seen < _CHAIN_DEPTH * 4:
+        current = todo.pop()
+        seen += 1
+        if test(current):
+            return True
+        todo.extend(_linked_errors(current))
+    return False
+
+
+def _shows_sent(exc: BaseException) -> bool:
+    """True when the error, or one it wraps, says the request may have been sent."""
+    return _chain_has(exc, lambda err: type(err).__name__ in _SENT_NAMES)
+
+
+def _shows_never_connected(exc: BaseException) -> bool:
+    """True when urllib3 itself says no connection came up: a refused connection, an unresolvable
+    host or a connect timeout (NewConnectionError and its NameResolutionError, ConnectTimeoutError)."""
+    from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+
+    return _chain_has(exc, lambda err: isinstance(err, (NewConnectionError, ConnectTimeoutError)))
+
+
+def never_sent(exc: BaseException) -> bool:
+    """True ONLY when the failure positively happened while connecting, before any request left: a connect
+    timeout, a refused connection, or a requests ConnectionError whose urllib3 cause is NewConnectionError /
+    ConnectTimeoutError (and shows no request in flight). Everything else (a read timeout, a TLS error that may
+    come after the request went out, a proxy error, a reset, a plain ConnectionError without that cause) may have
+    been carried out by the server and is NOT never_sent: the safe direction is "it may have happened"."""
+    import requests
+
+    if isinstance(exc, (requests.ConnectTimeout, ConnectionRefusedError)):
+        return True
+    if isinstance(exc, requests.ConnectionError):
+        return _shows_never_connected(exc) and not _shows_sent(exc)
+    return False
 
 
 def is_trash_name(component: str) -> bool:
@@ -114,6 +178,10 @@ PUT_STREAM_TIMEOUT = (10, 120)
 
 
 MAX_PATH_CHARS = 1024
+# The only path purge_trash deletes: ".trash/<UTC stamp>-<16 hex>" (the entry folder the server built in
+# nc_files_delete). [0-9], not \d: unicode digits must not match.
+# \d with re.ASCII is [0-9]: unicode digits must not match.
+_PURGE_PATH_RE = re.compile(r"\.trash/\d{8}T\d{6}Z-[0-9a-f]{16}", re.ASCII)
 
 
 def _safe_rel(path: str, *, allow_root: bool = False, allow_trash: bool = False) -> str:
@@ -387,9 +455,9 @@ class WebDavFilesAdapter:
 
     # ------------------------------------------------------------------
     # Move / trash / shares (FEATURE-NEXTCLOUD-BACKEND.md "Flytt, radering och
-    # soptunna"). Deliberately NO delete method: nothing here can destroy data.
-    # A MOVE always carries "Overwrite: F", so an existing destination makes the
-    # server refuse (412) instead of replacing it.
+    # soptunna"). The only method here that destroys data is purge_trash (phase 3, below),
+    # which accepts exactly one path form. A MOVE always carries "Overwrite: F", so an
+    # existing destination makes the server refuse (412) instead of replacing it.
     # ------------------------------------------------------------------
 
     def _dav(self, method: str, rel: str, **kwargs):
@@ -397,7 +465,9 @@ class WebDavFilesAdapter:
         requests exception text carries the full server URL)."""
         try:
             return self._request(method, rel, **kwargs)
-        except (OSError, UnicodeError):  # UnicodeError: a URL or header requests cannot encode
+        except (OSError, UnicodeError) as exc:  # UnicodeError: a URL or header requests cannot encode
+            if never_sent(exc):
+                raise Unreachable("storage unreachable") from None
             raise TransportError("storage request failed") from None
 
     def _propfind(self, rel: str, depth: str) -> list[tuple[str, bool, int | None]]:
@@ -580,6 +650,33 @@ class WebDavFilesAdapter:
     def stat_trash(self, trash_path: str) -> dict | None:
         return self._stat_rel(self._trash_rel(trash_path))
 
+    def purge_trash(self, trash_path: str) -> bool:
+        """Delete one trash entry for good (WebDAV DELETE): ``.trash/<UTC YYYYMMDDTHHMMSSZ>-<16 hex>``,
+        exactly that and nothing else (not ``.trash``, not a parent, not a path below the entry, no other
+        case, no ``..``, no ``//``, no unicode digits). The caller (tools/trash_purge.py) has already
+        checked the record, the 14 days and the human approval. Returns True when the entry was deleted,
+        False when it was already gone (404). Nextcloud's own recycle bin (files_trashbin) may keep a
+        copy of what a DELETE removes, depending on Nextcloud's settings; the gateway does not control that.
+        Errors are fixed text, and a gateway/proxy timeout is a TransportError: the outcome is uncertain."""
+        if not isinstance(trash_path, str) or not _PURGE_PATH_RE.fullmatch(trash_path):
+            raise ValueError("invalid trash path")
+        rel = _safe_rel(trash_path, allow_trash=True)  # the same validation as every path; the pattern above is the real gate
+        if rel != trash_path:
+            raise ValueError("invalid trash path")
+        # allow_redirects=False: a 301/307/308 must never make requests send this DELETE to another URL.
+        code = self._dav("DELETE", rel, timeout=MOVE_TIMEOUT, allow_redirects=False).status_code
+        if code in (200, 202, 204):
+            return True
+        if code == 404:
+            return False
+        if 300 <= code < 400:
+            raise Redirected("cannot delete: the storage redirected the request")  # a redirect is an answer: nothing was deleted
+        if code in (408, 502, 503, 504) or code >= 520:
+            raise TransportError(f"storage returned HTTP {code}")  # may have been carried out: uncertain
+        if code == 423:
+            raise AdapterError("cannot delete: the entry is locked, try again")
+        raise AdapterError(f"storage returned HTTP {code}")
+
     def _ocs_request(self, method: str, url: str, **kwargs):
         headers = {"OCS-APIRequest": "true", "Accept": "application/json"}
         try:
@@ -647,8 +744,8 @@ class WebDavFilesAdapter:
         }
 
     def delete_share(self, share_id: str) -> None:
-        """Revoke one share (OCS). This is the only HTTP DELETE the adapter
-        sends, and it targets the OCS shares API, never a file. An already
+        """Revoke one share (OCS). This is the only HTTP DELETE that targets the OCS
+        shares API, never a file (the one WebDAV DELETE is purge_trash). An already
         revoked share (404) counts as done."""
         sid = str(share_id)
         if not _SHARE_ID_RE.fullmatch(sid):

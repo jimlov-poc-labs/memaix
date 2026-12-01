@@ -224,7 +224,7 @@ roll för minne/backlog/PM (`memory/`, `backlog/`, `pm/`, onboarding), som forts
 ### Flytt, radering och soptunna (fas 1)
 
 Bakgrund: klienter ska kunna flytta och "radera" filer i Nextcloud utan att något kan gå förlorat. Fas 1
-gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, ingen spegling, ingen automatisk rensning).
+gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; purge och den valfria automatiska rensningen kom i fas 3, nedan; ingen spegling).
 
 - **`nc_files_move(project, from_path, to_path, overwrite=false, check_references=false, protected=false)`**
   (collaborator). Nekar om målet finns; med `overwrite=true` flyttas det gamla målet *först* till soptunnan
@@ -259,8 +259,8 @@ gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, i
   skett, "not found" om källan försvunnit (t.ex. en kapplöpande radering), och ett fast fel som säger att läget är
   osäkert om det inte går att avgöra. Utan (2) skulle en raderad fil förbli läsbar för mottagarna; `shares_revoked`
   räknar per typ (`public`, `email`, `user`, `group`, `other`) plus `count` och `expires`. Delningar av
-  *föräldramappen* (t.ex. projektets huvudmapp) berörs inte, och `trash_restore` återskapar inga delningar. Adaptern har ingen `DELETE` mot WebDAV; den enda HTTP DELETE som skickas är OCS-återkallelsen
-  av en delning.
+  *föräldramappen* (t.ex. projektets huvudmapp) berörs inte, och `trash_restore` återskapar inga delningar. Adaptern har en enda WebDAV-`DELETE`, `purge_trash` (fas 3, se "Rensa soptunnan"), som bara accepterar `.trash/<stämpel>-<id>`;
+  utöver den är den enda HTTP DELETE som skickas OCS-återkallelsen av en delning.
 - **`trash_list(project, limit=100, offset=0)`** (collaborator): projektets aktiva poster (trash_id, store
   (`nextcloud` eller `vault`, fas 2),
   original_path, kind, file_count, deleted_by, client_id, deleted_at, reason, purge_after, shares_revoked, status).
@@ -281,7 +281,7 @@ gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, i
 - **`.trash/` är reserverat:** en sökvägskomponent som är exakt det normaliserade namnet `.trash`, på VILKET djup som helst, nekas (skiftläge, unicode-former, nollbredd,
   efterföljande punkt/blank, backslash, `..`, `//`) i *adaptern* (`_safe_rel`), så läsning, skrivning, sök, delning,
   uppladdning, rapportgenerering, flytt och radering alla stoppas av samma kod. Rotlistan och sök-/walk-vandringen
-  döljer mappen och sökindexet indexerar den aldrig. Bara `trash_restore` (via adapterns privata trash-metoder) når den.
+  döljer mappen och sökindexet indexerar den aldrig. Bara `trash_restore` och `trash_purge` (via adapterns privata trash-metoder `restore_from_trash`, `stat_trash`, `purge_trash`) når den.
 - **Skyddade sökvägar (en regel Mal antog utifrån specens punkt 4 och 7):** första komponenten `decisions` eller
   `agent`, eller ett filnamn (valfri komponent) som matchar `-approved` eller `-draft-<siffra>`, kräver
   `protected=true`. Gäller både flytt och radering, både källa och mål, och vid mapp-radering även filer inuti.
@@ -302,11 +302,11 @@ gäller bara Nextcloud-lagret (valvsverktygen kom i fas 2, nedan; ingen purge, i
   - `.Trash`, `.TRASH` och andra skrivningar av `.trash` nekas som reserverat namn (skiftlägesokänsligt, på alla djup). Delningar av föräldramappen berörs inte.
   - Procent-kodade varianter som `%2etrash` behandlas som literalt namn och blir en vanlig mapp (de nekas inte, men når aldrig `.trash`).
   - Omförsöket vid 423 Locked är bara testat mot fejken; Nextcloud gav inget 423 i parallella prov.
-  - Claim-tiden för en återställning lagras i kolumnen `claim_at`; `restored_at` är bara den verkliga återställningstiden. Kolumnen finns i det nya schemat (fas 1 är osläppt, ingen migrering): en äldre `trash.db` från ett tidigare bygge måste tas bort.
+  - Claim-tiden för en återställning lagras i kolumnen `claim_at`; `restored_at` är bara den verkliga återställningstiden. Fas 3 lade till kolumnerna `purged_at` och `purged_by`; en befintlig `trash.db` (fas 1/2) migreras automatiskt och idempotent vid start (`ALTER TABLE ... ADD COLUMN`, raderna orörda), ingen databas behöver tas bort.
   - Efter en flytt av en mapp indexeras högst 200 filer om (`REINDEX_MOVE_MAX`); övriga tas bort ur indexet utan att läsas om och loggas.
   - Kostnadstak: referenssökning och mappträd-räkning har små tak (se ovan); ingen ny kvotinfrastruktur.
-- **Ej gjort (fas 3+):** riktig rensning efter `purge_after`, spegling/`sync_mode`,
-  automatisk rensning, återindexering av återställda filer (kör `search_reindex`-flödet eller skriv filen igen).
+- **Ej gjort:** spegling/`sync_mode`,
+  återindexering av återställda filer (kör `search_reindex`-flödet eller skriv filen igen).
 
 ### Skrivning över skyddade filer (fas 2, del A)
 
@@ -354,9 +354,9 @@ Samma semantik som fas 1, för det lokala valvet. Implementation: `tools/vault_t
 - **Ordning (som fas 1):** validera, skapa `.trash/<stämpel>-<id>/` (ny mapp, får inte finnas), skriv posten som `pending`,
   flytta, verifiera, gör posten `active`. Misslyckas aktiveringen flyttas objektet tillbaka. En krasch mellan flytt och
   post lämnar en `pending`-post (syns som `pending_stale` efter 5 minuter, kan återställas). Inget anrop till
-  `unlink`/`rmtree` finns i modulen. Den enda borttagningen är `os.rmdir` av EN tom mapp i taget (djupast först, via
+  `unlink`/`rmtree` finns i modulen (riktig radering ligger bara i `tools/vault_purge.py`, fas 3). Den enda borttagningen är `os.rmdir` av EN tom mapp i taget (djupast först, via
   katalogbeskrivare, aldrig rekursivt) som ett nekat `files_delete` just skapat under `.trash`; en mapp som inte är tom
-  lämnas. Tomma `.trash`-mappar efter en återställning blir kvar (fas 3 städar).
+  lämnas. Tomma `.trash`-mappar efter en återställning blir kvar (fas 3 städar dem inte heller; det är ogjort).
 - **Race och lås:** ett lås per valv (`vault_fs.vault_lock`) tas av `files_move`, `files_delete`, `trash_restore` och
   `files_write`. Det gäller bara inom en process; gatewayn kör EN process (`uvicorn.run` utan `workers`) och FastMCP kör
   synkrona verktyg direkt på händelseloopen, så verktygsanrop körs i praktiken efter varandra; trådar finns bara för
@@ -385,9 +385,88 @@ Samma semantik som fas 1, för det lokala valvet. Implementation: `tools/vault_t
 - **Tidslinje och sök:** `files_move`/`files_delete` loggas; ångra = flytta tillbaka respektive `trash_restore`
   (samma spärrar, samma roller). Sökindexet (`file`) följer med flytt och radering för det som redan var indexerat;
   `.trash` indexeras aldrig. Återställda filer indexeras inte om.
-- **Ej gjort:** rensning efter `purge_after`, automatisk rensning, `sync_mode`, spegling; versionshantering.
+- **Ej gjort:** `sync_mode`, spegling; versionshantering. (Rensning och automatisk rensning: se fas 3 nedan.)
   `single_file_store`-projekt får använda `files_move`/`files_delete` utan `_guard_single_store`: de skapar inget nytt
   innehåll utan flyttar bara filer som redan ligger i valvet (beslut: lämnat så).
+
+### Rensa soptunnan (purge) (fas 3)
+
+Det enda som någonsin raderar på riktigt, och därför byggt i två halvor som aldrig möts i ett anrop. Implementation:
+`tools/trash_purge.py` (begäran, utförande, auto-purge), `tools/vault_purge.py` (valvet), `WebDavFilesAdapter.purge_trash`
+(Nextcloud), `TrashStore` (poster, claim). **Oåterkalleligt:** efter en purge finns objektet inte kvar i Memaix och går inte
+att återställa; purge loggas i audit men registreras aldrig i tidslinjen och kan inte ångras med `timeline_undo`.
+
+- **`trash_purge(project, trash_id)`** (MCP, ägare; admin räknas som ägare): *raderar inte*. Den validerar och lägger en
+  åtgärd i utkorgen (`tool="trash_purge"`, `args={"trash_id": ...}`, giltig i 24 timmar) och svarar
+  `{pending: true, action_id, preview}`. Valideringen: posten finns för DET projektet (en annan projekts id svarar exakt som
+  ett okänt), status `active`, `pending_stale` (väntande i över 5 min) eller `purge_incomplete`, och serverns UTC-klocka är
+  minst 14 dagar efter `deleted_at` (`PURGE_MIN_DAYS = 14`, en konstant som varken går att konfigurera eller skickas från
+  en klient; tidigast gäller det senare av lagrade `purge_after` och `deleted_at + 14 dagar`, så en ändrad rad kan inte
+  förkorta väntan). För tidigt svarar ett fast fel med tidigaste tidpunkt. Finns redan en väntande åtgärd för samma
+  `trash_id` returneras den (idempotent). Förhandsvisningen (`preview`) har `original_path`, `kind`, `file_count`, `store`,
+  `deleted_by`, `deleted_at`, `purge_after` och varningen "Detta tar bort objektet permanent", aldrig filinnehåll.
+- **Godkännande: bara en människa i webbgränssnittets utkorg** (eller anslagstavlans utkorg: båda kräver den signerade
+  session-cookien, aldrig en MCP-token). `outbox_approve` över MCP och elicitation nekas för `trash_purge` på samma sätt
+  som för utgående mejl (`_WEB_ONLY_TOOLS` i `server.py`): åtgärden ligger kvar. Rollen som får godkänna är ägare
+  (`outbox/policy.py`, `APPROVAL_ROLE`); en läsare eller medarbetare ser den inte ens i listan. Modellen som bad om purge
+  kan alltså inte godkänna den själv; däremot får samma person (ägaren) begära via en AI-klient och godkänna i webben,
+  det är flödet. Avvisa fungerar som för andra åtgärder. En åtgärd som ingen godkänt inom 24 timmar är död: utföraren
+  nekar en utgången (eller saknad/trasig) `expires_at`, och inget raderas.
+- **Utförande** (`outbox/execute.py` -> `purge_trash_entry`): allt valideras OM vid godkännandet (godkännaren är ägare enligt
+  `decided_by`, åtgärden ung nog, posten finns för projektet och har rätt status, klockan är 14 dagar, och `trash_path` har
+  exakt formen `.trash/<UTC ÅÅÅÅMMDDTHHMMSSZ>-<16 hex>/<ursprunglig sökväg>` där id:t är postens och resten är `original_path`
+  och stämpeln ett riktigt datum; annars "the trash record is inconsistent" och inget raderas). Därefter claim: `active`/
+  `pending_stale`/`purge_incomplete` -> `purging` (atomiskt i SQL, klocktesten ingår i claimen, `claim_at` stämplas).
+  `trash_restore` nekas för `purging`, `purged` och `purge_incomplete`. Sedan raderas ENBART mappen `.trash/<stämpel>-<id>`
+  (inte `.trash`, inte föräldrar):
+  - **Valvet** (`tools/vault_purge.py`, den enda modulen i *valvskoden* (`tools/`, `vault_fs` och `web/api/files*`) med `unlink`/`rmdir`; ett test bevisar det. Det gäller inte hela `src`: `access_admin.py` tar bort ett nyskapat valv med `rmtree` om projektskapandet misslyckas (ett test låser att det bara kan träffa det nya valvet), och temp- och hemlighetsfiler tas bort på andra ställen): katalogbeskrivare med
+    `O_NOFOLLOW|O_DIRECTORY`, `unlink`/`rmdir` med `dir_fd`, aldrig en sökväg. En symlänk inuti tas bort själv, aldrig dess
+    mål (utanför valvet, state, `.trash`). Är `.trash` eller `.trash/<unik>` en symlänk eller inte en katalog nekas allt.
+    Ett första pass räknar utan att röra något: över taken (10 000 poster, 64 nivåer) svarar `too_large` och inget är raderat;
+    taken gäller även under raderingen. Första oväntade post (fifo, enhet) stoppar. Valvlåset hålls under hela purgen.
+  - **Nextcloud**: `WebDavFilesAdapter.purge_trash(".trash/<stämpel>-<id>")`, en WebDAV `DELETE`, exakt den formen (skiftläge,
+    unicode, `..`, `//`, nästlad `.trash`, tom sökväg och bara `.trash` nekas innan något skickas). Adaptern har ingen annan
+    DELETE än OCS-återkallelsen. **Nextclouds egen papperskorg** (`files_trashbin`) kan behålla en kopia av det en DELETE tar
+    bort, beroende på Nextclouds inställning; det styr inte gatewayn, så rensa den i Nextcloud om kopian inte ska finnas kvar.
+  - **Slutstatus:** lyckad radering ger `purged` med `purged_at`/`purged_by` (godkännaren; `system:auto-purge` vid auto-purge);
+    raden BEHÅLLS (spårbarhet). Misslyckas den utan att något raderats: tillbaka till föregående status (`active`, eller
+    `pending` om den var det). Misslyckas den halvvägs, eller är utfallet osäkert (timeout mot Nextcloud, ett avvisat
+    mappanrop som kan ha varit delvis): `purge_incomplete`. Det syns i `trash_list` för ägaren, kan inte återställas (innehållet
+    kan vara ofullständigt) och kan purgas igen med en ny begäran. En `purging` äldre än 5 minuter (processen dog) visas och
+    behandlas som `purge_incomplete`. Efter ett fel läser Nextcloud-vägen om objektet finns kvar (`stat_trash`): är det
+    borta räknas purgen som klar, men bara om en purge av oss redan hade börjat (föregående status `purging` eller
+    `purge_incomplete`). **"Redan borta" är sanning bara då:** en post som var `active` eller `pending` och vars objekt saknas
+    (ändrat lager, sökväg, konto eller bas-URL, eller en flytt som aldrig kom fram) blir aldrig `purged`: felet "the object is not
+    where the record says it is; nothing was deleted" och posten är kvar som den var. Ett försök där anslutningen aldrig kom fram
+    (`storage unreachable`, inget kan ha skickats) lämnar posten som den var; ett uteblivet svar efter sändning (läs-timeout,
+    avbruten anslutning, 5xx på en mapp) ger `purge_incomplete`. En gammal `purging`-claim som misslyckas utan att något raderats
+    blir `purge_incomplete` (aldrig kvar som `purging` utan claim-tid). Ogiltiga datum i en post ger den fasta texten "the trash
+    record is inconsistent", aldrig databasvärdet. Ett godkänt förslag lever dessutom högst 24 timmar från `created_at`, oavsett
+    lagrad `expires_at` (saknad eller trasig `created_at` nekas). Förhandsvisningen ersätter bidi-kontrolltecken i sökvägen med `<U+XXXX>`.
+  - **Felsträngar** och audit innehåller aldrig sökvägar, anledningar, innehåll eller URL:er (fasta texter; detaljerna går till gatewayns logg).
+- **`trash_list`** visar nu `purge_eligible` (sant när 14 dagar gått) och `purge_after`; ägaren ser också `purge_incomplete`
+  och med `include_purged=true` de rensade posterna (`purged_at`, `purged_by`). Andra som ber om `include_purged` nekas.
+- **Klockan:** serverns UTC-klocka (`datetime.now(timezone.utc)`) i `trash_store`/`trash_purge`; ingen klientparameter
+  når den. Testerna injicerar klockan (aldrig `sleep`).
+- **Schema och migrering:** kolumnerna `purged_at` och `purged_by` finns i `CREATE TABLE` för nya databaser och läggs till i en
+  befintlig `memaix-trash.db` av `TrashStore._migrate` (`PRAGMA table_info` + `ALTER TABLE ... ADD COLUMN`, idempotent,
+  tål ett samtida försök, tappar inga poster). `status` har ingen CHECK, så inga tabellombyggen behövs.
+- **Automatisk rensning (valfri, AV som standard):** `trash_auto_purge: true` i projektets acl.yaml-post (en riktig YAML-boolean:
+  `"true"`, `1` eller annat betyder AV, med en varning i loggen vid start). En bakgrundsloop (`_BACKGROUND_LOOPS`, sektionen `trash`,
+  är installerad som standard men gör ingenting för ett projekt utan flaggan; stäng av hela loopen med `memaix.trash.auto_purge_enabled: false`)
+  körs var 60:e minut och rensar poster med `now >= purge_after + 24 h` (och minst 14 dagar + 24 h efter `deleted_at`),
+  status `active` eller `pending_stale`, högst 50 poster per körning (totalt), genom exakt samma `purge_trash_entry` och
+  omvalidering, med `purged_by="system:auto-purge"` och en audit-rad per post. Loopen kastar aldrig: en post som fallerar loggas
+  och nästa tas. **Ingen utkorg och ingen mänsklig bekräftelse per post**: ägarens förhandsbeslut är flaggan, så sätt den bara
+  om ägaren vill att soptunnan tömmer sig själv. Inget mer än flaggan går att styra (marginalen och taket är konstanter).
+  Den försöker också igen på `purge_incomplete`-poster (samma validering, marginal och tak). **Felgräns och backoff:** ett projekts körning
+  avbryts efter 5 misslyckade poster, eller direkt vid första `storage unreachable` (en rad i loggen; ingen backoff, lagringen var felet, inte posterna).
+  En post som fallerat noteras i ett minne i processen (id -> tidigast nästa försök, 6 timmar) och hoppas över under tiden; poster som aldrig
+  fallerat tas före poster vars backoff gått ut, så en trasig post äter inte taket 50 och fyller inte audit med 50 rader i timmen. Minnet
+  är begränsat (2000 poster) och försvinner vid omstart. Nextclouds papperskorg kan behålla kopior av det som raderas (se ovan).
+- **Rate limit, roller, audit:** som övriga verktyg (`_rl`, `_audited`). Begäran loggas som `trash_purge`, utförandet som
+  `outbox_execute:trash_purge` (ok, felsträng utan innehåll).
+- **Ej gjort:** städning av tomma `.trash`-mappar efter en återställning; `purged`-rader rensas aldrig ur databasen.
 
 **Förtydliganden efter granskning (PR #269):**
 

@@ -46,6 +46,7 @@ from .tools import nc_trash as t_nc_trash
 from .tools import onboarding as t_onboarding
 from .tools import pm as t_pm
 from .tools import pm_engine as t_pm_engine
+from .tools import trash_purge as t_trash_purge
 from .tools import vault_trash as t_vault_trash
 from .tools import whoami as t_whoami
 from .tools.calendar import (
@@ -1220,17 +1221,18 @@ def _reject_action(user: str, action_id: str, reason: str = "") -> dict:
 async def _maybe_elicit_approval(ctx: Context | None, user: str, result):
     """If enabled and the client supports it, let the caller approve a freshly
     queued action in the same call (outbox/elicit.py). Never for queued mail
-    (_MAIL_SEND_TOOLS): those stay pending for approval in the web UI."""
+    (_MAIL_SEND_TOOLS) and never for a trash purge (trash_purge): those stay pending
+    for approval in the web UI (_WEB_ONLY_TOOLS)."""
     from .outbox.elicit import resolve_via_elicitation
 
     enabled = bool(((config.load().get("memaix", {}) or {}).get("outbox", {}) or {}).get("elicit_approval", False))
 
     def _get_non_mail_action(aid: str) -> dict | None:
-        # Mail is never approved through elicitation (fail closed, regardless of
+        # Mail and trash_purge are never approved through elicitation (fail closed, regardless of
         # elicit_approval or the client's answer): hiding it from the resolver
         # means no dialog is shown and the action stays pending for the web UI.
         action = _get_outbox().get(aid)
-        return None if action is None or action.get("tool") in _MAIL_SEND_TOOLS else action
+        return None if action is None or action.get("tool") in _WEB_ONLY_TOOLS else action
 
     return await resolve_via_elicitation(
         ctx, result, enabled=enabled,
@@ -1245,13 +1247,24 @@ async def _maybe_elicit_approval(ctx: Context | None, user: str, result):
 # without a send unlock. Approval is human-only: the web UI/board API with a
 # session cookie (can_approve). Elicitation is closed for mail too.
 _MAIL_SEND_TOOLS = frozenset({"email_send", "email_forward", "email_reply"})
+# trash_purge (really deleting a trashed object, FEATURE-NEXTCLOUD-BACKEND.md) is held to the same rule: the
+# model that asked for the purge must not be able to approve it, over MCP or by elicitation. Only an owner in
+# the web UI (session cookie: web/api/outbox.py, board/routes.py) approves it.
+_WEB_ONLY_TOOLS = _MAIL_SEND_TOOLS | {t_trash_purge.TOOL}
+_WEB_ONLY_REASON = {
+    t_trash_purge.TOOL: (
+        "approval_web_only: permanent radering ur soptunnan kan inte godkännas via MCP — "
+        "godkänn åtgärden i webbgränssnittet (utkorgen)"
+    ),
+}
 
 
 def _refuse_mcp_mail_approval(user: str, action: dict) -> None:
-    """Fail closed: raise (audited) for a queued mail action. One check for
+    """Fail closed: raise (audited) for a queued mail or trash-purge action. One check for
     every MCP approval path; the action stays pending."""
-    if action.get("tool") in _MAIL_SEND_TOOLS:
-        reason = (
+    tool = action.get("tool")
+    if tool in _WEB_ONLY_TOOLS:
+        reason = _WEB_ONLY_REASON.get(tool) or (
             "approval_web_only: utgående mejl kan inte godkännas via MCP — "
             "godkänn åtgärden i webbgränssnittet (utkorgen)"
         )
@@ -2699,14 +2712,19 @@ def nc_files_delete(
 
 
 @mcp.tool()
-def trash_list(project: str, limit: int = 100, offset: int = 0) -> list:
+def trash_list(project: str, limit: int = 100, offset: int = 0, include_purged: bool = False) -> list:
     """List what is in this project's trash, vault and Nextcloud (collaborator): trash_id,
     store ("vault" or "nextcloud"), original_path, kind, file_count, who deleted it and
-    when, reason, purge_after, shares_revoked. Other projects' trash is never shown."""
+    when, reason, purge_after, purge_eligible (true when 14 days have passed so trash_purge
+    can be asked for), shares_revoked. Other projects' trash is never shown. The owner also
+    sees a purge that failed half way (status purge_incomplete: it cannot be restored, ask for
+    trash_purge again) and, with include_purged=true, the entries already purged."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
-    return _audited(user, project, "trash_list", t_nc_trash.trash_list, acl, user, project, limit, offset, _trash=_get_trash())
+    return _audited(
+        user, project, "trash_list", t_nc_trash.trash_list, acl, user, project, limit, offset, include_purged, _trash=_get_trash(),
+    )
 
 
 @mcp.tool()
@@ -2721,6 +2739,44 @@ def trash_restore(project: str, trash_id: str, to_path: str | None = None) -> di
     return _audited(
         user, project, "trash_restore", t_vault_trash.trash_restore, acl, user, project, trash_id, to_path,
         _trash=_get_trash(), _nc_files=lambda: _get_nc_files(project, user),
+    )
+
+
+@mcp.tool()
+def trash_purge(project: str, trash_id: str) -> dict:
+    """Ask to PERMANENTLY delete a trashed file or folder (owner; irreversible, not even trash_restore can
+    bring it back). This deletes nothing by itself: it queues the request in the outbox (answer:
+    pending=true, action_id, preview) and a person must approve it in the web interface (the outbox page);
+    it cannot be approved over MCP, with outbox_approve or by a dialog, so do not retry: tell the person
+    to open the outbox. Allowed only for an entry of this project that has been in the trash for 14 days
+    (answer says when otherwise); an unapproved request expires after 24 hours. If a request for the same
+    entry is already waiting it is returned again."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    return _audited(
+        user, project, "trash_purge", t_trash_purge.request_purge, acl, user, project, trash_id,
+        _trash=_get_trash(), _outbox=_get_outbox(),
+    )
+
+
+def _purge_backends(acl, project: str, user: str):
+    """(vault root, Nextcloud backend) factories for one project's purge; each is only called for an entry of that store."""
+    return (
+        lambda: Path(t_files._vault(acl, project)).resolve(),
+        lambda: _get_nc_files(project, user),
+    )
+
+
+def _execute_trash_purge(acl, user, project, trash_id, *, _confirmed=False, _approved_by=None, _expires_at=None, _created_at=None):
+    """Outbox executor for an APPROVED trash_purge (outbox/execute.py). Not an MCP tool, and refuses to run unless
+    the outbox says it is confirmed: the approver (decided_by) must be an owner, the request younger than 24 h (from created_at)."""
+    if _confirmed is not True:
+        raise PermissionError("trash_purge only runs from an approved outbox action")
+    vault_root, nc_files = _purge_backends(acl, project, _approved_by or user)
+    return t_trash_purge.execute_trash_purge(
+        acl, project, trash_id, approved_by=_approved_by, expires_at=_expires_at, created_at=_created_at, trash=_get_trash(),
+        vault_root=vault_root, nc_files=nc_files,
     )
 
 

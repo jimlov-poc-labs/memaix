@@ -14,8 +14,8 @@ layer use too:
 * no component of either may be reserved: `.git`, `.gitignore` (at any
   depth: a nested one can negate the `.memaix*` exclusion), `.gitmodules`,
   `.gitattributes`, `.memaix*` or `.trash` (the soft-delete area of
-  files_delete: only tools/vault_trash.py, which never goes through `check`
-  for it, may address it). Names are compared *exactly* after
+  files_delete: only tools/vault_trash.py and, for the purge, tools/vault_purge.py,
+  which never go through `check` for it, may address it). Names are compared *exactly* after
   normalisation (`.github` and `.gitkeep` are ordinary names), where
   normalisation folds what a filesystem folds: Unicode compatibility forms,
   invisible/format characters, case, trailing dots and spaces, NTFS stream

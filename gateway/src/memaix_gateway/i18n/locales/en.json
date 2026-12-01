@@ -145,7 +145,7 @@
     "Delete the Zoom meeting form"
   ],
   "cap.files.manage.title": "Work with project files",
-  "cap.files.manage.summary": "List, read, search, write, move and \"delete\" files in the project vault. Deleted files go to a trash for 14 days and can be restored.",
+  "cap.files.manage.summary": "List, read, search, write, move and \"delete\" files in the project vault. Deleted files go to a trash for 14 days and can be restored. Only after that can the owner ask for them to be purged permanently; a person must approve that in the web outbox.",
   "cap.files.manage.examples": [
     "List the files in the contracts folder",
     "Search files for 'budget'",
@@ -153,7 +153,7 @@
     "What is in the trash, and can you restore the deleted file?"
   ],
   "cap.files.nextcloud.title": "Work with Nextcloud files",
-  "cap.files.nextcloud.summary": "List, read, search, write, move and \"delete\" files in the project's linked Nextcloud — separate from the project vault, useful when the client's files live there. Deleted files go to a trash for 14 days and can be restored.",
+  "cap.files.nextcloud.summary": "List, read, search, write, move and \"delete\" files in the project's linked Nextcloud — separate from the project vault, useful when the client's files live there. Deleted files go to a trash for 14 days and can be restored. Only after that can the owner ask for them to be purged permanently; a person must approve that in the web outbox.",
   "cap.files.nextcloud.examples": [
     "List the files in the shared Nextcloud folder",
     "Search our Nextcloud files for 'contract'",

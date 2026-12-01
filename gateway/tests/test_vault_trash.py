@@ -12,6 +12,7 @@ import os
 import pathlib
 import shutil
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -23,6 +24,7 @@ from memaix_gateway.search.index import index_upsert, reindex_project
 from memaix_gateway.search.store import EmbeddingStore
 from memaix_gateway.timeline.inverse import TOOL_HANDLERS
 from memaix_gateway.tools import files as t_files
+from memaix_gateway.tools import vault_purge  # imported before the guard patches os.unlink (it probes os.supports_dir_fd at import)
 from memaix_gateway.tools import vault_trash as vt
 from memaix_gateway.trash_store import TrashStore
 
@@ -37,10 +39,22 @@ def nothing_is_really_deleted(tmp_path_factory, tmp_path, monkeypatch):
         raise AssertionError("a real delete was attempted")
 
     real_rmdir = os.rmdir
+    real_unlink = os.unlink
+    purge_module = "memaix_gateway.tools.vault_purge"  # phase 3: the ONE module that may really delete (tools/vault_purge.py)
+
+    def from_purge_module() -> bool:
+        return sys._getframe(2).f_globals.get("__name__") == purge_module
+
+    def guarded_unlink(*a, **k):
+        if not from_purge_module():
+            raise AssertionError("a real delete was attempted")
+        return real_unlink(*a, **k)
 
     def only_empty_trash_folder(name, *, dir_fd=None):
         """The one allowed removal: an EMPTY folder, by name, through a directory descriptor,
         (the clean-up of the folders a refused delete made under .trash)."""
+        if from_purge_module():
+            return real_rmdir(name, dir_fd=dir_fd)
         if dir_fd is None or not isinstance(name, str) or "/" in name:
             raise AssertionError("a real delete was attempted")
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
@@ -52,10 +66,11 @@ def nothing_is_really_deleted(tmp_path_factory, tmp_path, monkeypatch):
         return real_rmdir(name, dir_fd=dir_fd)
 
     for owner, name in [
-        (os, "unlink"), (os, "remove"), (os, "removedirs"), (shutil, "rmtree"),
+        (os, "remove"), (os, "removedirs"), (shutil, "rmtree"),
         (pathlib.Path, "unlink"), (pathlib.Path, "rmdir"),
     ]:
         monkeypatch.setattr(owner, name, boom)
+    monkeypatch.setattr(os, "unlink", guarded_unlink)
     monkeypatch.setattr(os, "rmdir", only_empty_trash_folder)
     # The existing tests patch os.rename to simulate failures: they exercise the plain-rename
     # fallback. The no-replace (renameat2) path is covered in test_vault_trash_hardening.py.
@@ -1264,6 +1279,20 @@ def test_no_code_path_deletes_a_user_file(acl, vault, trash):
     restore(acl, trash, "carl", res["trash_id"], "b3.md")
     assert (vault / "b3.md").read_bytes() == b"1"
     assert (vault / "d/x.md").read_bytes() == b"3"
+
+
+def test_the_guard_lets_through_exactly_the_purge_module(vault):
+    """Phase 3: tools/vault_purge.py may delete (and only inside .trash/<unique>); the same calls from
+    anywhere else, here or in another tool module, still fail the test."""
+    unique = "20260101T120000Z-0123456789abcdef"
+    (vault / ".trash" / unique / "d").mkdir(parents=True)
+    (vault / ".trash" / unique / "d" / "x.md").write_bytes(b"1")
+    with pytest.raises(AssertionError, match="real delete"):
+        os.unlink(vault / ".trash" / unique / "d" / "x.md")
+    with pytest.raises(AssertionError, match="real delete"):
+        os.rmdir(vault / ".trash" / unique / "d")
+    assert vault_purge.purge_entry(vault, unique).deleted == 2
+    assert not (vault / ".trash" / unique).exists()
 
 
 def test_module_source_has_no_delete_calls():

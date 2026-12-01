@@ -445,6 +445,10 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   onboarding-prompten kan aldrig flyttas eller raderas så (använd `memory_*`, `backlog_*`, `pm_*`), inte heller
   profilfiler, symlänkar eller reserverade namn. `trash_list` visar både valvets och Nextclouds soptunna (fältet
   `store`) och `trash_restore(project, trash_id)` återställer från rätt lager.
+- **Rensa soptunnan:** `trash_purge(project, trash_id)` (ägare) raderar inget själv: den kräver att posten legat i soptunnan
+  i 14 dagar (`trash_list` visar `purge_eligible`), lägger en förfrågan i utkorgen och svarar `pending`. Den kan inte godkännas
+  via MCP, `outbox_approve` eller dialog: försök inte igen, säg åt användaren att godkänna i webbens utkorg (förfrågan går ut
+  efter 24 timmar). Purge är oåterkallelig; fråga användaren innan du ber om den, och be aldrig om purge på eget initiativ.
 - **AI-klienter och länkar:** en länk fungerar i webbläsare och med `curl`. Det är inte säkert att en
   AI-klients webbläsning kan läsa den (Gemini-appen kunde det inte). Det pålitliga är att klienten
   läser filen via MCP (`nc_files_read`) eller att du bifogar filen själv.

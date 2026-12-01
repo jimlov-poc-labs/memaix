@@ -50,7 +50,13 @@ def _reset_link(args: dict) -> str:
     return f"Skapa återställningslänk för lösenord: {args.get('member', '')}"
 
 
+def _trash_purge(args: dict) -> str:
+    """Generic text from the args alone (just the id); trash_purge itself queues a richer preview built from the record."""
+    return f"Rensa permanent ur soptunnan: {args.get('trash_id', '')}\nDetta tar bort objektet permanent"
+
+
 _RENDERERS = {
+    "trash_purge": _trash_purge,
     "email_send": _email_send,
     "calendar_create": _calendar,
     "calendar_update": _calendar,
