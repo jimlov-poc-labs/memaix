@@ -124,28 +124,43 @@ def _linked_errors(exc: BaseException):
             yield link
 
 
-def _shows_sent(exc: BaseException) -> bool:
-    """True when the error, or one it wraps, says the request may have been sent."""
+def _chain_has(exc: BaseException, test) -> bool:
+    """True when the error, or one it wraps, satisfies `test`."""
     todo, seen = [exc], 0
     while todo and seen < _CHAIN_DEPTH * 4:
         current = todo.pop()
         seen += 1
-        if type(current).__name__ in _SENT_NAMES:
+        if test(current):
             return True
         todo.extend(_linked_errors(current))
     return False
 
 
+def _shows_sent(exc: BaseException) -> bool:
+    """True when the error, or one it wraps, says the request may have been sent."""
+    return _chain_has(exc, lambda err: type(err).__name__ in _SENT_NAMES)
+
+
+def _shows_never_connected(exc: BaseException) -> bool:
+    """True when urllib3 itself says no connection came up: a refused connection, an unresolvable
+    host or a connect timeout (NewConnectionError and its NameResolutionError, ConnectTimeoutError)."""
+    from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+
+    return _chain_has(exc, lambda err: isinstance(err, (NewConnectionError, ConnectTimeoutError)))
+
+
 def never_sent(exc: BaseException) -> bool:
-    """True only when the failure happened while connecting, before any request left: a refused or timed-out connection,
-    or a connection error that carries no sign of a request in flight. Anything else (a read timeout, a connection
-    dropped mid-answer, a reset) may have been carried out by the server and is NOT never_sent."""
+    """True ONLY when the failure positively happened while connecting, before any request left: a connect
+    timeout, a refused connection, or a requests ConnectionError whose urllib3 cause is NewConnectionError /
+    ConnectTimeoutError (and shows no request in flight). Everything else (a read timeout, a TLS error that may
+    come after the request went out, a proxy error, a reset, a plain ConnectionError without that cause) may have
+    been carried out by the server and is NOT never_sent: the safe direction is "it may have happened"."""
     import requests
 
     if isinstance(exc, (requests.ConnectTimeout, ConnectionRefusedError)):
         return True
     if isinstance(exc, requests.ConnectionError):
-        return not _shows_sent(exc)
+        return _shows_never_connected(exc) and not _shows_sent(exc)
     return False
 
 

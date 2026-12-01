@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import requests
-from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
+from urllib3.exceptions import MaxRetryError, NameResolutionError, NewConnectionError, ProtocolError, SSLError
 
 from memaix_gateway.outbox.execute import execute_pending
 from memaix_gateway.safety.audit import AuditLog
@@ -292,13 +292,24 @@ def _aborted_after_sending():
     return requests.ConnectionError(ProtocolError("Connection aborted.", http.client.RemoteDisconnected("closed")))
 
 
+def _name_not_resolved():
+    return requests.ConnectionError(MaxRetryError(None, "u", NameResolutionError("h", None, "no such host https://h/x")))
+
+
+def _ssl_after_the_request_went_out():
+    return requests.exceptions.SSLError(MaxRetryError(None, "u", SSLError("TLS alert after the request https://h/x")))
+
+
 NEVER_SENT = [
-    lambda: requests.ConnectionError("down https://h/remote.php"),
-    lambda: requests.ConnectTimeout("connect timed out https://h/remote.php"),
     _never_connected,
+    _name_not_resolved,
+    lambda: requests.ConnectTimeout("connect timed out https://h/remote.php"),
     lambda: ConnectionRefusedError("refused https://h"),
 ]
 MAYBE_SENT = [
+    _ssl_after_the_request_went_out,
+    lambda: requests.ConnectionError("down https://h/remote.php"),
+    lambda: requests.exceptions.ProxyError("proxy https://h"),
     lambda: requests.ReadTimeout("read timed out https://h/remote.php"),
     _aborted_after_sending,
     lambda: ConnectionResetError("reset https://h"),
@@ -333,14 +344,14 @@ def test_an_answer_that_did_not_come_back_after_sending_may_have_deleted(rig, ma
 def test_an_outage_on_a_purge_incomplete_entry_keeps_it_purge_incomplete(rig):
     tid = rig.nc_entry()
     rig.set_row(tid, status=INCOMPLETE)
-    rig.nc.delete_raises = requests.ConnectionError("down")
+    rig.nc.delete_raises = _never_connected()
     with pytest.raises(tp.StorageUnreachable):
         purge(rig, tid, vault=False)
     assert rig.row(tid)["status"] == INCOMPLETE
 
 
 def test_the_adapter_names_the_never_sent_failure_without_a_url(rig):
-    rig.nc.delete_raises = requests.ConnectionError("down https://h/remote.php")
+    rig.nc.delete_raises = _never_connected()
     with pytest.raises(tp.TransportError) as raised:
         rig.ad.purge_trash(".trash/20260101T120000Z-0123456789abcdef")
     assert type(raised.value).__name__ == "Unreachable"
@@ -349,7 +360,7 @@ def test_the_adapter_names_the_never_sent_failure_without_a_url(rig):
 
 def test_an_outage_aborts_the_projects_auto_purge_after_one_try_and_does_not_lock_anything(rig, caplog):
     ids = [rig.nc_entry(f"d/f{i}.md", age_days=20) for i in range(3)]
-    rig.nc.delete_raises = requests.ConnectionError("down")
+    rig.nc.delete_raises = _never_connected()
     caplog.set_level(logging.WARNING)
     assert auto(rig) == 0
     assert [rig.row(t)["status"] for t in ids] == [ACTIVE] * 3
