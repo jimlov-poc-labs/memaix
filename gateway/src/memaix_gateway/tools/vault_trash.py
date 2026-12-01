@@ -6,7 +6,7 @@ files_delete never deletes: it moves the object to
 ``<vault>/.trash/<UTC stamp>-<trash_id>/<original path>`` with ``os.rename`` and records it
 in the TrashStore (store="vault"). Nothing in this module calls unlink, rmtree or remove
 (the one removal is `_forget_trash_dirs`: an os.rmdir of an EMPTY folder this call just made
-under .trash, after a refused delete); there is no purge (that is phase 3). Error strings are fixed
+under .trash, after a refused delete); the real purge lives in tools/vault_purge.py (phase 3), never here. Error strings are fixed
 text: never a path, a reason, an OS error or file content (they reach the client
 and the audit log).
 

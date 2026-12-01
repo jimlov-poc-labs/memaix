@@ -434,6 +434,39 @@ def test_a_double_approval_deletes_once(rig):
     assert len([c for c in rig.nc.calls if c[0] == "DELETE" and "/ocs/" not in c[1]]) == 1
 
 
+def test_the_board_api_is_the_other_human_path_and_needs_an_owner_cookie_too(rig, monkeypatch):
+    """board/routes.py api_outbox_decide is cookie-authenticated like the web API (a signed board cookie, never an
+    MCP token), so it is a human path: an owner may approve there, anyone else gets 403."""
+    from memaix_gateway.board import routes as board
+
+    monkeypatch.setattr(board, "_acl", lambda: rig.acl)
+    monkeypatch.setattr(board, "_outbox", lambda: rig.queue)
+    monkeypatch.setattr(board, "_audit", lambda: rig.audit)
+    who = {"name": "carl"}
+    monkeypatch.setattr(board, "_require_user", lambda request: who["name"])
+    client = TestClient(Starlette(routes=[r for r in board.board_routes if "outbox" in r.path]))
+    tid = rig.vault_entry()
+    action = rig.ask(tid)["action_id"]
+    assert client.post(f"/board/api/outbox/{action}", json={"decision": "approve"}).status_code == 403
+    assert rig.in_trash(tid)
+    who["name"] = "olga"
+    resp = client.post(f"/board/api/outbox/{action}", json={"decision": "approve"})
+    assert resp.status_code == 200 and resp.json()["ok"] is True
+    assert rig.row(tid)["purged_by"] == "olga" and not rig.in_trash(tid)
+
+
+def test_the_web_session_is_a_signed_cookie_never_a_bearer_token():
+    """The foundation of "human only": web/routes.py _require_user reads the signed board cookie, so an MCP
+    bearer token cannot reach /app/api/outbox/{id}/approve."""
+    import inspect as _inspect
+
+    from memaix_gateway.board import routes as board
+
+    source = _inspect.getsource(board._check_cookie)
+    assert "cookie" in source.lower() and "authorization" not in source.lower() and "bearer" not in source.lower()
+    assert "_check_cookie" in _inspect.getsource(web_routes_mod._require_user)
+
+
 def test_web_reject_never_deletes(rig):
     tid = rig.vault_entry()
     action = rig.ask(tid)["action_id"]
