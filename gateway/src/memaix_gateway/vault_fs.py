@@ -231,6 +231,11 @@ def exists(vault: Path, path: Path | str, *, user_facing: bool = False) -> bool:
         return False
 
 
+def write_spellings(vault: Path, path: Path | str, resolved: Path) -> list[tuple[str, ...]]:
+    """Public name of `_write_spellings` (the spellings of a target that path rules must all see)."""
+    return _write_spellings(vault, path, resolved)
+
+
 def _write_spellings(vault: Path, path: Path | str, resolved: Path) -> list[tuple[str, ...]]:
     """Every spelling of the target the owner-only rule must see.
 
@@ -272,13 +277,17 @@ def write_text(
     *,
     user_facing: bool = False,
     owner: bool = False,
+    exclusive: bool = False,
 ) -> None:
+    """Write *text* to *path*. exclusive=True creates the file or fails with
+    FileExistsError (O_EXCL, atomic: no stat-then-write race); the default
+    truncates an existing file."""
     resolved = check(vault, path, user_facing=user_facing)
     if user_facing:
         _check_user_facing_write(vault, path, text, encoding, resolved, owner)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     check(vault, resolved, user_facing=user_facing)  # parents created: re-validate
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(resolved, flags, 0o644)
     with os.fdopen(fd, "w", encoding=encoding) as fh:
         fh.write(text)

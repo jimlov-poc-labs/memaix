@@ -1900,13 +1900,15 @@ def files_read(project: str, path: str) -> str:
 
 
 @mcp.tool()
-def files_write(project: str, path: str, content: str) -> str:
+def files_write(project: str, path: str, content: str, protected: bool = False) -> str:
     """Write a file to a project vault.
 
     backlog/, pm/, memory/ and shared/onboarding-interview.md need owner;
     collaborators use the backlog_*, pm_*, memory_* tools, which validate input.
+    Overwriting an EXISTING file under decisions/ or agent/, or named *-approved*
+    or *-draft-N*, needs protected=true; new files there are created without it.
     """
-    return _tool_call("files_write", project, t_files.write_file, path, content)
+    return _tool_call("files_write", project, t_files.write_file, path, content, protected)
 
 
 @mcp.tool()
@@ -2495,33 +2497,38 @@ def nc_files_read(project: str, path: str) -> str:
 
 
 @mcp.tool()
-def nc_files_write(project: str, path: str, content: str, create_only: bool = False) -> str:
+def nc_files_write(project: str, path: str, content: str, create_only: bool = False, protected: bool = False) -> str:
     """Write a text file (md, txt, ...) to the project's linked Nextcloud files —
     indexed for search_all. Missing folders are created. create_only=true
-    refuses to overwrite an existing file (use it for manuscript versions)."""
+    refuses to overwrite an existing file (use it for manuscript versions).
+    Overwriting an EXISTING file under decisions/ or agent/, or named *-approved*
+    or *-draft-N*, needs protected=true; new files there are created without it."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
         user, project, "nc_files_write", t_nc_files.nc_files_write, acl, user, project, path, content, create_only,
-        _files=backend,
+        protected, _files=backend,
     )
 
 
 @mcp.tool()
-def nc_files_write_binary(project: str, path: str, content_base64: str, create_only: bool = True) -> dict:
+def nc_files_write_binary(
+    project: str, path: str, content_base64: str, create_only: bool = True, protected: bool = False,
+) -> dict:
     """Write a binary file (e.g. PDF) given as base64 to the project's Nextcloud
     files (max 5 MB here). Standard base64 with = padding (whitespace ignored). Never
-    overwrites unless create_only=false (nc_files_write defaults to false). Returns
-    size and sha256; verify with nc_files_read_binary."""
+    overwrites unless create_only=false (nc_files_write defaults to false). Overwriting
+    a protected file (decisions/, agent/, *-approved*, *-draft-N*) also needs protected=true.
+    Returns size and sha256; verify with nc_files_read_binary."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
         user, project, "nc_files_write_binary", t_nc_files.nc_files_write_binary,
-        acl, user, project, path, content_base64, create_only, _files=backend,
+        acl, user, project, path, content_base64, create_only, protected, _files=backend,
     )
 
 

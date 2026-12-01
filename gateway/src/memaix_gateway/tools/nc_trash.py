@@ -43,6 +43,12 @@ STORE_NAME = "nextcloud"
 PROTECTED_FIRST_COMPONENTS: frozenset[str] = frozenset({"decisions", "agent"})
 PROTECTED_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (re.compile(r"-approved"), re.compile(r"-draft-\d"))
 
+# Writing over an EXISTING protected file (files_write, nc_files_write, nc_files_write_binary) without protected=true.
+PROTECTED_OVERWRITE_MSG = (
+    "protected path: this file already exists; pass protected=true to overwrite it "
+    "(new files in decisions/ and agent/ can be created without the flag)"
+)
+
 MAX_REASON_CHARS = 500
 MAX_LIST_LIMIT = 500
 SAMPLE_SIZE = 20
