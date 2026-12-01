@@ -48,6 +48,7 @@ import fnmatch
 import os
 import posixpath
 import re
+import threading
 import unicodedata
 from pathlib import Path
 
@@ -281,6 +282,18 @@ def _check_user_facing_write(
         raise VaultPathError(f"reserved path: {str(path)!r}")
     if resolved.is_dir():
         raise ValueError(f"is a directory: {str(path)!r}")
+
+
+_VAULT_LOCKS: dict[str, threading.Lock] = {}
+_VAULT_LOCKS_GUARD = threading.Lock()
+
+
+def vault_lock(root: Path | str) -> threading.Lock:
+    """The one in-process lock of a vault (key: its resolved root). files_move, files_delete,
+    trash_restore and files_write take it, so a write cannot interleave with a move. It does
+    not reach other processes (the gateway runs one)."""
+    with _VAULT_LOCKS_GUARD:
+        return _VAULT_LOCKS.setdefault(str(root), threading.Lock())
 
 
 def write_text(

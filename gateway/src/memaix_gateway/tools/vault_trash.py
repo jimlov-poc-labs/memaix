@@ -4,8 +4,9 @@ BACKEND.md "Flytt, radering och soptunna: valvet", trash phase 2).
 
 files_delete never deletes: it moves the object to
 ``<vault>/.trash/<UTC stamp>-<trash_id>/<original path>`` with ``os.rename`` and records it
-in the TrashStore (store="vault"). Nothing in this module calls unlink, rmdir,
-rmtree or remove; there is no purge (that is phase 3). Error strings are fixed
+in the TrashStore (store="vault"). Nothing in this module calls unlink, rmtree or remove
+(the one removal is `_forget_trash_dirs`: an os.rmdir of an EMPTY folder this call just made
+under .trash, after a refused delete); there is no purge (that is phase 3). Error strings are fixed
 text: never a path, a reason, an OS error or file content (they reach the client
 and the audit log).
 
@@ -28,20 +29,23 @@ How the vault is touched here:
   after the check is refused instead of followed (no path is re-resolved).
 * ".trash" is a reserved name for every other tool (vault_fs.is_reserved); only
   this module reaches it, by directory descriptors, and it is never indexed.
-* One lock per vault serialises these tools; a rename over an existing target is
-  refused first (POSIX rename would replace it silently). A write by another
-  process in the microseconds between that check and the rename is a residual
-  race (os.rename has no no-replace flag).
+* One lock per vault (vault_fs.vault_lock, shared with files_write) serialises these tools. The
+  rename is renameat2(RENAME_NOREPLACE) where the platform has it, so a target created between the
+  check and the rename is never replaced; elsewhere (macOS, an old kernel) the check is followed by
+  a plain os.rename and a write by ANOTHER process in those microseconds is a residual race.
 """
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import logging
 import os
 import re
 import secrets
 import stat
+import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -76,6 +80,11 @@ _MSG_ODD = "refused: only regular files and folders can be moved or deleted"
 _MSG_INSIDE = "refused: the folder holds reserved, managed, linked or special entries; handle them separately"
 _MSG_TOO_LARGE = "too_large: folder holds too many entries (limit 10000) or sub-folders (limit 500); handle it in smaller parts"
 _MSG_EXISTS = "destination already exists; pass overwrite=true to move the old one to the trash first"
+_MSG_SAME = (
+    "source and destination are the same object (only the letter case or Unicode form differs, or a hard link); "
+    "rename it in two steps via a temporary name"
+)
+_MSG_INSIDE_SOURCE = "the destination is inside the source folder"
 _MSG_NOT_FOLDER = "a part of the destination path is a file, not a folder"
 _MSG_FAILED = "the operation failed; nothing was changed"
 _MSG_PLATFORM = "this platform cannot move files safely (no directory file descriptors)"
@@ -94,13 +103,8 @@ class _Missing(ValueError):
 
 # ------------------------------------------------------------------ small helpers
 
-_LOCKS: dict[str, threading.Lock] = {}
-_LOCKS_GUARD = threading.Lock()
-
-
 def _lock_for(root: Path) -> threading.Lock:
-    with _LOCKS_GUARD:
-        return _LOCKS.setdefault(str(root), threading.Lock())
+    return vault_fs.vault_lock(root)  # shared with files_write (tools/files.py)
 
 
 # Decided once, at import, from the real functions (not from whatever os.rename is later).
@@ -267,15 +271,67 @@ def _stat_dict(root: Path, parts: tuple[str, ...]) -> dict | None:
     return None if kind is None else {"type": kind}
 
 
+_RENAME_NOREPLACE = 1  # <linux/fs.h>
+# "This kernel / filesystem has no such flag" (nothing moved): use the plain rename. EINVAL is
+# also what the kernel answers for a folder moved into itself, but that case is refused by
+# _plan_move before any rename; the plain rename then fails the same way and is reported.
+_NOREPLACE_UNSUPPORTED = frozenset({errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+
+def _load_noreplace():
+    """renameat2(RENAME_NOREPLACE) from libc as `fn(sfd, sname, dfd, dname) -> 0 | errno`, or
+    None where it does not exist (not Linux, libc older than 2.28, no libc symbol). Untested on
+    a real Linux kernel before the first run in CI / on alienqronk."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        call = ctypes.CDLL(None, use_errno=True).renameat2
+        call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        call.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+
+    def fn(sfd, sname, dfd, dname) -> int:
+        if call(sfd, os.fsencode(sname), dfd, os.fsencode(dname), _RENAME_NOREPLACE) == 0:
+            return 0
+        return ctypes.get_errno() or errno.EIO
+
+    return fn
+
+
+_noreplace_fn = _load_noreplace()
+
+
+def _rename_at(sfd: int, sname: str, dfd: int, dname: str) -> None:
+    """Rename that never replaces: renameat2(RENAME_NOREPLACE) where the platform has it, so a
+    target that appears between the check and the rename survives (EEXIST -> refusal). Where it
+    has not (macOS, an old kernel, a filesystem without the flag) the plain os.rename runs after
+    the caller's existence check: a file created in those microseconds by ANOTHER process would
+    be replaced (the in-process lock covers this gateway's own tools)."""
+    global _noreplace_fn
+    fn = _noreplace_fn
+    if fn is not None:
+        code = fn(sfd, sname, dfd, dname)
+        if code == 0:
+            return
+        if code == errno.EEXIST:
+            raise ValueError(_MSG_EXISTS)
+        if code not in _NOREPLACE_UNSUPPORTED:
+            raise OSError(code, os.strerror(code))
+        if code == errno.ENOSYS:
+            _noreplace_fn = None  # the kernel has no renameat2: stop asking
+    os.rename(sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd)
+
+
 def _rename(root: Path, src: tuple[str, ...], dst: tuple[str, ...], *, create_dst: bool) -> None:
     """The one rename. Both parents are opened without following links, the target
-    must be absent, and the move is os.rename between the two descriptors. A ValueError
-    is a refusal BEFORE anything moved; an OSError means the rename itself failed (the
-    caller reads the real state)."""
+    must be absent (checked, and enforced by the kernel where renameat2 exists), and the move
+    is between the two descriptors. A ValueError is a refusal BEFORE anything moved; an
+    OSError means the rename itself failed (the caller reads the real state)."""
     with _open_dir(root, src[:-1]) as sfd, _open_dir(root, dst[:-1], create=create_dst) as dfd:
         if _lstat(dfd, dst[-1]) is not None:
             raise ValueError(_MSG_EXISTS)
-        os.rename(src[-1], dst[-1], src_dir_fd=sfd, dst_dir_fd=dfd)
+        _rename_at(sfd, src[-1], dfd, dst[-1])
 
 
 def _verify_moved(root: Path, src: tuple[str, ...], dst: tuple[str, ...]) -> None:
@@ -352,6 +408,22 @@ _MSG_TRASH_UNKNOWN = (
 )
 
 
+def _forget_trash_dirs(root: Path, trash_parts: tuple[str, ...]) -> None:
+    """Remove the EMPTY folders `.trash/<unique>/<parents of the object>` that _prepare_trash_dir
+    just made, after a delete that certainly moved nothing. The only place that removes anything:
+    one os.rmdir per folder, deepest first, through a directory descriptor, never recursive; a
+    folder that is not empty (or already gone, or not ours any more) stops it. Links are not
+    followed. The `.trash` folder itself stays."""
+    for end in range(len(trash_parts) - 1, 1, -1):
+        names = trash_parts[:end]
+        try:
+            with _open_dir(root, names[:-1]) as fd:
+                os.rmdir(names[-1], dir_fd=fd)
+        except (OSError, ValueError):
+            logger.info("an empty trash folder was left in place")
+            return
+
+
 def _settle_trash_failure(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], trash_parts: tuple[str, ...], exc: Exception) -> None:
     """The rename into .trash raised OSError: read the disk. Returns when the move did
     happen; otherwise drops the pending record (certain failure) or keeps it (unknown)."""
@@ -366,6 +438,7 @@ def _settle_trash_failure(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], tras
     if state == nt.UNKNOWN:
         raise ValueError(_MSG_TRASH_UNKNOWN) from None
     nt._discard_pending(ctx.trash, ctx.project, trash_id)
+    _forget_trash_dirs(ctx.root, trash_parts)
     if state == nt.GONE:
         raise ValueError(_MSG_NOT_FOUND) from None
     raise nt._fixed(exc, "the move to the trash failed; nothing was moved") from None
@@ -378,6 +451,7 @@ def _trash_move(ctx: _Ctx, trash_id: str, parts: tuple[str, ...], trash_parts: t
         _rename(ctx.root, parts, trash_parts, create_dst=False)
     except ValueError:  # refused before anything moved
         nt._discard_pending(ctx.trash, ctx.project, trash_id)
+        _forget_trash_dirs(ctx.root, trash_parts)
         raise
     except OSError as exc:
         _settle_trash_failure(ctx, trash_id, parts, trash_parts, exc)
@@ -449,7 +523,11 @@ def _trash_object(ctx: _Ctx, parts: tuple[str, ...], kind: str, count: int, reas
     if len(trash_path) > MAX_PATH_CHARS:
         raise ValueError("path too long to move to the trash (limit 1024 characters in the trash area)")
     _prepare_trash_dir(ctx.root, unique, parts[:-1])
-    _record_pending(ctx, trash_id=trash_id, trash_path=trash_path, original=parts, kind=kind, count=count, reason=reason)
+    try:
+        _record_pending(ctx, trash_id=trash_id, trash_path=trash_path, original=parts, kind=kind, count=count, reason=reason)
+    except ValueError:
+        _forget_trash_dirs(ctx.root, trash_parts)
+        raise
     _trash_move(ctx, trash_id, parts, trash_parts)
     return _activate(ctx, trash_id, parts, trash_parts)
 
@@ -509,7 +587,7 @@ def _check_not_nested(src: tuple[str, ...], dst: tuple[str, ...]) -> None:
     if fs == fd:
         raise ValueError("source and destination are the same")
     if len(fd) > len(fs) and fd[: len(fs)] == fs:
-        raise ValueError("the destination is inside the source folder")
+        raise ValueError(_MSG_INSIDE_SOURCE)
 
 
 @dataclass(frozen=True)
@@ -517,6 +595,51 @@ class _MovePlan:
     kind: str
     involved: bool
     target_exists: bool
+
+
+def _identity(root: Path, parts: tuple[str, ...]) -> tuple[int, int] | None:
+    """(device, inode) of the object at *parts* (a link is not followed), None when absent."""
+    try:
+        with _open_dir(root, parts[:-1]) as fd:
+            st = _lstat(fd, parts[-1])
+    except _Missing:
+        return None
+    return None if st is None else (st.st_dev, st.st_ino)
+
+
+def _check_same_object(root: Path, src: tuple[str, ...], dst: tuple[str, ...]) -> None:
+    """The target is already there: it must not be the source itself under another name (letter
+    case or Unicode form on a filesystem that folds them, or a hard link). Trashing it would
+    trash the source. Compared by inode, so it holds on every filesystem."""
+    ident = _identity(root, src)
+    if ident is not None and ident == _identity(root, dst):
+        raise ValueError(_MSG_SAME)
+
+
+def _check_not_inside_source(root: Path, src: tuple[str, ...], dst: tuple[str, ...]) -> None:
+    """A folder cannot move into itself. _check_not_nested compares spellings; on a filesystem that
+    folds case or Unicode `Docs` -> `docs/x` slips past it, so compare each existing folder on
+    the way to the destination with the source by inode."""
+    ident = _identity(root, src)
+    if ident is None:
+        return
+    for end in range(1, len(dst)):
+        if _identity(root, dst[:end]) == ident:
+            raise ValueError(_MSG_INSIDE_SOURCE)
+
+
+def _check_target(root: Path, src: tuple[str, ...], dst: tuple[str, ...], kind: str, overwrite: bool) -> bool:
+    """True when a target exists and may be replaced (overwrite, file over file); refuses
+    every other case with a fixed text."""
+    dst_kind = _peek(root, dst)
+    if dst_kind is None:
+        return False
+    _check_same_object(root, src, dst)
+    if not overwrite:
+        raise ValueError(_MSG_EXISTS)
+    if kind != "file" or dst_kind != "file":
+        raise ValueError("overwrite only replaces a file with a file")
+    return True
 
 
 def _plan_move(vault: Path, root: Path, src: tuple[str, ...], dst: tuple[str, ...], overwrite: bool, protected: bool) -> _MovePlan:
@@ -527,18 +650,13 @@ def _plan_move(vault: Path, root: Path, src: tuple[str, ...], dst: tuple[str, ..
     if kind is None:
         raise ValueError(_MSG_NOT_FOUND)
     if kind == "dir":
+        _check_not_inside_source(root, src, dst)
         files = _scan_dir(root, src, src=src, dst=dst)
         if _name_protected(src, files):
             if not protected:
                 raise ValueError(_MSG_PROTECTED_INSIDE)
             involved = True
-    dst_kind = _peek(root, dst)
-    if dst_kind is not None:
-        if not overwrite:
-            raise ValueError(_MSG_EXISTS)
-        if kind != "file" or dst_kind != "file":
-            raise ValueError("overwrite only replaces a file with a file")
-    return _MovePlan(kind, involved, dst_kind is not None)
+    return _MovePlan(kind, involved, _check_target(root, src, dst, kind, overwrite))
 
 
 def _move_checked(root: Path, src: tuple[str, ...], dst: tuple[str, ...], replaced: str | None) -> None:

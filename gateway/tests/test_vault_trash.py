@@ -36,11 +36,30 @@ def nothing_is_really_deleted(tmp_path_factory, tmp_path, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("a real delete was attempted")
 
+    real_rmdir = os.rmdir
+
+    def only_empty_trash_folder(name, *, dir_fd=None):
+        """The one allowed removal: an EMPTY folder, by name, through a directory descriptor,
+        (the clean-up of the folders a refused delete made under .trash)."""
+        if dir_fd is None or not isinstance(name, str) or "/" in name:
+            raise AssertionError("a real delete was attempted")
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            if os.listdir(fd):
+                raise OSError(errno.ENOTEMPTY, "not empty")  # what the real call answers: the clean-up stops
+        finally:
+            os.close(fd)
+        return real_rmdir(name, dir_fd=dir_fd)
+
     for owner, name in [
-        (os, "unlink"), (os, "remove"), (os, "rmdir"), (os, "removedirs"), (shutil, "rmtree"),
+        (os, "unlink"), (os, "remove"), (os, "removedirs"), (shutil, "rmtree"),
         (pathlib.Path, "unlink"), (pathlib.Path, "rmdir"),
     ]:
         monkeypatch.setattr(owner, name, boom)
+    monkeypatch.setattr(os, "rmdir", only_empty_trash_folder)
+    # The existing tests patch os.rename to simulate failures: they exercise the plain-rename
+    # fallback. The no-replace (renameat2) path is covered in test_vault_trash_hardening.py.
+    monkeypatch.setattr(vt, "_noreplace_fn", None)
 
 
 @pytest.fixture()
@@ -1252,7 +1271,10 @@ def test_module_source_has_no_delete_calls():
 
     src = pathlib.Path(vt.__file__).read_text()
     code = "\n".join(line for line in src.splitlines() if not line.lstrip().startswith("#"))
-    assert not re.search(r"\.(unlink|rmdir|rmtree|remove|removedirs|truncate)\s*\(", code)
+    assert not re.search(r"\.(unlink|rmtree|remove|removedirs|truncate)\s*\(", code)
+    # the single removal: one os.rmdir, in the clean-up of empty folders made for a refused delete
+    assert re.findall(r"\brmdir\s*\(", code) == ["rmdir("]
+    assert "os.rmdir(names[-1], dir_fd=fd)" in code
     assert not re.search(r"\bshutil\b|O_TRUNC|\.replace\(", code)
 
 

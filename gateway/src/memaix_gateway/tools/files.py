@@ -139,7 +139,8 @@ def write_file(acl: Acl, user_id: str, project: str, path: str, content: str, pr
         is_owner = False
     exclusive = not protected and _protected_spelling(vault, path, target)
     try:
-        vault_fs.write_text(vault, target, content, user_facing=True, owner=is_owner, exclusive=exclusive)
+        with vault_fs.vault_lock(vault.resolve()):  # the same lock as files_move / files_delete / trash_restore
+            vault_fs.write_text(vault, target, content, user_facing=True, owner=is_owner, exclusive=exclusive)
     except vault_fs.ExclusiveExists:
         raise ValueError(PROTECTED_OVERWRITE_MSG) from None
     return f"ok: {path}"
