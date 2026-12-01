@@ -560,6 +560,8 @@ och `If-Match` ger 412; avbruten PUT lämnar ingen halv fil; MOVE `Overwrite: T`
 | 8 | `feat(Files)`: provisionering R4 + migreringsverktyg v2 | mapp + delning + `nextcloud_user`-fält + rollmappning, `file_store_switch` (freeze/activate/rollback), `files_migrate`: jämförelse, `reverse`, körbok | ~500 + ~400 | hög (rättigheter, data) | 5-7 | ingen tills ett projekt migreras |
 | 9 | (senare) `standard.yaml` | `standard_check/audit` bakom hooken i PR 4 | separat design | - | 4 | - |
 
+**Status PR 2 (byggd):** `file_store.py` med `route()`/`route_move()`, `file_store_mode()`, gate `file_store_routing`, markör `file_store_active`, `file_store_freeze`, `VaultStore`, `NcStore`, `validate_config()`; ingenting kopplat till något verktyg (grind av = oförändrat). Gränssnittet har än så länge `list/stat/read_text/write_text/search`; `move/trash/restore` kommer i PR 5, ETag/`if_match` ger `unsupported` tills PR 1/4. `files.write_file` fick ett valfritt `recheck`-argument (anropas inuti `vault_lock`).
+
 Totalt ca 3 400 rader kod + 3 500 testrader över 8 PR:ar; PR 1 och 2 kan byggas parallellt i varsin worktree. Dokumentuppdatering (AI-CLIENTS.md, FEATURE-NEXTCLOUD-BACKEND.md, USER-MANUAL, katalog) ingår i
 respektive PR (AGENTS.md §6b.3). Efter varje merge: SonarQube-passet.
 
