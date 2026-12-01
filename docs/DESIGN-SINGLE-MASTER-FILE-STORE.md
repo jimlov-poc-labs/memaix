@@ -9,19 +9,18 @@ Bygger på kravsammanfattningen i uppdraget (R1-R10 + beslut D1). Originalfilen
 designen mot den före bygge. Sökvägar nedan är relativa `gateway/src/memaix_gateway/`
 om inget annat anges; `fil:rad` gäller commit f082d58.
 
-Bakgrund: PR #269 (`docs/FEATURE-NEXTCLOUD-BACKEND.md`, "Ett enda filspår") gav
-`single_file_store` men som en **spärr**: `files_write` nekar och pekar på `nc_files_write`.
-Klienten måste fortfarande välja verktyg. Detta dokument gör lagret *transparent*: samma
-`files_*`-namn och argument, lagret väljs av gatewayen.
+Bakgrund: PR #269 ("Ett enda filspår", `FEATURE-NEXTCLOUD-BACKEND.md`) gav `single_file_store` som en **spärr**:
+`files_write` nekar och pekar på `nc_files_write`. Detta dokument gör lagret *transparent*: samma namn och argument, gatewayen väljer lager.
 
 ## 0. Sammanfattning av designvalen
 
 1. Ett internt gränssnitt `FileStore` med `VaultStore` (dagens kod, oförändrad) och `NcStore`
    (adaptern + hårdare felhantering). En enda **router-funktion** väljer lager per projekt
    *och per sökväg*: exakta state-sökvägar -> valv, allt annat -> Nextcloud, tveksamt -> nekas.
-2. **Global grind** `memaix.file_store_routing` (default av) utöver flaggan per projekt.
-   `access_admin.py:194` har redan satt `single_file_store: true` på varje nytt projekt sedan #269;
-   utan grind slår routern på för dem vid deploy. Med grinden kan PR 1-5 deployas utan effekt.
+2. **Grind + aktiveringsmarkör**: global `memaix.file_store_routing` (default av) *och* en markör
+   `file_store_active: true` per projekt som bara aktiveringsproceduren (9.2) skriver. `access_admin.py:194` har
+   sedan #269 redan satt `single_file_store: true` på varje nytt projekt; utan markör skulle en global grind slå på
+   routern för alla dem på en gång, utan förkontroll eller indexomställning. Flaggan ensam räcker alltså aldrig.
 3. `nc_*` blir **inte** rena alias: för ett oflaggat projekt med `files`-resurs ska `nc_*` fortsatt
    träffa Nextcloud medan `files_*` träffar valvet. För flaggade projekt går `nc_files_*` genom samma
    routerväg som `files_*` (men behåller egna `create_only`-standardvärden).
@@ -44,9 +43,8 @@ Klienten måste fortfarande välja verktyg. Detta dokument gör lagret *transpar
 | Sök | `search_all` (1325), `search_reindex` (1342), `search_status` | `search/{store,index,query,embedder}.py`, krokar i server.py (388-513, 875-897) | SQLite FTS5 + vektorer i `memaix-index.db` |
 | Webb | `/app/api/files*` (`web/api/files.py`, `files_upload.py`) | direkt mot `nc_files`-lagret | Nextcloud |
 
-Varje verktygsanrop går `_rl` (server.py:301) -> ACL (`acl.enforce`) -> `_audited` (309) som loggar
-(ok/fel + `str(exc)`), sedan `_maybe_record_timeline` (345), `_maybe_index_for_search` (875) och
-intern händelse. Det är den enda punkt som ser alla anrop.
+Varje anrop går `_rl` (server.py:301) -> ACL -> `_audited` (309; loggar ok/fel + `str(exc)`) -> `_maybe_record_timeline` (345),
+`_maybe_index_for_search` (875), intern händelse: den enda punkt som ser alla anrop.
 
 ### 1.2 Semantikskillnader mellan lagren (det nya FileStore måste normalisera)
 
@@ -66,7 +64,7 @@ intern händelse. Det är den enda punkt som ser alla anrop.
 | Symlänkar | aldrig följda, `O_NOFOLLOW`, dir-fd i vault_trash (`vault_trash.py:111-239`) | finns inte i WebDAV; delningar följer filen | inget att porta; men *namn* från PROPFIND valideras (10.3) |
 | Teckenregler | `_clean_parts` (`vault_trash.py:130`), `check` (`vault_fs.py:193`) | `_safe_rel` (`files_webdav.py:188`): backslash, kontrolltecken, `.`/`..`, 1024 tecken, percent-kodar | en gemensam `clean_rel()` ovanpå båda |
 | Sökresultat `path` | `a/b.md` (`files.py:172`) | `/a/b.md` (`files_webdav.py:767`) | kanoniskt utan inledande `/` (valvets form) |
-| `files_search` omfång | alla textfiler, ingen storleksgräns | hoppar >200 kB (`:32,778`), sväljer lista-/läsfel tyst (`:761-791`), **ingen** mappgräns | tak på antal mappar/filer/tid, fel stoppar (R6), `partial: true` |
+| `files_search` omfång | alla textfiler, ingen storleksgräns | hoppar >200 kB (`:32,778`), sväljer lista-/läsfel tyst (`:761-791`), **ingen** mappgräns | tak på antal mappar/filer/tid, fel stoppar (R6); nås taket nekas anropet med fast text (`too_large: narrow the path`), aldrig tyst delresultat |
 | Felsträngar | `ValueError`/fasta texter | `requests`-fel bär URL + `memaix-<p>` (list/read/`_put` använder `_request`, inte `_dav`) | alla NcStore-anrop via `_dav`-liknande mappning till fast text (PR 1) |
 | Binärt | inget verktyg | `nc_files_write_binary/read_binary`, tak 5 MiB (nc_files.py:23) | oförändrat NC-only, men routerkontroll (2.2) |
 | Soptunna | `<vault>/.trash`, dir-fd, `RENAME_NOREPLACE` (`vault_trash.py:274-326`) | `<NC-rot>/.trash`, MOVE `Overwrite: F` + delningar återkallas (`nc_trash.py:186-336`) | `trash_*` är redan lagermedvetna (`vault_trash.py:823`) |
@@ -131,11 +129,12 @@ def route(acl, project, rel_parts, *, op) -> Route:    # Route(layer, rel, reaso
 Regler i ordning (första träff gäller; allt oklart nekas):
 
 1. `mode = file_store_mode(acl, project)` ersätter `single_file_store()` (`files.py:42`):
-   `"nextcloud"` bara om grinden `memaix.file_store_routing` är **true** *och* `single_file_store` är en
-   riktig YAML-boolean `true` *och* `files`-resurs finns *och* ingen frysflagga. Ickebool -> fel som idag
-   (`files.py:55`); grindens värde valideras likadant (typo får aldrig tyst stänga av eller på).
-   `mode == "vault"` -> allt valv (dagens beteende). `file_store_freeze: true` -> skrivning/flytt/radering
-   nekas med fast text, läsning går mot valvet (migreringsfönstret, 9).
+   `"nextcloud"` bara om grinden `memaix.file_store_routing` är **true** *och* `single_file_store` *och*
+   `file_store_active` är riktiga YAML-booleans `true` *och* `files`-resurs finns. Ickebool -> fel som idag
+   (`files.py:55`); grindens värde valideras likadant. `mode == "vault"` -> allt valv (dagens beteende, och
+   `_guard_single_store` gäller som idag för flaggade men ej aktiva projekt).
+   `file_store_freeze: true` är **oberoende av läget**: skrivning/flytt/radering/restore nekas med fast text,
+   läsning går mot det lager läget pekar på (aldrig tyst till valvet, även vid rollback, 9.4).
 2. Rensa sökvägen med **en** `clean_rel()` (union av `_clean_parts` + `_safe_rel`: inga `.`/`..`/tomma,
    backslash, kontrolltecken, NUL, 1024 tecken, NFC-jämförelse). Fel -> `invalid_path`.
 3. **Exakt** state (`files.py:58-64`: första komponent `memory|backlog|pm` exakt gemener och minst två nivåer,
@@ -146,9 +145,8 @@ Regler i ordning (första träff gäller; allt oklart nekas):
    till NC. Det är samma över-blockering som vault_trash redan gör (`vault_trash.py:143-152`).
 5. Allt övrigt -> **Nextcloud**.
 
-Routern anropas av *varje* operation (list, stat, read, write, move båda ändarna, delete, restore,
-search-start, undo, indexkrokar, migrering, `files_upload`, `nc_generate_report`). Flytt mellan lager
-(källa i ett, mål i det andra) nekas: `moved across stores is not supported`. Samma funktion körs i
+Routern anropas av *varje* operation (list, stat, read, write, move båda ändar, delete, restore, search, undo, indexkrokar, migrering,
+`files_upload`, `nc_generate_report`). Flytt mellan lager nekas (`moved across stores is not supported`). Samma funktion körs i
 VaultStore-skrivningen *inuti* `vault_lock` så att en omkoppling mitt i ett anrop fångas (9.2 steg 6, 9.3).
 
 ### 2.3 Samexistens: vad syns var
@@ -186,7 +184,7 @@ VaultStore-skrivningen *inuti* `vault_lock` så att en omkoppling mitt i ett anr
 | `trash_restore` | per post (`vault_trash.py:823`) | `store=nextcloud` som idag; `store=vault` för *användarsökväg* i flaggat projekt: **nekas** med text som pekar på att filen ska återställas via `to_path` till NC (alternativ: PR 5 kan kopiera valv->NC; beslut 12.1) | oförändrade | state-poster (kan inte finnas: state raderas inte) |
 | `trash_purge` | per post | oförändrad (`trash_purge.py`) | - | - |
 | `search_all` | index | index + dublettskydd (4.5) | oförändrade | `source_type` `file` för flaggade projekt |
-| `search_reindex` | valv | flaggat: NC-synk med sidindelning (4.3) | oförändrade | svaret får additivt `partial`,`next` |
+| `search_reindex` | valv | aktivt: NC-synk med sidindelning (4.3) | oförändrade | svaret får additivt `partial`,`next` |
 | `nc_files_list/read/search/write/move/delete` | NC | **flaggat**: samma funktioner som `files_*` med `nc_*`:s egna standardvärden (`nc_files_write.create_only=False`) | oförändrade | oflaggat: som idag (NC direkt) |
 | `nc_files_write_binary`, `nc_files_read_binary`, `nc_share_link`, `nc_generate_report` | NC | NC, men med routerkontroll (nekar state-sökväg) och policy-hook | oförändrade | `create_only=True`-standard kvar |
 | `nc_files_upload` (webb/service-klient, `files_upload.py`) | NC | NC + routerkontroll + hook | - | - |
@@ -202,18 +200,15 @@ VaultStore-skrivningen *inuti* `vault_lock` så att en omkoppling mitt i ett anr
   schemat för alla klienter. Därför: **ETag och `cached` bärs bara av dict-svar** (`files_list`-poster,
   `files_stat`, `file_store_report`); `files_read`/`files_write` rörs inte. Beslut för Jimmy (12.1).
 - **Felsträngar**: kontraktstest (3.3) låser dagens feltexter per verktyg och lager.
-- **Alias-semantik**: `nc_*` kan inte bli rena alias eftersom `files_*` för oflaggat projekt fortfarande
-  är valvet; aliasen är därför en *gren* i verktygsfunktionen (`if mode == "nextcloud": store_path else: nc_direct`).
-- **Service-klienter** (`server.py:945-970`): tillåtelselistan gäller anropat *namn*; routern ger inget extra.
-  En klient som får `nc_files_write` men inte `files_write` kan inte nå valvets state via `files_write`.
-- **Webben** (`web/api/files*.py`) pratar redan med NC och påverkas inte; den får `if_match`-stöd först i en senare PR.
+- **Alias-semantik**: `nc_*` kan inte bli rena alias (`files_*` är valvet för oaktiva projekt); aliasen är en *gren* i verktygsfunktionen.
+- **Service-klienter** (`server.py:945-970`): tillåtelselistan gäller anropat *namn*; routern ger inget extra. **Webben**
+  (`web/api/files*.py`) pratar redan med NC och påverkas inte.
 
 ### 3.3 Kontraktstest
 
 En parametriserad testsvit kör samma förväntningar mot `VaultStore` och `NcStore` (fejkad NC, 11.2):
 list av fil/saknad/rot, read av binär/stor/saknad, write skyddad/ny/befintlig/`create_only`,
-move/delete-torrkörning, sökträffsformat, exakta feltexter. Skillnader i 1.2 som *inte* normaliseras
-(t.ex. NC saknar symlänkar) är uttryckliga undantag i testet. Denna svit är bevisbördan för "inget går sönder".
+move/delete-torrkörning, sökträffsformat, exakta feltexter. Skillnader i 1.2 som inte normaliseras (NC saknar symlänkar) är uttryckliga undantag. Sviten är bevisbördan för "inget går sönder".
 
 ## 4. Sökindexet från Nextcloud (R3)
 
@@ -284,13 +279,12 @@ Fördröjning mäts som `index_lag_s = now - min(first_seen_dirty)` över vänta
 `last_ok_age_s`. Mål: < 60 s (poll 20-30 s + indexjobb). Visas i rapporten (7.2) och larmar vid > 5 min.
 
 Omindexering: `search_reindex(project)` (owner) för flaggat projekt = nollställ `nc_tree.indexed_etag` och kör
-synk med sidindelning (svar `{partial,next}` när budgeten tar slut); manuell, inte automatisk.
+synk med sidindelning (`search_reindex` returnerar dict, så `{partial,next}` går additivt); manuell, inte automatisk.
 
 ### 4.4 Webhook och Activity (senare, valfria)
 
-- Webhook: publik route med hemlig header (jämförelse i konstant tid), rate limit, **ignorerar nyttolasten**
-  (den kan innehålla namn/sökvägar) och sätter bara `wake` på projektets pollkö. Endpoint på publik port ->
-  riktig autentisering (DoD), aldrig bara IP. Rekommendation: bygg inte förrän pollern visat sig för långsam.
+- Webhook: publik route med hemlig header (konstant tid), rate limit, **ignorerar nyttolasten** och sätter bara `wake` på
+  projektets pollkö; riktig autentisering, aldrig bara IP. Bygg inte förrän pollern visat sig för långsam.
 - Activity: bakgrundsloop läser `since=<sista id>` per projekt, skriver `file_events` (7.1) med `source=human`
   när aktören är en annan NC-användare än `memaix-<projekt>`. Aktörsnamnet lagras som given text, aldrig tolkad.
 
@@ -298,9 +292,9 @@ synk med sidindelning (svar `{partial,next}` när budgeten tar slut); manuell, i
 
 Mekanismer (alla behövs, fail closed):
 1. `reindex_project` för flaggat projekt hoppar över `_index_other_files` (`search/index.py:146`); memory/backlog-pass oförändrade.
-2. Vid flaggbyte rensas **både** `file`- och `nc_file`-rader för projektet och NC-synk köar full indexering
+2. Vid aktivering rensas **både** `file`- och `nc_file`-rader för projektet och NC-synk köar full indexering
    (`store.refs()` + `delete`; ingen schemaändring).
-3. Frågetid: `search_all` släpper `nc_file`-träffar för flaggade projekt (gamla rader kan inte läcka) och
+3. Frågetid: `search_all` släpper `nc_file`-träffar för *aktiva* projekt (gamla rader kan inte läcka) och
    `file`-träffar vars ref är state/reserverad som idag (`query.py:127-136`).
 4. Indexkrokarna (`_index_files_write`, `_index_nc_files_write`, `_reindex_*`, server.py:388-513) väljer källtyp
    och lager via routern, inte via verktygsnamn; `nc_files_write` på flaggat projekt ger `file`.
@@ -339,10 +333,9 @@ processen, som `vault_lock`, `vault_fs.py:291`) serialiserar de sekvenser vi sj�
 (flytta gammalt mål till `.trash`, sedan MOVE), `delete`, `restore`. Det räcker eftersom gatewayen är en process
 (samma antagande som `vault_fs.py:291`); risken att en människa ändrar mitt i täcks av `Overwrite: F`/412.
 
-5.5 **Människors parallella ändringar**: en människa som sparar i NC:s webb mitt i en gateway-skrivning ger
-antingen 412 (om `if_match`) eller sist-skriver-vinner med versionshistorik. Det är avsiktligt att *inte* göra `if_match`
-obligatoriskt (skulle bryta "oförändrade argument"); verktygsbeskrivningen rekommenderar `files_stat` -> `files_write(if_match)`
-för redigering av delade filer.
+5.5 **Människors parallella ändringar**: en människa som sparar i NC:s webb mitt i en gateway-skrivning ger 412 (med `if_match`)
+eller sist-skriver-vinner med versionshistorik. `if_match` görs inte obligatoriskt (skulle bryta "oförändrade argument");
+verktygsbeskrivningen rekommenderar `files_stat` -> `files_write(if_match)` för delade filer.
 
 ## 6. Felbeteende, retry, cache, hälsoprov och larm (R6)
 
@@ -372,7 +365,8 @@ läsning/skrivning mot en gammal valvkopia. `uncertain` är ett eget, tydligt fe
 ### 6.3 Read-through-cache (kort, markerad)
 
 - Var: i `NcStore`, per `(project, kanonisk sökväg)`, process-lokalt LRU (max 200 poster / 20 MiB), ingen disk.
-- `files_list`/`files_stat`: TTL 10 s; svaret bär additivt `"cached": true, "age_s": n` när det kom från cachen.
+- `files_list`/`files_stat`: TTL 10 s; varje post bär additivt `"cached": true, "age_s": n` när den kom från cachen
+  (listorna är `list`, så fälten sitter per post, inte överst).
   Skrivning/flytt/radering via gatewayen invaliderar berörd post och föräldramappen direkt.
 - `files_read`: returnerar `str`, kan alltså **inte** bära en markering. Därför valideras läsningar mot servern:
   villkorlig `GET` med `If-None-Match: <etag>` (304 -> cachad text, aldrig inaktuell). Vid NC-avbrott: hårt fel (6.2),
@@ -392,8 +386,7 @@ Ny bakgrundsloop `file_store_health` i `_BACKGROUND_LOOPS` (server_http.py:739),
    `booking.watch_to`, server_http.py:~700). Innehåll: projektnamn, sedan när, felklass (`timeout`/`http 5xx`/`401`),
    aldrig URL, kontonamn, sökväg eller hemlighet. Upprepas var 6:e timme, plus "återställd". 401/403 larmas som
    `auth` direkt (pausar pollern, 4.3).
-5. Om gatewayen själv ligger nere larmar inte loopen: det är väktarens uppgift (6 h-granularitet, oförändrat) eller en
-   extern provare (Kaylee) mot NC. Noteras som kvarvarande lucka.
+5. Ligger gatewayen själv nere larmar inte loopen: det är väktarens uppgift (6 h) eller en extern provare mot NC. Kvarvarande lucka.
 
 ## 7. Tidslinje och rapport (R8)
 
@@ -414,9 +407,8 @@ Nytt `file_events`-lager (SQLite, ny tabell i data-katalogen; **schemaändring, 
 ### 7.2 `file_store_report(project)` (nytt verktyg, collaborator)
 
 Returnerar `{layer, flag, gate, files, bytes, last_write, last_write_by, last_sync_ok_age_s, index_lag_s, storage_up,
-quota_used, quota_total, trash_entries, skipped:{binary,large,invalid}, errors_24h}`. `files`/`bytes` kommer ur `nc_tree`
-(ingen vandring i NC per anrop), kvot ur hälsoprovet. Läser bara; ingen sökväg från serversvar returneras utom `last_write`
-(validerad). Katalog/capabilities: lägg verktyget i `capabilities/catalog.py:224-243` och i användarmanualen.
+quota_used, quota_total, trash_entries, skipped:{binary,large,invalid}, errors_24h}`. `files`/`bytes` ur `nc_tree` (ingen NC-vandring),
+kvot ur hälsoprovet. Läser bara; sökvägar ur serversvar returneras bara validerade. Läggs i `capabilities/catalog.py:224-243` och manualen.
 
 ## 8. Projektskapande och rättigheter (R4)
 
@@ -437,19 +429,24 @@ Saknas (PR 8):
    Drift (delning utan motsvarande roll) rapporteras, rättas inte automatiskt.
 5. **`.trash` i den delade mappen** är synlig/raderbar för människor med skrivrätt i NC (idag likadant). Alternativ: lägg
    `.trash` utanför den delade mappen (kontots rot) och synka-roten i undermapp. Beslut 12.1 (påverkar `_trash_rel`, `files_webdav.py:616`).
-6. Rollback vid fel finns (`_rollback_project`, `:204`): utvidgas att ta bort mappen/delningen; kontot tas bort manuellt som idag.
+6. Rollback vid fel finns (`_rollback_project`, `:204`): utvidgas till mapp/delning; kontot tas bort manuellt som idag.
 7. `single_file_store: true` sätts redan (`:194`); med grinden av händer inget nytt (R10: 9.1).
 
 ## 9. Flaggan, migreringen och omkopplingen (R10)
 
 ### 9.1 Semantik
 
-- `single_file_store: true|false` per projekt (strikt boolean, `files.py:42-55`). Nya projekt: `true` (finns).
-  Befintliga: `false` tills migrerade. Reversibel (9.4). Ny valfri `file_store_freeze: true` (boolean) under migrering.
-- **Effektivt läge** = grind AND flagga AND `files`-resurs AND (ej frysning för skrivande). Grinden
-  `memaix.file_store_routing` ligger i `memaix.yaml`, default **false**, och är det som gör att PR 1-5 kan deployas utan effekt.
-- Omkoppling skriver `acl.yaml` via `AclWriter.set_project_field` (`web/acl_writer.py:61`) och anropar `server.reload_acl()`
-  (`server.py:169`) direkt efteråt (kravet står i `access_admin.py:10`). Ingen omstart.
+- `single_file_store: true|false` per projekt (strikt boolean, `files.py:42-55`; nya projekt `true`, finns) betyder "får
+  inte ha användarfiler i valvet". Det är **aktiveringsmarkören** `file_store_active: true` som slår på routern, och bara
+  `file_store_switch` (nedan) skriver den. Nya projekt: `file_store_active: true` sätts av `create_project` (tomt valv, inget att migrera).
+  Befintliga flaggade projekt har ingen markör och förblir i dagens läge tills de aktiveras. Reversibel (9.4).
+  Valfri `file_store_freeze: true` (boolean) för frysfönster.
+- **Effektivt läge** = grind AND flagga AND markör AND `files`-resurs. Grinden i `memaix.yaml`, default **false**, gör att PR 1-5 deployas utan effekt.
+- **Frysning, aktivering och rollback är en admin-åtgärd inuti gatewayen** (ny auditerad admin-väg/verktyg `file_store_switch(project,
+  action)`, owner+admin, MFA-skyddad webb-adminroute som övriga admin_write): den skriver `acl.yaml` via `AclWriter`
+  (`web/acl_writer.py:61,70`), håller `vault_lock` och anropar `server.reload_acl()` (`server.py:169`, kravet i `access_admin.py:10`) i
+  *samma process*. `reload_acl` och `vault_lock` når inte en annan process, så ett fristående skript kan inte göra detta;
+  `scripts/migrate_vault_files_to_nextcloud.py` kopierar och jämför bara.
 
 ### 9.2 Migreringsväg (per projekt)
 
@@ -458,14 +455,15 @@ Saknas (PR 8):
    versions-DAV ok, kvot räcker. Allt oklart stoppar.
 2. **Backup**: git-commit av valvet (`gitvault`) + tarball; `migrate`-manifestet (sökväg + sha256) sparas. Migreringen raderar
    aldrig något (`files_migrate.py:14`).
-3. **Frysfönster**: `file_store_freeze: true` + `reload_acl()`. Skrivning/flytt/radering nekas med fast text; läsning mot valvet.
-   (Frysflaggan, inte `vault_lock`, eftersom `migrate`-skriptet är en annan process, `vault_fs.py:287`.)
+3. **Frysfönster**: `file_store_switch(freeze)` (in-process, 9.1): skrivning/flytt/radering nekas med fast text; läsning mot valvet
+   (läget är ännu `vault`).
 4. **Kopiera**: `migrate(apply=True)`: `create_only` PUT, läser tillbaka, jämför sha256, `conflict` rörs inte, filer >50 MiB
    rapporteras `too_large` (`:28`). Körs om tills bara `migrated`/`already` återstår.
 5. **Kontroll 100 %**: ny jämförelse läser *båda* sidor och jämför mängd, antal och sha256 per fil (inte bara det som just
    skrevs); resultatet sparas som rapport. Utan 100 % ingen omkoppling.
-6. **Omkoppling (atomär per projekt)**: i en process, medan `vault_lock(<valv>)` hålls (`vault_fs.py:291`): rensa
-   `file`/`nc_file`-index (4.5), sätt `single_file_store: true` och ta bort frysflaggan i **en** `AclWriter.update`, kör `reload_acl()`.
+6. **Aktivering (atomär per projekt)**: `file_store_switch(activate)` i gatewayprocessen, medan `vault_lock(<valv>)` hålls
+   (`vault_fs.py:291`): rensa `file`/`nc_file`-index (4.5) och köa full NC-synk, sätt `single_file_store` + `file_store_active: true`
+   och ta bort frysflaggan i **en** `AclWriter.update`, kör `reload_acl()`.
    VaultStore-skrivningar läser läget igen *inuti* sitt eget `vault_lock` (routern 2.2 punkt 1); ett anrop som redan passerat
    routern med gammalt läge får därför vänta på låset och ser det nya läget. NcStore-skrivningar kontrollerar likadant vid rollback.
    Pågående anrop vilar på den `acl`-ögonblicksbild de fick (`_get_acl()`), ny ögonblicksbild efter `reload_acl()`.
@@ -482,7 +480,7 @@ anropar valvfunktionen direkt (ersätter `_guard_single_store` när grinden är 
 
 ### 9.4 Rollback
 
-- **Före första skrivningen efter omkopplingen**: flagga av + `reload_acl()`; valvet är komplett (aldrig raderat). Omedelbart.
+- **Före första skrivningen efter omkopplingen**: `file_store_switch(rollback)` (markör av + `reload_acl()`); valvet är komplett (aldrig raderat). Omedelbart.
 - **Efter**: NC har nyare innehåll. `file_events` ger exakt vilka sökvägar som ändrats sedan omkopplingen; ett omvänt kopieringsverktyg
   (NC -> valv, `files_migrate.reverse`) skriver bara om valvets sha256 fortfarande är manifestets (annars `conflict`, rörs inte).
   Alltså är återställning **inte gratis efter första skrivningen**; det är därför "reversibel" gäller med det verktyget (beslut 12.1).
@@ -559,15 +557,15 @@ och `If-Match` ger 412; avbruten PUT lämnar ingen halv fil; MOVE `Overwrite: T`
 | 5 | `feat(Files)`: flytt/radering/restore/ångra/indexkrokar via routern | `files_move/delete`, `trash_restore` (policy för vault-post), `_undo_*`, `SEARCH_REINDEX_HOOKS`, dubblettskydd frågetid | ~350 + ~450 | **hög** (data) | 4 | ingen (grind av) |
 | 6 | `feat(Search)`: NC-synk (ETag-pollning), `nc_tree`, reindex med sidindelning, rensning av `file`/`nc_file`-rader | `search/nc_sync.py`, loop i `server_http.py`, `search_reindex`, `store.rename_ref`/`updated_at` | ~650 + ~550 | hög (schema, last) | 5, schema-OK, Wash-verifiering 4.2 | pollern körs bara för flaggade projekt med grind på |
 | 7 | `feat(Files)`: hälsoprov, larm, `file_store_report` (+ ev. Activity-flöde) | loop, `file_store_health`, kanalanrop, rapportverktyg, katalog, manual | ~450 + ~350 | medel | 6 | larm bara för flaggade projekt |
-| 8 | `feat(Files)`: provisionering R4 + migreringsverktyg v2 | mapp + delning + `nextcloud_user`-fält + rollmappning, `files_migrate`: frysflagga, jämförelse, `reverse`, omkopplings-skript, runbook | ~500 + ~400 | hög (rättigheter, data) | 5-7 | ingen tills ett projekt migreras |
+| 8 | `feat(Files)`: provisionering R4 + migreringsverktyg v2 | mapp + delning + `nextcloud_user`-fält + rollmappning, `file_store_switch` (freeze/activate/rollback), `files_migrate`: jämförelse, `reverse`, körbok | ~500 + ~400 | hög (rättigheter, data) | 5-7 | ingen tills ett projekt migreras |
 | 9 | (senare) `standard.yaml` | `standard_check/audit` bakom hooken i PR 4 | separat design | - | 4 | - |
 
-Totalt ungefär 3 400 rader kod + 3 500 testrader över 8 PR:ar. PR 1 och 2 kan göras parallellt i varsin worktree
-(PR 2 behöver bara adapterns gränssnitt, inte felhärdningen). Dokumentuppdatering (AI-CLIENTS.md, FEATURE-NEXTCLOUD-BACKEND.md, USER-MANUAL, katalog) ingår i
+Totalt ca 3 400 rader kod + 3 500 testrader över 8 PR:ar; PR 1 och 2 kan byggas parallellt i varsin worktree. Dokumentuppdatering (AI-CLIENTS.md, FEATURE-NEXTCLOUD-BACKEND.md, USER-MANUAL, katalog) ingår i
 respektive PR (AGENTS.md §6b.3). Efter varje merge: SonarQube-passet.
 
-Grinden slås på först när PR 1-7 är mergade, Wash godkänt, och ett *testprojekt* migrerats (9.2). Därefter ett projekt i taget,
-Jimmy bestämmer ordningen.
+Grinden slås på först när PR 1-7 är mergade och Wash godkänt; den ändrar då ingenting förrän ett projekt **aktiveras** med
+`file_store_switch` (9.2), först ett testprojekt, sedan ett i taget i den ordning Jimmy väljer. Alternativet (bara grind + flagga) hade
+omkopplat alla redan flaggade projekt samtidigt utan förkontroll, och de hade tappat `nc_file`-sökträffar tills pollern hunnit ikapp.
 
 ### 11.2 Testplan
 
@@ -579,23 +577,24 @@ Jimmy bestämmer ordningen.
 - **Kontraktssvit** (3.3) mot båda lagren; **nekandematris** (ingen grant, reader, disabled, andra projektets token, service-klient utanför lista);
   **fail-closed-tester** (ickebool, tom, NUL, look-alikes); **dubbletter** (migrerat projekt: sök ger varje fil en gång); **retry**
   (tvetydig PUT -> probe, aldrig dubbel); **omkoppling** (trådad skrivning under flip hamnar i rätt lager).
-- **Integration (Wash)**: 10.5, mot riktig NC 32, med staging-projekt och testkopia av ett riktigt valv.
-- **Prestanda**: mät p50/p95 per verktyg valv vs NC; 1 000 filer/50 mappar: vilopollning = 1 anrop, en ändrad fil <= djup+1 PROPFIND,
-  full omindexering tid och minne, `files_search` med tak (antal HTTP-anrop), samtidiga 8 anrop.
+- **Integration (Wash)**: 10.5, riktig NC 32, staging-projekt och testkopia av ett valv.
+- **Prestanda**: p50/p95 per verktyg valv vs NC; 1 000 filer/50 mappar: vilopollning = 1 anrop, en ändrad fil <= djup+1 PROPFIND,
+  tid/minne för full omindexering, HTTP-anrop per `files_search`, 8 samtidiga anrop.
 
 ## 12. Öppna beslut och risker
 
 ### 12.1 Beslut som Jimmy måste ta före bygget
 
-1. **Grinden** `memaix.file_store_routing` (default av) som förutsättning för att deploya PR 1-5 utan effekt. Rekommenderas starkt.
+1. **Grind + aktiveringsmarkör** (`memaix.file_store_routing` default av, plus `file_store_active` per projekt som bara `file_store_switch` skriver).
+   Alternativ: grinden som projektlista, eller en körbok som förkontrollerar och reindexerar *alla* redan flaggade projekt vid grind-på. Markör rekommenderas.
 2. **Schemaändringar** (kräver ja): nya tabeller `nc_tree`, `nc_sync_state`, `file_store_health`, `file_events`; ev. kolumner `client`/`bytes` i `actions`
-   (rekommendation: nej, text i summary). **Källtyp** `file` (rekommenderas) eller `nc_file` för flaggade projekt. **Var `.trash` bor** (kvar i projektmappen, eller kontots rot).
+   (rekommendation: nej, text i summary). **Källtyp** `file` (rekommenderas) eller `nc_file` för aktiva projekt. **Var `.trash` bor** (projektmappen eller kontots rot).
 3. **Hur ETag och "cached" exponeras**: rekommendation additivt (`files_list`, `files_stat`, valfria argument), `files_read`/`files_write` orörda. Alternativ med
    dict-returer bryter schemat och förs inte utan separat beslut. Stale-läsning vid avbrott = nytt verktyg, eller aldrig.
 4. **Gamla vaultposter i soptunnan** i flaggat projekt: neka återställning (rekommenderas, enklast) eller kopiera till NC.
 5. **Omvänd migrering som rollback** (`files_migrate.reverse`, byggs i PR 8) är det enda sättet att backa efter första skrivningen.
 6. **NC-användarmappning och rättigheter** (8): `users.<id>.nextcloud_user`, reader=1/collaborator=15/owner=31, drift bara rapporterad.
-7. Skall Activity-flödet (vem) och webhooken byggas, eller räcker pollning + egna händelser? Rekommendation: pollning först, Activity i PR 7 om Wash bekräftar API:t, webhook inte alls förrän den behövs.
+7. Activity-flöde (vem) och webhook? Rekommendation: pollning först, Activity i PR 7 om Wash bekräftar API:t, webhook inte förrän den behövs.
 8. `untrusted: true` på NC-sökträffar (10.2).
 
 ### 12.2 Risker
@@ -609,7 +608,6 @@ Jimmy bestämmer ordningen.
 | Samtidighet med människor | medel | `If-Match`, versionshistorik, `Overwrite: F`; sist-skriver-vinner kvarstår för anrop utan `if_match` |
 | Kvot: `.trash` + versioner räknas mot 2 GB; autorensning av som standard | medel | rapport visar kvot, larm vid 80 %; kvot kan höjas i provisioneringsblocket (`occ_ssh` tillåter max 20 GB) |
 | Rankingen ändras när indexet täcker hela NC (oordnad kandidatgräns, ingen `ORDER BY rank`) | medel | dokumenterad (4.1); separat uppgift att rätta; mät före/efter på ett migrerat testprojekt |
-| Index-/namnskuggning: mänsklig `memory/`-mapp i NC, NFC/NFD, skiftläge | låg-medel | förkontroll (9.2), NFC-uppslag (10.3) |
 | Frysfönster och omkoppling i en process (`vault_lock` når inte andra processer) | medel | frysflagga + enprocess-gateway (som idag); kontrolleras i granskning |
 | Obekräftade NC 32-antaganden (ETag-propagering, `sync-collection`, `.part`-skrivning, webhook-app, Activity) | medel | Wash verifierar *före* PR 6; designen faller tillbaka på full `Depth:1`-trädvandring med sparad markör om propagering saknas |
-| Originalkravet ej läst i fulltext | låg | stäm av punkterna R1-R10 mot filen före PR 1 |
+| Originalkravet ej läst i fulltext; namnskuggning (NFC/NFD, `memory/` i NC) | låg | stäm R1-R10 mot filen före PR 1; förkontroll (9.2), NFC-uppslag (10.3) |
