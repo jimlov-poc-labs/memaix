@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from datetime import date, timedelta
 from urllib.parse import quote, unquote, urlsplit
 
@@ -59,7 +60,12 @@ MAX_TREE_ENTRIES = 10_000
 MAX_TREE_DEPTH = 64
 
 _SHARE_ID_RE = re.compile(r"\d{1,20}")
+PUBLIC_SHARE_TYPES = frozenset({"3", "4"})  # link, e-mail link (token); 0/1 = user/group are not public
 _MOVE_ATTEMPTS = 5
+
+
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
 
 
 class AdapterError(Exception):
@@ -512,15 +518,24 @@ class WebDavFilesAdapter:
             raise AdapterError("share request failed") from None
 
     def list_shares(self, path: str, *, subfiles: bool = False) -> list[dict]:
-        """Public link shares (shareType 3) on *path*, and with subfiles on
-        everything below it. Lists the account's own shares and filters by path
-        here: OCS's own subfiles filter is not recursive, so relying on it could
-        miss a link deep in a folder. reshares=true so links made by other
-        users on files in this folder are listed too (to be verified against a
-        real Nextcloud). Returns {"id", "expires"} -- never the
-        token or URL. Any error raises: a share that might be missed must stop
-        the caller."""
-        rel = unquote(_safe_rel(path))
+        """Public link shares (shareType 3 = link, 4 = e-mail link with a token)
+        on *path*, and with subfiles on everything below it. User and group
+        shares (0/1) are not public and are not listed. Lists the account's own
+        shares and filters by path here: OCS's own subfiles filter is not
+        recursive, so relying on it could miss a link deep in a folder.
+        reshares=true so links made by other users on files in this folder are
+        listed too (to be verified against a real Nextcloud). Paths are compared
+        as NFC with no trailing slash on BOTH sides. Returns {"id", "expires"}
+        -- never the token or URL. Any error raises: a share that might be
+        missed must stop the caller."""
+        return self._shares_at(unquote(_safe_rel(path)), subfiles)
+
+    def list_trash_shares(self, trash_path: str, *, subfiles: bool = False) -> list[dict]:
+        """list_shares for an object already in .trash (the re-check after the
+        MOVE). Only reachable with a server-built trash path."""
+        return self._shares_at(unquote(self._trash_rel(trash_path)), subfiles)
+
+    def _shares_at(self, rel: str, subfiles: bool) -> list[dict]:
         endpoint, folder = self._ocs_context()
         base = "/" + "/".join(x for x in (folder, rel) if x)
         resp = self._ocs_request("GET", endpoint, params={"reshares": "true"})
@@ -538,10 +553,11 @@ class WebDavFilesAdapter:
 
     @staticmethod
     def _share_matches(row, base: str, subfiles: bool) -> bool:
-        if not isinstance(row, dict) or str(row.get("share_type")) != "3":
+        if not isinstance(row, dict) or str(row.get("share_type")) not in PUBLIC_SHARE_TYPES:
             return False
-        shared = str(row.get("path") or "").rstrip("/")
-        return shared == base or (subfiles and shared.startswith(base + "/"))
+        shared = _nfc(str(row.get("path") or "")).rstrip("/")
+        want = _nfc(base).rstrip("/")
+        return shared == want or (subfiles and shared.startswith(want + "/"))
 
     @staticmethod
     def _share_summary(row: dict) -> dict:

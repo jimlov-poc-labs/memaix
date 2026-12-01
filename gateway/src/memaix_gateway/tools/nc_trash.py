@@ -132,10 +132,11 @@ def _page_int(value, name: str, low: int, high: int | None) -> int:
 
 # --------------------------------------------------------------- the trash move
 
-def _revoke_shares(files, rel: str, kind: str) -> dict:
-    """Revoke every public link on the object (and below it, for a folder).
-    Aborts BEFORE anything is moved if the listing fails; if a revocation
-    fails half-way, says exactly how many were revoked."""
+def _revoke_shares(files, rel: str, kind: str) -> list[dict]:
+    """Revoke every public link (link and e-mail link) on the object (and below
+    it, for a folder). Aborts BEFORE anything is moved if the listing fails; if
+    a revocation fails half-way, says exactly how many were revoked. User and
+    group shares are not public and are left alone."""
     shares = _storage(files.list_shares, rel, subfiles=kind == "dir")
     for done, share in enumerate(shares):
         try:
@@ -145,7 +146,39 @@ def _revoke_shares(files, rel: str, kind: str) -> dict:
                 f"{done} of {len(shares)} public share links were revoked, then revoking failed; "
                 "nothing was moved or deleted; try again"
             ) from None
-    return _share_summary(shares)
+    return shares
+
+
+def _move_back(files, trash_path: str, rel: str) -> bool:
+    try:
+        files.restore_from_trash(trash_path, rel)
+    except Exception:  # noqa: BLE001
+        logger.exception("moving the object back out of the trash failed")
+        return False
+    return True
+
+
+def _recheck_shares(files, rel: str, trash_path: str, kind: str) -> list[dict]:
+    """After the MOVE: list the public links on the object at its new place and
+    revoke any that are left (a link made in the meantime, or one the first
+    listing missed). If that cannot be verified or done, the object goes back
+    (fail closed) and the delete is refused."""
+    try:
+        late = files.list_trash_shares(trash_path, subfiles=kind == "dir")
+        for share in late:
+            files.delete_share(share["id"])
+    except Exception:  # noqa: BLE001 - adapter/requests text must not reach the client
+        logger.exception("public share links could not be verified after the move")
+        if _move_back(files, trash_path, rel):
+            raise ValueError(
+                "public share links could not be verified or revoked after the move; "
+                "the object was moved back and nothing was deleted; try again"
+            ) from None
+        raise ValueError(
+            "public share links could not be verified or revoked after the move and the move back failed: "
+            "the object is in the trash area; ask an admin"
+        ) from None
+    return late
 
 
 def _move_to_trash(files, rel: str, trash_path: str, revoked: int) -> None:
@@ -179,11 +212,12 @@ def _trash_object(files, trash, *, project: str, user: str, client_id: str, rel:
     trash_id = secrets.token_hex(8)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     trash_path = f".trash/{stamp}-{trash_id}/{rel}"
-    shares = _revoke_shares(files, rel, kind)
-    _move_to_trash(files, rel, trash_path, shares["count"])
+    revoked = _revoke_shares(files, rel, kind)
+    _move_to_trash(files, rel, trash_path, len(revoked))
+    revoked = revoked + _recheck_shares(files, rel, trash_path, kind)
     return _record_or_roll_back(
         files, trash, rel, trash_path, trash_id=trash_id, project=project, store=STORE_NAME, kind=kind,
-        file_count=count, deleted_by=user, client_id=client_id, reason=reason, shares_revoked=shares,
+        file_count=count, deleted_by=user, client_id=client_id, reason=reason, shares_revoked=_share_summary(revoked),
     )
 
 
@@ -211,7 +245,7 @@ def nc_files_delete(
     _flag(protected, "protected")
     if expected_count is not None and (not isinstance(expected_count, int) or isinstance(expected_count, bool) or expected_count < 0):
         raise ValueError("expected_count must be a non-negative integer")
-    _supports(_files, "stat", "walk_tree", "list_shares", "delete_share", "move_to_trash", "restore_from_trash")
+    _supports(_files, "stat", "walk_tree", "list_shares", "list_trash_shares", "delete_share", "move_to_trash", "restore_from_trash")
     rel = clean_path(path)
     _require_protected_ok([rel], protected)
     kind, paths = _count_target(_files, rel)
@@ -297,7 +331,7 @@ def nc_files_move(
     _flag(overwrite, "overwrite")
     _flag(check_references, "check_references")
     _flag(protected, "protected")
-    _supports(_files, "stat", "walk_tree", "list_shares", "delete_share", "move", "move_to_trash", "restore_from_trash", "iter_tree")
+    _supports(_files, "stat", "walk_tree", "list_shares", "list_trash_shares", "delete_share", "move", "move_to_trash", "restore_from_trash", "iter_tree")
     src, dst = clean_path(from_path), clean_path(to_path)
     kind, involved, target_exists = _plan_move(_files, src, dst, overwrite, protected)
     shares = _share_summary(_storage(_files.list_shares, src, subfiles=kind == "dir"))

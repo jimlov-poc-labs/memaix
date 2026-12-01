@@ -60,6 +60,10 @@ class _Nc:
         self.fail_move = False
         self.fail_share_delete_after: int | None = None
         self._deleted_shares = 0
+        self.timeout_after_move: str | None = None  # "ok": MOVE done, then a timeout; "dead": ... and storage stays unreachable
+        self.propfind_dead = False
+        self.after_move = None  # callable run after a successful MOVE (simulates a race)
+        self.timeouts: list[tuple[str, object]] = []
 
     # -- helpers
     def put(self, rel: str, data: bytes = b"x") -> None:
@@ -102,6 +106,7 @@ class _Nc:
 
     def request(self, method, url, **kw):
         self.calls.append((method, url, kw.get("headers", {})))
+        self.timeouts.append((method, kw.get("timeout")))
         if "/ocs/" in url:
             if method == "GET":
                 self.ocs_params.append(kw.get("params"))
@@ -109,6 +114,8 @@ class _Nc:
         rel = unquote(url[len(BASE):]).rstrip("/") if url.startswith(BASE) else None
         assert rel is not None, url
         if method == "PROPFIND":
+            if self.propfind_dead:
+                raise OSError("connection reset https://h/remote.php/dav/files/u/")
             if rel and not self.exists(rel):
                 return _Resp(404)
             return self._xml(rel, kw["headers"]["Depth"])
@@ -150,6 +157,11 @@ class _Nc:
         for sh in self.shares:  # a share follows the file
             if sh["path"] == "/" + rel or sh["path"].startswith("/" + rel + "/"):
                 sh["path"] = "/" + dst + sh["path"][len(rel) + 1:]
+        if self.after_move is not None:
+            self.after_move(dst)
+        if self.timeout_after_move:
+            self.propfind_dead = self.timeout_after_move == "dead"
+            raise TimeoutError("timed out https://h/remote.php/dav/files/u/")
         return _Resp(201)
 
     def _ocs(self, method, url):
@@ -824,7 +836,7 @@ def test_server_registers_tools_and_catalog():
 def test_share_listing_asks_for_reshares(acl, ad, nc, trash):
     nc.put("a.md", b"1")
     rm(acl, ad, trash, "carl", "a.md")
-    assert nc.ocs_params == [{"reshares": "true"}]
+    assert nc.ocs_params == [{"reshares": "true"}, {"reshares": "true"}]  # before the move and the re-check after it
 
 
 def test_refused_undo_does_not_consume_the_action(acl, ad, nc, trash, tmp_path, monkeypatch):
@@ -885,3 +897,141 @@ def test_through_the_real_server_wrappers(acl, ad, nc, trash, tmp_path, monkeypa
     with pytest.raises(AccessDenied):
         server.nc_files_delete("p", "e/a.md", "nope")
     assert "e/a.md" in nc.files
+
+
+# ======================================================== review round (Simon) ==
+# A / F: shares found across unicode forms, type 4 revoked, re-check after the MOVE
+
+import unicodedata  # noqa: E402
+
+
+def _nfc(s: str) -> str:
+    return unicodedata.normalize("NFC", s)
+
+
+class _NfcNc(_Nc):
+    """Like real Nextcloud: incoming DAV paths are stored/looked up as NFC."""
+
+    def request(self, method, url, **kw):
+        if url.startswith(BASE):
+            url = BASE + quote(_nfc(unquote(url[len(BASE):])), safe="/")
+        headers = kw.get("headers")
+        if headers and "Destination" in headers:
+            kw = {**kw, "headers": {**headers, "Destination": BASE + quote(_nfc(unquote(headers["Destination"][len(BASE):])), safe="/")}}
+        return super().request(method, url, **kw)
+
+
+@pytest.fixture()
+def ncu():
+    return _NfcNc()
+
+
+@pytest.fixture()
+def adu(ncu):
+    return WebDavFilesAdapter(BASE, "u", "pw", _http=ncu)
+
+
+def test_list_shares_matches_across_unicode_forms(ad, nc):
+    nfc = _nfc("Åsa/rapport.md")
+    nc.add_share(nfc)
+    found = ad.list_shares(unicodedata.normalize("NFD", nfc))
+    assert len(found) == 1
+
+
+def test_list_shares_matches_nfd_share_path_and_trailing_slash(ad, nc):
+    nc.add_share(unicodedata.normalize("NFD", "Åsa") + "/")
+    found = ad.list_shares("Åsa")
+    assert len(found) == 1
+
+
+def test_list_shares_includes_email_links_but_not_user_or_group_shares(ad, nc):
+    nc.add_share("a.md", share_type=3)
+    nc.add_share("a.md", share_type=4)
+    nc.add_share("a.md", share_type=0)
+    nc.add_share("a.md", share_type=1)
+    found = ad.list_shares("a.md")
+    assert [s["id"] for s in found] == ["100", "101"]
+
+
+def test_delete_with_nfd_path_still_revokes_the_share(acl, adu, ncu, trash):
+    nfc = _nfc("Åsa/rapport.md")
+    ncu.put(nfc, b"1")
+    ncu.add_share(nfc)
+    out = rm(acl, adu, trash, "carl", unicodedata.normalize("NFD", nfc))
+    assert out["shares_revoked"]["count"] == 1
+    assert ncu.shares == []
+
+
+def test_move_reports_shares_across_unicode_forms(acl, adu, ncu, trash):
+    nfc = _nfc("Åsa/rapport.md")
+    ncu.put(nfc, b"1")
+    ncu.add_share(nfc)
+    out = mv(acl, adu, trash, "carl", unicodedata.normalize("NFD", nfc), "Åsa/ny.md")
+    assert out["shares"]["count"] == 1
+
+
+def test_delete_revokes_email_link_but_leaves_user_and_group_shares(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md", share_type=3)
+    nc.add_share("a.md", share_type=4)
+    nc.add_share("a.md", share_type=0)
+    nc.add_share("a.md", share_type=1)
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert out["shares_revoked"]["count"] == 2
+    assert sorted(s["share_type"] for s in nc.shares) == [0, 1]
+
+
+def _late_share(nc, share_type=3):
+    """A public link that appears AFTER the first listing (a race with another user)."""
+    done = []
+
+    def hook(dst):
+        if not done:
+            done.append(1)
+            nc.add_share(dst, share_type=share_type)
+
+    nc.after_move = hook
+
+
+def test_public_share_appearing_during_the_move_is_revoked_afterwards(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    _late_share(nc)
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert nc.shares == []
+    assert out["shares_revoked"]["count"] == 1
+
+
+def test_late_share_that_cannot_be_revoked_moves_the_object_back(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    _late_share(nc)
+    nc.fail_share_delete_after = 0
+    with pytest.raises(ValueError, match="public share link") as exc:
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "a.md" in nc.files
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+    assert ".trash" not in str(exc.value)
+
+
+def test_late_folder_share_below_is_found_with_subfiles(acl, ad, nc, trash):
+    nc.put("d/sub/a.md", b"1")
+    _late_share(nc, share_type=4)
+    rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=1)
+    assert nc.shares == []
+
+
+def test_unverifiable_share_state_after_the_move_moves_the_object_back(acl, ad, nc, trash, monkeypatch):
+    nc.put("a.md", b"1")
+
+    def boom(*a, **k):
+        raise fw.AdapterError("share listing failed (HTTP 500)")
+
+    monkeypatch.setattr(ad, "list_trash_shares", boom)
+    with pytest.raises(ValueError, match="public share link"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "a.md" in nc.files
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+def test_trash_share_listing_is_only_for_trash_paths(ad):
+    with pytest.raises(ValueError):
+        ad.list_trash_shares("docs/a.md")
