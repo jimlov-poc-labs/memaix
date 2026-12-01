@@ -23,6 +23,7 @@ from memaix_gateway.safety.audit import AuditLog
 from memaix_gateway.search.store import EmbeddingStore
 from memaix_gateway.timeline.store import ActionsStore
 from memaix_gateway.tools import files as t_files
+from memaix_gateway.tools import files_routed
 from memaix_gateway.tools import nc_files as t_nc
 
 ACTIVE = {"single_file_store": True, "file_store_active": True}
@@ -254,11 +255,15 @@ def test_gate_off_never_touches_the_router_or_the_metadata_backend(env, monkeypa
         raise AssertionError("router or NcStore used with the gate off")
 
     monkeypatch.setattr(file_store, "route", boom)
-    monkeypatch.setattr(file_store, "NcStore", boom)
+    monkeypatch.setattr(files_routed, "NcStore", boom)
     server.files_list("proj", "docs")
     server.files_read("proj", "docs/v.md")
     server.files_search("proj", "vault")
-    assert [c for c in env.backend.calls if c[0] in ("stat", "list", "read", "search")] == []
+    server.nc_files_list("proj")
+    server.nc_files_read("proj", "x")
+    server.nc_files_search("proj", "alpha")
+    assert [c for c in env.backend.calls if c[0] in ("stat", "list", "read")] == []
+    assert [c[0] for c in env.backend.calls if c[0] == "search"] == ["search"]  # only nc_files_search's own call
 
 
 def test_gate_off_nc_tools_still_use_the_legacy_adapter_calls(env):
@@ -504,10 +509,29 @@ def test_search_of_a_state_dir_goes_to_the_vault_without_the_marker(on):
     assert "untrusted" not in hits[0]
 
 
-def test_search_error_is_a_fixed_text(on):
+def test_a_too_large_search_keeps_its_legacy_text(on):
     on.backend.fail = dav.SearchTooLarge("too_large: narrow the path")
+    with pytest.raises(ValueError, match="^too_large: narrow the path$"):
+        server.files_search("proj", "alpha")
+
+
+def test_a_too_large_tree_keeps_its_legacy_text(on):
+    on.backend.fail = dav.TreeTooLarge("many")
+    with pytest.raises(ValueError, match="^too_large: narrow the path$"):
+        server.files_search("proj", "alpha")
+
+
+def test_a_transport_failure_in_search_is_unavailable_with_the_clients_path(on):
+    on.backend.fail = dav.TransportError("down")
     with pytest.raises(ValueError, match="^unavailable: '/': file storage unavailable$"):
         server.files_search("proj", "alpha")
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "x" * 201])
+def test_routed_search_refuses_an_empty_or_long_query_with_the_adapters_text(on, bad):
+    with pytest.raises(ValueError, match="^query must be 1-200 characters$"):
+        server.files_search("proj", bad)
+    assert on.backend.calls == []
 
 
 def test_nextcloud_search_has_its_own_lower_rate_limit(on):

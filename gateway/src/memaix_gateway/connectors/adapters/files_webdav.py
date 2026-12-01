@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
+from dataclasses import dataclass
 from datetime import date, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, quote_from_bytes, unquote, unquote_to_bytes, urlsplit
@@ -344,6 +345,24 @@ def _prop_text(response, name: str) -> str | None:
     return el.text.strip() if el is not None and el.text else None
 
 
+@dataclass(frozen=True)
+class _MetaRow:
+    """One PROPFIND answer with the properties the file store wants (each None when absent or malformed)."""
+
+    href: str
+    is_dir: bool
+    size: int | None
+    etag: str | None
+    modified: str | None
+    fileid: str | None
+
+    def info(self) -> dict:
+        return {
+            "type": "dir" if self.is_dir else "file", "size": self.size, "etag": self.etag,
+            "modified": self.modified, "fileid": self.fileid,
+        }
+
+
 class WebDavFilesAdapter:
     """Implements connectors.base.FilesBackend against a WebDAV collection."""
 
@@ -661,10 +680,10 @@ class WebDavFilesAdapter:
             parsed.append((unquote(href_el.text.rstrip("/")), is_dir, size))
         return parsed
 
-    def _propfind_meta(self, rel: str, depth: str) -> list[dict]:
-        """Like _propfind, with etag / modified / fileid (each None when absent or malformed)."""
+    def _propfind_meta(self, rel: str, depth: str) -> list[_MetaRow]:
+        """Like _propfind, with etag / modified / fileid."""
         root = self._propfind_root(rel, depth, _PROPS_BODY)
-        rows: list[dict] = []
+        rows: list[_MetaRow] = []
         for response in root:
             if not response.tag.endswith("response"):
                 continue
@@ -674,14 +693,14 @@ class WebDavFilesAdapter:
             is_dir = any(e.tag.endswith("collection") for e in response.iter())
             size_text = _prop_text(response, "getcontentlength")
             rows.append(
-                {
-                    "href": unquote(href.rstrip("/")),
-                    "is_dir": is_dir,
-                    "size": int(size_text) if size_text and size_text.isdigit() and not is_dir else None,
-                    "etag": clean_etag(_prop_text(response, "getetag")),
-                    "modified": _clean_modified(_prop_text(response, "getlastmodified")),
-                    "fileid": _clean_fileid(_prop_text(response, "fileid")),
-                }
+                _MetaRow(
+                    unquote(href.rstrip("/")),
+                    is_dir,
+                    int(size_text) if size_text and size_text.isdigit() and not is_dir else None,
+                    clean_etag(_prop_text(response, "getetag")),
+                    _clean_modified(_prop_text(response, "getlastmodified")),
+                    _clean_fileid(_prop_text(response, "fileid")),
+                )
             )
         return rows
 
@@ -695,11 +714,7 @@ class WebDavFilesAdapter:
             return None
         if not rows:
             raise AdapterError(_MSG_UNREADABLE_STORAGE)
-        row = rows[0]
-        return {
-            "type": "dir" if row["is_dir"] else "file", "size": row["size"], "etag": row["etag"],
-            "modified": row["modified"], "fileid": row["fileid"],
-        }
+        return rows[0].info()
 
     def list_info(self, path: str = "/") -> list[dict]:
         """list_files with etag and modified per entry (a missing folder raises NotFound)."""
@@ -707,18 +722,13 @@ class WebDavFilesAdapter:
         rows = self._propfind_meta(rel, "1")
         if not rows:
             return []
-        self_href = min(rows, key=lambda r: r["href"].count("/"))["href"]
+        self_href = min(rows, key=lambda r: r.href.count("/")).href
         entries = []
         for row in rows:
-            name = row["href"].rsplit("/", 1)[-1]
-            if row["href"] == self_href or not name or (rel == "" and is_trash_name(name)):
+            name = row.href.rsplit("/", 1)[-1]
+            if row.href == self_href or not name or (rel == "" and is_trash_name(name)):
                 continue
-            entries.append(
-                {
-                    "name": name, "type": "dir" if row["is_dir"] else "file", "size": row["size"],
-                    "etag": row["etag"], "modified": row["modified"],
-                }
-            )
+            entries.append({"name": name, **{k: v for k, v in row.info().items() if k != "fileid"}})
         return sorted(entries, key=lambda e: (e["type"] == "file", e["name"]))
 
     def _stat_rel(self, rel: str) -> dict | None:

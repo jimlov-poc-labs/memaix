@@ -36,6 +36,7 @@ from .tools import nc_files as t_nc
 from .tools.nc_trash import PROTECTED_OVERWRITE_MSG
 
 LAYER_NEXTCLOUD = "nextcloud"
+LAYER_VAULT = "vault"
 GATE_KEY = "file_store_routing"
 ACTIVE_KEY = "file_store_active"
 FREEZE_KEY = "file_store_freeze"
@@ -67,6 +68,8 @@ _MESSAGES = {
     "unsupported": "not supported by this file store",
     "wrong_layer": "path belongs to the other file layer",
     "cross_store": "moved across stores is not supported",
+    "search_too_large": "too_large: narrow the path",
+    "invalid_query": f"query must be 1-{dav.MAX_QUERY_CHARS} characters",
 }
 
 
@@ -115,15 +118,15 @@ def file_store_mode(acl: Acl, project: str, memaix_cfg: dict | None = None) -> s
     Everything else is "vault" (today's behaviour). A non-boolean gate or marker
     raises FileStoreError("invalid_config")."""
     if not gate_on(memaix_cfg):
-        return "vault"
+        return LAYER_VAULT
     if not acl.resource(project, "files"):
-        return "vault"
+        return LAYER_VAULT
     active = _strict_bool(acl.resource(project, ACTIVE_KEY))
     try:
         single = t_files.single_file_store(acl, project)
     except ValueError:
         raise FileStoreError("invalid_config") from None
-    return "nextcloud" if (active and single) else "vault"
+    return LAYER_NEXTCLOUD if (active and single) else LAYER_VAULT
 
 
 def is_frozen(acl: Acl, project: str) -> bool:
@@ -186,17 +189,17 @@ def _layer_for(parts: tuple[str, ...], op: str) -> tuple[str, str]:
     """(layer, reason) for a cleaned path in nextcloud mode. Raises FileStoreError for the
     paths that go nowhere: reserved names and look-alikes of owner-managed state."""
     if not parts:
-        return "nextcloud", "root"
+        return LAYER_NEXTCLOUD, "root"
     if t_files._is_exact_state(parts) or vault_fs.is_profile(parts):
-        return "vault", "state"
+        return LAYER_VAULT, "state"
     if len(parts) == 1 and parts[0] in t_files._STATE_DIRS and op in READ_OPS:
-        return "vault", "state_dir"
+        return LAYER_VAULT, "state_dir"
     # Look-alikes (Memory/x, MEMORY~1, folded forms): over-blocked, never sent to Nextcloud.
     if vault_fs.is_owner_write_only(parts):
         raise FileStoreError("reserved")
     if vault_fs.is_reserved_root(parts[0]) or any(vault_fs.is_trash_name(p) for p in parts):
         raise FileStoreError("reserved")
-    return "nextcloud", "user"
+    return LAYER_NEXTCLOUD, "user"
 
 
 def route(acl: Acl, project: str, path: object, *, op: str, memaix_cfg: dict | None = None) -> Route:
@@ -211,12 +214,12 @@ def route(acl: Acl, project: str, path: object, *, op: str, memaix_cfg: dict | N
         raise FileStoreError("invalid_path")
     memaix_cfg = _memaix_cfg(memaix_cfg)  # read the config once per call
     if not gate_on(memaix_cfg):
-        return Route("vault", path, "gate_off")
+        return Route(LAYER_VAULT, path, "gate_off")
     mode = file_store_mode(acl, project, memaix_cfg)
     if op in WRITE_OPS and is_frozen(acl, project):
         raise FileStoreError("frozen")
-    if mode == "vault":
-        return Route("vault", path, "vault_mode")
+    if mode == LAYER_VAULT:
+        return Route(LAYER_VAULT, path, "vault_mode")
     parts = clean_rel(path, allow_root=op in ROOT_OPS)
     layer, reason = _layer_for(parts, op)
     return Route(layer, "/".join(parts), reason)
@@ -234,6 +237,18 @@ def route_move(acl: Acl, project: str, src: object, dst: object, *, memaix_cfg: 
 # --- Interface and results -------------------------------------------------------
 
 
+def _meta_fields(out: dict, etag: str | None, modified: str | None, age_s: int | None) -> dict:
+    """The additive, optional fields of a listing entry or a stat answer."""
+    if etag is not None:
+        out["etag"] = etag
+    if modified is not None:
+        out["modified"] = modified
+    if age_s is not None:
+        out[KEY_CACHED] = True
+        out[KEY_AGE] = age_s
+    return out
+
+
 @dataclass(frozen=True)
 class Entry:
     name: str
@@ -244,15 +259,9 @@ class Entry:
     age_s: int | None = None  # set only when the entry came from the read cache
 
     def as_dict(self) -> dict:
-        out: dict = {"name": self.name, "type": self.type, "size": self.size}
-        if self.etag is not None:
-            out["etag"] = self.etag
-        if self.modified is not None:
-            out["modified"] = self.modified
-        if self.age_s is not None:
-            out[KEY_CACHED] = True
-            out[KEY_AGE] = self.age_s
-        return out
+        return _meta_fields(
+            {"name": self.name, "type": self.type, "size": self.size}, self.etag, self.modified, self.age_s
+        )
 
 
 @dataclass(frozen=True)
@@ -264,15 +273,9 @@ class Stat:
     age_s: int | None = None  # set only when the answer came from the read cache
 
     def as_dict(self, path: str) -> dict:
-        out: dict = {"exists": True, "path": path, "type": self.type, "size": self.size}
-        if self.etag is not None:
-            out["etag"] = self.etag
-        if self.modified is not None:
-            out["modified"] = self.modified
-        if self.age_s is not None:
-            out[KEY_CACHED] = True
-            out[KEY_AGE] = self.age_s
-        return out
+        return _meta_fields(
+            {"exists": True, "path": path, "type": self.type, "size": self.size}, self.etag, self.modified, self.age_s
+        )
 
 
 @dataclass(frozen=True)
@@ -334,7 +337,7 @@ def _no_etag(if_match: str | None) -> None:
 class VaultStore(_Base):
     """Thin wrapper around tools/files.py (no logic change)."""
 
-    layer = "vault"
+    layer = LAYER_VAULT
 
     def list(self, rel: str) -> list[Entry]:
         self._enforce()
@@ -423,6 +426,8 @@ def _map_dav_error(exc: Exception, *, write: bool = False) -> FileStoreError:
         return FileStoreError("too_large")
     if isinstance(exc, dav.ReservedPath):
         return FileStoreError("reserved")
+    if isinstance(exc, (dav.SearchTooLarge, dav.TreeTooLarge)):
+        return FileStoreError("search_too_large")
     if isinstance(exc, dav.NotFound):
         return FileStoreError("not_found")
     if isinstance(exc, (dav.TargetExists, dav.FileExists)):
@@ -441,7 +446,7 @@ class NcStore(_Base):
     """Nextcloud behind the same interface. `files` is the connector (FilesBackend,
     normally WebDavFilesAdapter). Only usable for paths the router gives to Nextcloud."""
 
-    layer = "nextcloud"
+    layer = LAYER_NEXTCLOUD
 
     def __init__(
         self, acl: Acl, user_id: str, project: str, files, memaix_cfg: Callable[[], dict] | None = None,
@@ -473,7 +478,7 @@ class NcStore(_Base):
             parts = clean_rel(name)
             if len(parts) != 1:
                 return False
-            return rel != "" or _layer_for(parts, "list")[0] == "nextcloud"
+            return rel != "" or _layer_for(parts, "list")[0] == LAYER_NEXTCLOUD
         except FileStoreError:
             return False
 
@@ -581,6 +586,8 @@ class NcStore(_Base):
     def search(self, query: str, rel: str = "") -> SearchResult:
         self._enforce()
         path = self._route(rel, "search")
+        if not isinstance(query, str) or not query.strip() or len(query) > dav.MAX_QUERY_CHARS:
+            raise FileStoreError("invalid_query")
         try:
             rows = self._files.search_files(query, path or "/")
         except Exception as exc:
@@ -599,6 +606,6 @@ class NcStore(_Base):
                 layer = _layer_for(parts, "search")[0]
             except (FileStoreError, KeyError):
                 continue
-            if layer == "nextcloud":
+            if layer == LAYER_NEXTCLOUD:
                 out.append({**r, "path": "/".join(parts), "untrusted": True})
         return out
