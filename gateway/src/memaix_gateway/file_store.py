@@ -200,6 +200,7 @@ def route(acl: Acl, project: str, path: object, *, op: str, memaix_cfg: dict | N
         raise FileStoreError("not_found")  # ownership: only a project that exists in acl.yaml
     if not isinstance(path, str):
         raise FileStoreError("invalid_path")
+    memaix_cfg = _memaix_cfg(memaix_cfg)  # read the config once per call
     if not gate_on(memaix_cfg):
         return Route("vault", path, "gate_off")
     mode = file_store_mode(acl, project, memaix_cfg)
@@ -326,9 +327,12 @@ class VaultStore(_Base):
             target = t_files._safe(t_files._vault(self._acl, self._project), path)
         except ValueError:
             raise FileStoreError("invalid_path") from None
-        if target.is_file():
-            return Stat("file", target.stat().st_size)
-        return Stat("dir", None) if target.is_dir() else None
+        try:
+            if target.is_file():
+                return Stat("file", target.stat().st_size)
+            return Stat("dir", None) if target.is_dir() else None
+        except OSError:
+            raise FileStoreError("unavailable") from None
 
     def read_text(self, rel: str, *, max_bytes: int = MAX_READ_BYTES) -> ReadResult:
         self._enforce()
@@ -341,6 +345,8 @@ class VaultStore(_Base):
             raise FileStoreError("not_text") from None
         except ValueError:
             raise FileStoreError("invalid_path") from None
+        except OSError:  # IsADirectoryError, PermissionError: str(exc) would carry an absolute path
+            raise FileStoreError("unavailable") from None
         if len(text.encode("utf-8")) > max_bytes:
             raise FileStoreError("too_large")
         return ReadResult(text)
@@ -365,6 +371,8 @@ class VaultStore(_Base):
             if str(exc) == PROTECTED_OVERWRITE_MSG:
                 raise FileStoreError("protected") from None
             raise FileStoreError("invalid_path") from None
+        except OSError:
+            raise FileStoreError("unavailable") from None
         return WriteResult(path)
 
     def search(self, query: str, rel: str = "") -> SearchResult:
@@ -374,6 +382,8 @@ class VaultStore(_Base):
             return SearchResult(t_files.search_files(self._acl, self._user, self._project, query, path or "/"))
         except ValueError:
             raise FileStoreError("invalid_path") from None
+        except OSError:
+            raise FileStoreError("unavailable") from None
 
 
 def _map_dav_error(exc: Exception, *, write: bool = False) -> FileStoreError:

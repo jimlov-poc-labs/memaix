@@ -568,3 +568,21 @@ def test_nothing_imports_file_store_yet():
     pattern = re.compile(r"^\s*(from\s+\S*file_store\s+import|import\s+\S*file_store\b|from\s+\.+\s+import[^\n]*\bfile_store\b)", re.M)
     offenders = [p.name for p in src.rglob("*.py") if p.name != "file_store.py" and pattern.search(p.read_text())]
     assert offenders == []
+
+
+def test_vault_store_os_errors_map_to_fixed_text(vault, monkeypatch):
+    """IsADirectoryError/PermissionError must never travel on with an absolute path in str(exc)."""
+    (vault / "d").mkdir()
+    st = VaultStore(_acl(vault), "alice", "p", memaix_cfg=lambda: {})
+
+    def boom(*_a, **_k):
+        raise PermissionError(13, "denied", str(vault / "secret-path"))
+
+    monkeypatch.setattr(t_files, "read_file", boom)
+    monkeypatch.setattr(t_files, "write_file", boom)
+    monkeypatch.setattr(t_files, "search_files", boom)
+    for call in (lambda: st.read_text("d"), lambda: st.write_text("x.md", "hi"), lambda: st.search("q")):
+        with pytest.raises(FileStoreError) as ei:
+            call()
+        assert ei.value.code == "unavailable"
+        assert str(vault) not in str(ei.value)
