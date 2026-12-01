@@ -37,6 +37,7 @@ MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 # MKCOL on a folder another request is creating right now answers 423 Locked on
 # Nextcloud; retry briefly (the next MKCOL then reports 405 = exists).
 _MKCOL_ATTEMPTS = 5
+_PREPARED_MAX = 1000  # bound on the remembered "trash folders already created" hints
 _sleep = time.sleep
 
 
@@ -516,6 +517,10 @@ class WebDavFilesAdapter:
             raise AdapterError("cannot move: source or destination is locked, try again")
         if code == 403:
             raise AdapterError("move refused by storage")
+        if code in (408, 502, 503, 504) or code >= 520:
+            # A gateway, proxy or origin timeout can fire after the storage accepted the
+            # MOVE and keeps working on it: that is an uncertain outcome, never a refusal.
+            raise TransportError(f"storage returned HTTP {code}")
         raise AdapterError(f"storage returned HTTP {code}")
 
     def move(self, from_path: str, to_path: str) -> None:
@@ -546,6 +551,8 @@ class WebDavFilesAdapter:
             self._ensure_parents(dst)
         except Exception:  # noqa: BLE001 - requests errors embed the server URL
             raise AdapterError("cannot create the destination folders") from None
+        if len(self._prepared) >= _PREPARED_MAX:
+            self._prepared.clear()  # only a hint that the folders exist; a failed delete never forgets its entry
         self._prepared.add(dst)
 
     def move_to_trash(self, path: str, trash_path: str) -> None:

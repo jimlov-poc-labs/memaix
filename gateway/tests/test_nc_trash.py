@@ -62,10 +62,13 @@ class _Nc:
         self.fail_move = False
         self.fail_mkcol = False
         self.posted: list = []
+        self.defer_status: int | None = None  # with defer_move: answer with this HTTP status instead of timing out
         self.defer_move = False  # the client times out and the server carries the MOVE out LATER (complete_deferred)
         self.deferred: tuple[str, dict] | None = None
         self.fail_share_delete_after: int | None = None
         self._deleted_shares = 0
+        self.dead_after_status = False  # the storage stops answering right after the status was sent
+        self.status_after_move: int | None = None  # MOVE done by storage, but the gateway answers with this status
         self.timeout_after_move: str | None = None  # "ok": MOVE done, then a timeout; "dead": ... and storage stays unreachable
         self.propfind_dead = False
         self.after_move = None  # callable run after a successful MOVE (simulates a race)
@@ -148,6 +151,8 @@ class _Nc:
         if method == "MOVE":
             if self.defer_move:
                 self.deferred = (rel, kw["headers"])
+                if self.defer_status is not None:
+                    return _Resp(self.defer_status)
                 raise TimeoutError("timed out https://h/remote.php/dav/files/u/")
             return self._move(rel, kw["headers"])
         raise AssertionError(f"unexpected {method}")
@@ -159,7 +164,7 @@ class _Nc:
         dst = unquote(headers["Destination"][len(self.base):])
         assert headers["Overwrite"] == "F"
         if self.fail_move:
-            return _Resp(500)
+            return _Resp(500 if self.fail_move is True else self.fail_move)
         if not self.exists(rel):
             return _Resp(404)
         if self.exists(dst):
@@ -185,6 +190,9 @@ class _Nc:
         if self.timeout_after_move and timed_out:
             self.propfind_dead = self.timeout_after_move == "dead"
             raise TimeoutError("timed out https://h/remote.php/dav/files/u/")
+        if self.status_after_move is not None:
+            self.propfind_dead = self.dead_after_status
+            return _Resp(self.status_after_move)
         return _Resp(201)
 
     def complete_deferred(self) -> None:
@@ -1138,6 +1146,34 @@ def test_delete_with_unknown_state_says_so_and_never_claims_nothing_moved(acl, a
     assert ".trash" not in str(exc.value)
 
 
+@pytest.mark.parametrize("status", [408, 502, 503, 504, 520, 524])
+def test_gateway_timeout_status_while_the_storage_finishes_the_move_later_is_uncertain(acl, ad, nc, trash, status):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md")
+    nc.defer_move = True
+    nc.defer_status = status
+    with pytest.raises(ValueError, match="uncertain") as exc:
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "nothing was moved" not in str(exc.value)
+    (row,) = _rows(trash)
+    assert row["status"] == "pending"  # kept: the storage may still do it
+
+    nc.complete_deferred()  # the storage finally does it
+    assert [k for k in nc.files if k.startswith(".trash/")]
+    _age(trash, row["id"], "deleted_at", 301)
+    (entry,) = t.trash_list(acl, "carl", "p", _trash=trash)
+    assert entry["original_path"] == "/a.md" and entry["status"] == "pending_stale"
+
+
+@pytest.mark.parametrize("status", [400, 405, 500])
+def test_definite_refusals_still_say_nothing_was_moved(acl, ad, nc, trash, status):
+    nc.put("a.md", b"1")
+    nc.fail_move = status
+    with pytest.raises(ValueError, match="nothing was moved"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "a.md" in nc.files
+
+
 def test_delete_failed_move_still_says_nothing_was_moved(acl, ad, nc, trash):
     nc.put("a.md", b"1")
     nc.fail_move = True
@@ -2016,3 +2052,11 @@ def test_base_with_at_sign_and_plus_in_the_account_name_is_left_alone():
     assert WebDavFilesAdapter("https://h/remote.php/dav/files/jimmy@x.se/Ärende #1", "u", "pw")._base_url == (
         "https://h/remote.php/dav/files/jimmy@x.se/%C3%84rende%20%231/"
     )
+
+
+def test_prepared_hints_stay_bounded_when_deletes_fail_after_the_preparation(ad):
+    from memaix_gateway.connectors.adapters import files_webdav as fw
+
+    for i in range(fw._PREPARED_MAX + 50):
+        ad.prepare_trash_move("a.md", f".trash/2026{i:05d}-x/a.md")
+    assert len(ad._prepared) <= fw._PREPARED_MAX
