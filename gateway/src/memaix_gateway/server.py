@@ -38,6 +38,7 @@ from .tools import calendar as t_cal
 from .tools import contacts as t_contacts
 from .tools import email as t_email
 from .tools import files as t_files
+from .tools import files_routed as t_files_routed
 from .tools import memory as t_memory
 from .tools import nc_docgen as t_nc_docgen
 from .tools import nc_files as t_nc_files
@@ -304,6 +305,19 @@ def _rl(user: str, project: str) -> None:
         raise RuntimeError("rate_limited: user quota exceeded")
     if not _rate_limiter.check_project(project):
         raise RuntimeError("rate_limited: project quota exceeded")
+
+
+_SEARCH_LIMIT_PER_MIN = 10  # a Nextcloud search is one request per folder and per file
+
+
+def _rl_search(user: str, project: str) -> None:
+    """Lower, separate quota for the expensive Nextcloud search (only the routed path calls it)."""
+    if not _rate_limiter.check(f"files_search:{user}:{project}", limit=_SEARCH_LIMIT_PER_MIN, window_s=60):
+        raise RuntimeError("rate_limited: search quota exceeded")
+
+
+def _nc_backend_for(project: str, user: str):
+    return _get_nc_files(project, user)
 
 
 def _audited(user: str, project: str, tool: str, fn, *args, idempotency_key: str | None = None, **kwargs):
@@ -1946,13 +1960,15 @@ def next_suggestion(last_tool: str) -> dict:
 @mcp.tool()
 def files_list(project: str, path: str = "/") -> list:
     """List files and directories in a project vault path."""
-    return _tool_call("files_list", project, t_files.list_files, path)
+    fn = t_files_routed.dispatch(t_files.list_files, t_files_routed.list_files, files_for=_nc_backend_for)
+    return _tool_call("files_list", project, fn, path)
 
 
 @mcp.tool()
 def files_read(project: str, path: str) -> str:
     """Read a file from a project vault."""
-    return _tool_call("files_read", project, t_files.read_file, path)
+    fn = t_files_routed.dispatch(t_files.read_file, t_files_routed.read_file, files_for=_nc_backend_for)
+    return _tool_call("files_read", project, fn, path)
 
 
 @mcp.tool()
@@ -1970,7 +1986,19 @@ def files_write(project: str, path: str, content: str, protected: bool = False) 
 @mcp.tool()
 def files_search(project: str, query: str, path: str = "/") -> list:
     """Search file contents in a project vault."""
-    return _tool_call("files_search", project, t_files.search_files, query, path)
+    fn = t_files_routed.dispatch(
+        t_files.search_files, t_files_routed.search_files, files_for=_nc_backend_for, limiter=_rl_search,
+    )
+    return _tool_call("files_search", project, fn, query, path)
+
+
+@mcp.tool()
+def files_stat(project: str, path: str = "/") -> dict:
+    """Type, size, modified time and ETag of one file or folder (cheap: no content is read).
+
+    `{exists: false}` when the path is absent. `etag` and `modified` are present when the file
+    layer knows them (Nextcloud); `cached: true` with `age_s` marks an answer up to 10 s old."""
+    return _tool_call("files_stat", project, t_files_routed.stat_tool(_nc_backend_for), path)
 
 
 @mcp.tool()
@@ -2575,7 +2603,8 @@ def nc_files_list(project: str, path: str = "/") -> list:
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
-    return _audited(user, project, "nc_files_list", t_nc_files.nc_files_list, acl, user, project, path, _files=backend)
+    fn = t_files_routed.dispatch(t_nc_files.nc_files_list, t_files_routed.list_files)
+    return _audited(user, project, "nc_files_list", fn, acl, user, project, path, _files=backend)
 
 
 @mcp.tool()
@@ -2585,7 +2614,8 @@ def nc_files_read(project: str, path: str) -> str:
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
-    return _audited(user, project, "nc_files_read", t_nc_files.nc_files_read, acl, user, project, path, _files=backend)
+    fn = t_files_routed.dispatch(t_nc_files.nc_files_read, t_files_routed.read_file)
+    return _audited(user, project, "nc_files_read", fn, acl, user, project, path, _files=backend)
 
 
 @mcp.tool()
@@ -2645,9 +2675,8 @@ def nc_files_search(project: str, query: str, path: str = "/") -> list:
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
-    return _audited(
-        user, project, "nc_files_search", t_nc_files.nc_files_search, acl, user, project, query, path, _files=backend,
-    )
+    fn = t_files_routed.dispatch(t_nc_files.nc_files_search, t_files_routed.search_files, limiter=_rl_search)
+    return _audited(user, project, "nc_files_search", fn, acl, user, project, query, path, _files=backend)
 
 
 @mcp.tool()

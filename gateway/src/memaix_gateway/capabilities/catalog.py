@@ -224,7 +224,10 @@ def register_defaults() -> None:
             key="files.manage", area="pm",  # grouped visually with project work
             title_key="cap.files.manage.title",
             summary_key="cap.files.manage.summary",
-            tools=("files_list", "files_read", "files_search", "files_write", "files_move", "files_delete", "trash_list", "trash_restore", "trash_purge"),
+            tools=(
+                "files_list", "files_read", "files_search", "files_stat", "files_write", "files_move", "files_delete",
+                "trash_list", "trash_restore", "trash_purge",
+            ),
             example_prompts_key="cap.files.manage.examples",
             needs_role="collaborator", needs_resource="vault",
             tags=("filer", "dokument", "files", "documents"),

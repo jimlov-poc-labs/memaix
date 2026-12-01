@@ -559,15 +559,15 @@ def test_error_codes_all_have_fixed_text_without_urls():
     assert FileStoreError("bogus").code == "unavailable"
 
 
-def test_nothing_imports_file_store_yet():
-    """PR 2 wires nothing: with the gate off no tool may change."""
+def test_only_the_routed_read_tools_import_file_store():
+    """PR 3 wires the read paths and nothing else: every other module stays off the router until its PR."""
     import pathlib
     import re
 
     src = pathlib.Path(fs.__file__).parent
     pattern = re.compile(r"^\s*(from\s+\S*file_store\s+import|import\s+\S*file_store\b|from\s+\.+\s+import[^\n]*\bfile_store\b)", re.M)
     offenders = [p.name for p in src.rglob("*.py") if p.name != "file_store.py" and pattern.search(p.read_text())]
-    assert offenders == []
+    assert offenders == ["files_routed.py"]
 
 
 def test_vault_store_os_errors_map_to_fixed_text(vault, monkeypatch):

@@ -19,7 +19,8 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote, quote_from_bytes, unquote, unquote_to_bytes, urlsplit
 
 import defusedxml.ElementTree as ET
@@ -57,6 +58,14 @@ _IDEMPOTENT = frozenset({"GET", "PROPFIND", "HEAD"})
 _MSG_NOT_FOUND = "not found"
 _MSG_STORAGE = "storage request failed"
 _MSG_DEST_FOLDERS = "cannot create the destination folders"
+# Server-supplied metadata is untrusted data: bounded and printable-ASCII only (an ETag is sent back
+# in a header, so a CR/LF in it would be header injection).
+MAX_ETAG_CHARS = 128
+_ETAG_RE = re.compile(r'(?:W/)?"?[\x21\x23-\x7e]{1,%d}"?' % MAX_ETAG_CHARS, re.ASCII)
+_PROPS_BODY = (
+    '<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop>'
+    "<d:resourcetype/><d:getcontentlength/><d:getetag/><d:getlastmodified/><oc:fileid/></d:prop></d:propfind>"
+)
 
 # MKCOL on a folder another request is creating right now answers 423 Locked on
 # Nextcloud; retry briefly (the next MKCOL then reports 405 = exists).
@@ -302,6 +311,39 @@ def encode_text(content: str) -> bytes:
     return data
 
 
+def clean_etag(value: object) -> str | None:
+    """An ETag as the server sent it (quotes kept: it goes back verbatim in If-None-Match), or None
+    when it is missing, over-long or holds anything but printable ASCII."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) > MAX_ETAG_CHARS + 4 or not _ETAG_RE.fullmatch(text):
+        return None
+    return text
+
+
+def _clean_modified(value: object) -> str | None:
+    """getlastmodified (RFC 1123) as an ISO-8601 UTC string; None when it does not parse."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _clean_fileid(value: object) -> str | None:
+    return value if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 20 else None
+
+
+def _prop_text(response, name: str) -> str | None:
+    el = next((e for e in response.iter() if e.tag.rsplit("}", 1)[-1] == name), None)
+    return el.text.strip() if el is not None and el.text else None
+
+
 class WebDavFilesAdapter:
     """Implements connectors.base.FilesBackend against a WebDAV collection."""
 
@@ -369,18 +411,40 @@ class WebDavFilesAdapter:
 
     def _get_bytes(self, rel: str, cap: int) -> bytes:
         """GET a file's bytes: Content-Length is checked before the body is read and the stream again while reading."""
-        resp = self._dav_retry("GET", rel, stream=True)
+        data, _etag = self._fetch(rel, cap)
+        if data is None:  # cannot happen without If-None-Match; fail closed anyway
+            raise AdapterError(_MSG_UNREADABLE_STORAGE)
+        return data
+
+    def _fetch(self, rel: str, cap: int, if_none_match: str | None = None) -> tuple[bytes | None, str | None]:
+        """(bytes, etag) of a file. With *if_none_match* an unchanged file answers 304 and the bytes are
+        None (the caller keeps its copy). A 304 to a request that carried no validator is refused."""
+        kwargs: dict = {"stream": True}
+        if if_none_match is not None:
+            kwargs["headers"] = {"If-None-Match": if_none_match}
+        resp = self._dav_retry("GET", rel, **kwargs)
         try:
+            if resp.status_code == 304 and if_none_match is not None:
+                return None, if_none_match
             self._expect(resp, (200,))
             declared = resp.headers.get("Content-Length")
             if declared and declared.isdigit() and int(declared) > cap:
                 raise FileTooLarge("file too large")
+            etag = clean_etag(resp.headers.get("ETag"))
             try:
-                return b"".join(self._chunks(resp, cap))
+                return b"".join(self._chunks(resp, cap)), etag
             except (OSError, UnicodeError):  # a timeout mid-stream: the requests text carries the host
                 raise TransportError(_MSG_STORAGE) from None
         finally:
             self._close(resp)
+
+    def read_text_conditional(
+        self, path: str, max_bytes: int, if_none_match: str | None = None
+    ) -> tuple[bytes | None, str | None]:
+        """For file_store.NcStore: (bytes, etag), or (None, etag) when *if_none_match* still matches."""
+        cap = min(max_bytes, MAX_DOWNLOAD_BYTES)
+        validator = clean_etag(if_none_match) if if_none_match is not None else None
+        return self._fetch(_safe_rel(path), cap, validator)
 
     def list_files(self, path: str = "/") -> list[dict]:
         rel = _safe_rel(path, allow_root=True)
@@ -568,6 +632,14 @@ class WebDavFilesAdapter:
                 raise Unreachable("storage unreachable") from None
             raise TransportError(_MSG_STORAGE) from None
 
+    def _propfind_root(self, rel: str, depth: str, body: str):
+        resp = self._dav_retry("PROPFIND", rel, headers={"Depth": depth, "Content-Type": "application/xml"}, data=body)
+        self._expect(resp, (200, 207))
+        try:
+            return ET.fromstring(resp.text)
+        except (ET.ParseError, ValueError):  # ValueError: defusedxml refuses entities and DTDs
+            raise AdapterError(_MSG_UNREADABLE_STORAGE) from None
+
     def _propfind(self, rel: str, depth: str) -> list[tuple[str, bool, int | None]]:
         """Strict PROPFIND: any non-207 answer or unreadable body raises (a
         silent empty result would undercount a tree). Returns (href, is_dir, size)."""
@@ -575,12 +647,7 @@ class WebDavFilesAdapter:
             '<?xml version="1.0"?><d:propfind xmlns:d="DAV:">'
             "<d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"
         )
-        resp = self._dav_retry("PROPFIND", rel, headers={"Depth": depth, "Content-Type": "application/xml"}, data=body)
-        self._expect(resp, (200, 207))
-        try:
-            root = ET.fromstring(resp.text)
-        except (ET.ParseError, ValueError):  # ValueError: defusedxml refuses entities and DTDs
-            raise AdapterError(_MSG_UNREADABLE_STORAGE) from None
+        root = self._propfind_root(rel, depth, body)
         parsed: list[tuple[str, bool, int | None]] = []
         for response in root:
             if not response.tag.endswith("response"):
@@ -593,6 +660,66 @@ class WebDavFilesAdapter:
             size = int(size_el.text) if size_el is not None and size_el.text and size_el.text.isdigit() else None
             parsed.append((unquote(href_el.text.rstrip("/")), is_dir, size))
         return parsed
+
+    def _propfind_meta(self, rel: str, depth: str) -> list[dict]:
+        """Like _propfind, with etag / modified / fileid (each None when absent or malformed)."""
+        root = self._propfind_root(rel, depth, _PROPS_BODY)
+        rows: list[dict] = []
+        for response in root:
+            if not response.tag.endswith("response"):
+                continue
+            href = _prop_text(response, "href")
+            if not href:
+                raise AdapterError(_MSG_UNREADABLE_STORAGE)
+            is_dir = any(e.tag.endswith("collection") for e in response.iter())
+            size_text = _prop_text(response, "getcontentlength")
+            rows.append(
+                {
+                    "href": unquote(href.rstrip("/")),
+                    "is_dir": is_dir,
+                    "size": int(size_text) if size_text and size_text.isdigit() and not is_dir else None,
+                    "etag": clean_etag(_prop_text(response, "getetag")),
+                    "modified": _clean_modified(_prop_text(response, "getlastmodified")),
+                    "fileid": _clean_fileid(_prop_text(response, "fileid")),
+                }
+            )
+        return rows
+
+    def stat_info(self, path: str) -> dict | None:
+        """{"type", "size", "etag", "modified", "fileid"} of a file or folder (the project root included),
+        or None when absent. For file_store.NcStore; stat() is unchanged."""
+        rel = _safe_rel(path, allow_root=True)
+        try:
+            rows = self._propfind_meta(rel, "0")
+        except NotFound:
+            return None
+        if not rows:
+            raise AdapterError(_MSG_UNREADABLE_STORAGE)
+        row = rows[0]
+        return {
+            "type": "dir" if row["is_dir"] else "file", "size": row["size"], "etag": row["etag"],
+            "modified": row["modified"], "fileid": row["fileid"],
+        }
+
+    def list_info(self, path: str = "/") -> list[dict]:
+        """list_files with etag and modified per entry (a missing folder raises NotFound)."""
+        rel = _safe_rel(path, allow_root=True)
+        rows = self._propfind_meta(rel, "1")
+        if not rows:
+            return []
+        self_href = min(rows, key=lambda r: r["href"].count("/"))["href"]
+        entries = []
+        for row in rows:
+            name = row["href"].rsplit("/", 1)[-1]
+            if row["href"] == self_href or not name or (rel == "" and is_trash_name(name)):
+                continue
+            entries.append(
+                {
+                    "name": name, "type": "dir" if row["is_dir"] else "file", "size": row["size"],
+                    "etag": row["etag"], "modified": row["modified"],
+                }
+            )
+        return sorted(entries, key=lambda e: (e["type"] == "file", e["name"]))
 
     def _stat_rel(self, rel: str) -> dict | None:
         try:
