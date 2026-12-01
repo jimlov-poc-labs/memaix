@@ -724,6 +724,17 @@ def _booking_watch_loop():
     return booking_watch_loop(_server._get_acl, _resolve_dav_filtered, list_links, send_fn_factory)
 
 
+def _trash_auto_purge_loop():
+    """Optional automatic trash purge (FEATURE-NEXTCLOUD-BACKEND.md "Rensa soptunnan"). The loop is always installed but
+    does nothing for a project unless its acl.yaml says `trash_auto_purge: true` (a real boolean; off by default)."""
+    from .tools.trash_purge import SYSTEM_PURGER, auto_purge_loop
+
+    return auto_purge_loop(
+        _server._get_acl, _server._get_trash, lambda acl, project: _server._purge_backends(acl, project, SYSTEM_PURGER),
+        _server._get_audit,
+    )
+
+
 # (config-sektion, flagga, loop-fabrik) — ordningen avgör lindningsordningen.
 _BACKGROUND_LOOPS = (
     ("brief", "enabled", _brief_loop),
@@ -731,6 +742,7 @@ _BACKGROUND_LOOPS = (
     ("booking", "purge_enabled", _consent_purge_loop),
     ("booking", "reminders_enabled", _reminders_loop),
     ("booking", "watch_enabled", _booking_watch_loop),
+    ("trash", "auto_purge_enabled", _trash_auto_purge_loop),  # per project: acl.yaml trash_auto_purge (off unless true)
 )
 
 

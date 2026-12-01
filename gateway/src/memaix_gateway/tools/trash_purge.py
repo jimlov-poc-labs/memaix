@@ -105,7 +105,7 @@ def entry_folder(rec: dict) -> str:
             nt._TRASH_ID_RE.fullmatch(rec["id"]) is not None and unique.endswith("-" + rec["id"])
             and "/" + tail == rec["original_path"] and rec["store"] in (STORE_VAULT, STORE_NEXTCLOUD)
         )
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, ValueError):  # ValueError: not a date (its text names the value: never passed on)
         raise ValueError(_MSG_BAD_RECORD) from None
     if not ok:
         raise ValueError(_MSG_BAD_RECORD)
@@ -357,3 +357,31 @@ def auto_purge_run(acl: Acl, trash: TrashStore, backends: Callable[[str], tuple]
         budget -= len(records)
         purged += sum(_auto_purge_one(trash, project, rec, when, backends, audit) for rec in records)
     return purged
+
+
+DEFAULT_TICK_SECONDS = 3600  # every 60 minutes
+
+
+async def auto_purge_loop(
+    acl_fn: Callable[[], Acl], trash_fn: Callable[[], TrashStore], backends_fn: Callable[[Acl, str], tuple], audit_fn: Callable[[], object],
+    *, tick_seconds: int = DEFAULT_TICK_SECONDS, now_fn: Callable[[], datetime] | None = None,
+) -> None:
+    """Background loop (server_http.py, "Bakgrundsloopar i lifespan"): every *tick_seconds*, run auto_purge_run in a worker
+    thread (it does blocking storage calls). A tick that raises is logged and the next one still runs; the loop only
+    ends when it is cancelled. The ACL is read again every tick, so a flag changed in acl.yaml takes effect without a restart.
+    At the first tick it warns about every project whose trash_auto_purge is neither true nor false."""
+    import asyncio
+
+    warned = False
+    while True:
+        try:
+            acl = acl_fn()
+            if not warned:
+                warn_about_bad_flags(acl)
+                warned = True
+            await asyncio.to_thread(
+                auto_purge_run, acl, trash_fn(), lambda project, acl=acl: backends_fn(acl, project), audit_fn(), now_fn() if now_fn else None,
+            )
+        except Exception:  # noqa: BLE001 - a failing tick must never end the loop
+            logger.exception("trash auto-purge tick failed")
+        await asyncio.sleep(tick_seconds)

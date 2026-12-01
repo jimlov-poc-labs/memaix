@@ -10,10 +10,10 @@ def _default_dispatch() -> dict[str, Callable]:
     # Imported lazily to avoid a circular import: tools.email/tools.calendar
     # import outbox.policy/outbox.queue/outbox.preview at module scope, so
     # outbox.execute must only import them back inside a function.
+    from .. import server as t_server  # the executor needs the trash store and the storage backends the server builds
     from ..tools import access as t_access
     from ..tools import calendar as t_calendar
     from ..tools import email as t_email
-    from .. import server as t_server  # the executor needs the trash store and the storage backends the server builds
 
     return {
         "trash_purge": t_server._execute_trash_purge,
