@@ -118,10 +118,16 @@ def _protected_spelling(vault: Path, path: str, target: Path) -> bool:
     return any(is_protected("/".join(rel)) for rel in vault_fs.write_spellings(vault, given, target))
 
 
-def write_file(acl: Acl, user_id: str, project: str, path: str, content: str, protected: bool = False) -> str:
+def write_file(
+    acl: Acl, user_id: str, project: str, path: str, content: str, protected: bool = False, *, recheck=None
+) -> str:
     """Write text content to a file inside project vault. A protected path
     (decisions/, agent/, *-approved*, *-draft-N*) may be created freely but an
-    EXISTING file there is only overwritten with protected=true."""
+    EXISTING file there is only overwritten with protected=true.
+
+    `recheck` (file_store.VaultStore only) is called inside the vault lock, right before the
+    write, so a layer switch made while this call waited for the lock is seen. Default None:
+    behaviour unchanged."""
     acl.enforce(user_id, project, "collaborator")
     if not isinstance(protected, bool):
         raise ValueError("protected must be true or false")
@@ -140,6 +146,8 @@ def write_file(acl: Acl, user_id: str, project: str, path: str, content: str, pr
     exclusive = not protected and _protected_spelling(vault, path, target)
     try:
         with vault_fs.vault_lock(vault.resolve()):  # the same lock as files_move / files_delete / trash_restore
+            if recheck is not None:
+                recheck()
             vault_fs.write_text(vault, target, content, user_facing=True, owner=is_owner, exclusive=exclusive)
     except vault_fs.ExclusiveExists:
         raise ValueError(PROTECTED_OVERWRITE_MSG) from None
