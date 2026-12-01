@@ -1,0 +1,815 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""nc_files_move / nc_files_delete / trash_list / trash_restore (trash phase 1):
+acceptance tests from the spec plus attacks (.trash variants, traversal, roles,
+protected paths, caps, rollback), against an in-memory fake Nextcloud."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from urllib.parse import quote, unquote
+
+import pytest
+
+from memaix_gateway import server
+from memaix_gateway.acl import AccessDenied, Acl
+from memaix_gateway.connectors.adapters import files_webdav as fw
+from memaix_gateway.connectors.adapters.files_webdav import WebDavFilesAdapter
+from memaix_gateway.search.store import EmbeddingStore
+from memaix_gateway.timeline.inverse import TOOL_HANDLERS
+from memaix_gateway.tools import nc_files as t_nc
+from memaix_gateway.tools import nc_trash as t
+from memaix_gateway.trash_store import TrashStore
+
+BASE = "https://h/remote.php/dav/files/u/"
+OCS = "https://h/ocs/v2.php/apps/files_sharing/api/v1/shares"
+SECRET = "zq-secret-argument-9137"
+
+
+class _Resp:
+    def __init__(self, status=200, text="", body=None):
+        self.status_code = status
+        self.text = text
+        self._body = body
+        self.headers = {}
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code} https://h/remote.php/dav/files/u/")
+
+    def json(self):
+        return self._body
+
+    def iter_content(self, _n):
+        yield self.text.encode()
+
+    def close(self):
+        pass
+
+
+class _Nc:
+    """Fake Nextcloud: WebDAV (PROPFIND/MKCOL/PUT/GET/MOVE) plus OCS shares."""
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.dirs: set[str] = set()
+        self.shares: list[dict] = []
+        self.calls: list[tuple[str, str, dict]] = []
+        self.fail_move = False
+        self.fail_share_delete_after: int | None = None
+        self._deleted_shares = 0
+
+    # -- helpers
+    def put(self, rel: str, data: bytes = b"x") -> None:
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            self.dirs.add("/".join(parts[:i]))
+        self.files[rel] = data
+
+    def add_share(self, path: str, expires: str | None = "2026-12-24 00:00:00", share_type: int = 3) -> str:
+        sid = str(100 + len(self.shares))
+        self.shares.append({"id": sid, "share_type": share_type, "path": "/" + path, "expiration": expires, "token": "TOK" + sid})
+        return sid
+
+    def exists(self, rel: str) -> bool:
+        return rel in self.files or rel in self.dirs
+
+    def _children(self, rel: str) -> list[str]:
+        pre = rel + "/" if rel else ""
+        names = {k[len(pre):].split("/", 1)[0] for k in [*self.files, *self.dirs] if k.startswith(pre) and k != rel}
+        return sorted(names)
+
+    def _xml(self, rel: str, depth: str) -> _Resp:
+        def entry(r: str, is_dir: bool) -> str:
+            href = "/remote.php/dav/files/u/" + quote(r, safe="/") + ("/" if is_dir and r else "")
+            if r == "":
+                href = "/remote.php/dav/files/u/"
+            size = len(self.files.get(r, b""))
+            typ = "<d:resourcetype><d:collection/></d:resourcetype>"
+            if not is_dir:
+                typ = f"<d:resourcetype/><d:getcontentlength>{size}</d:getcontentlength>"
+            return f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>{typ}</d:prop></d:propstat></d:response>"
+
+        is_dir = rel == "" or rel in self.dirs
+        out = [entry(rel, is_dir)]
+        if depth == "1":
+            for name in self._children(rel):
+                child = f"{rel}/{name}" if rel else name
+                out.append(entry(child, child in self.dirs))
+        return _Resp(207, '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">' + "".join(out) + "</d:multistatus>")
+
+    def request(self, method, url, **kw):
+        self.calls.append((method, url, kw.get("headers", {})))
+        if "/ocs/" in url:
+            return self._ocs(method, url)
+        rel = unquote(url[len(BASE):]).rstrip("/") if url.startswith(BASE) else None
+        assert rel is not None, url
+        if method == "PROPFIND":
+            if rel and not self.exists(rel):
+                return _Resp(404)
+            return self._xml(rel, kw["headers"]["Depth"])
+        if method == "MKCOL":
+            if self.exists(rel):
+                return _Resp(405)
+            self.dirs.add(rel)
+            return _Resp(201)
+        if method == "PUT":
+            self.put(rel, kw["data"] if isinstance(kw["data"], bytes) else kw["data"].read())
+            return _Resp(201)
+        if method == "GET":
+            if rel not in self.files:
+                return _Resp(404)
+            return _Resp(200, self.files[rel].decode("utf-8", "replace"))
+        if method == "MOVE":
+            return self._move(rel, kw["headers"])
+        raise AssertionError(f"unexpected {method}")
+
+    def _move(self, rel: str, headers: dict) -> _Resp:
+        dst = unquote(headers["Destination"][len(BASE):])
+        assert headers["Overwrite"] == "F"
+        if self.fail_move:
+            return _Resp(500)
+        if not self.exists(rel):
+            return _Resp(404)
+        if self.exists(dst):
+            return _Resp(412)
+        parent = dst.rsplit("/", 1)[0] if "/" in dst else ""
+        if parent and parent not in self.dirs:
+            return _Resp(409)
+        for key in sorted(k for k in [*self.files, *self.dirs] if k == rel or k.startswith(rel + "/")):
+            new = dst + key[len(rel):]
+            if key in self.files:
+                self.files[new] = self.files.pop(key)
+            else:
+                self.dirs.discard(key)
+                self.dirs.add(new)
+        for sh in self.shares:  # a share follows the file
+            if sh["path"] == "/" + rel or sh["path"].startswith("/" + rel + "/"):
+                sh["path"] = "/" + dst + sh["path"][len(rel) + 1:]
+        return _Resp(201)
+
+    def _ocs(self, method, url):
+        if method == "GET":
+            return _Resp(200, body={"ocs": {"meta": {"statuscode": 200}, "data": [dict(s) for s in self.shares]}})
+        assert method == "DELETE"
+        if self.fail_share_delete_after is not None and self._deleted_shares >= self.fail_share_delete_after:
+            return _Resp(500)
+        sid = url.rsplit("/", 1)[1]
+        self.shares = [s for s in self.shares if s["id"] != sid]
+        self._deleted_shares += 1
+        return _Resp(200, body={"ocs": {"meta": {"statuscode": 200}}})
+
+    def dav_methods(self) -> list[str]:
+        return [m for m, u, _ in self.calls if "/remote.php/dav/" in u]
+
+
+@pytest.fixture()
+def acl():
+    return Acl(
+        users={
+            "alice": {"grants": {"p": "owner", "q": "owner"}},
+            "carl": {"grants": {"p": "collaborator"}},
+            "cora": {"grants": {"p": "collaborator"}},
+            "rae": {"grants": {"p": "reader"}},
+            "qowner": {"grants": {"q": "owner"}},
+        },
+        projects={"p": {"vault": "/nonexistent"}, "q": {"vault": "/nonexistent"}},
+    )
+
+
+@pytest.fixture()
+def nc():
+    return _Nc()
+
+
+@pytest.fixture()
+def ad(nc):
+    return WebDavFilesAdapter(BASE, "u", "pw", _http=nc)
+
+
+@pytest.fixture()
+def trash(tmp_path):
+    return TrashStore(tmp_path / "trash.db")
+
+
+def mv(acl, ad, trash, user, src, dst, **kw):
+    return t.nc_files_move(acl, user, "p", src, dst, _files=ad, _trash=trash, **kw)
+
+
+def rm(acl, ad, trash, user, path, reason="cleanup", **kw):
+    return t.nc_files_delete(acl, user, "p", path, reason, _files=ad, _trash=trash, **kw)
+
+
+# ---------------------------------------------------------------- acceptance
+
+def test_delete_goes_to_trash_with_purge_after_14_days(acl, ad, nc, trash):
+    nc.put("docs/a.md", b"hello")
+    out = rm(acl, ad, trash, "carl", "/docs/a.md", "old draft")
+    assert out["deleted"] is True
+    assert "docs/a.md" not in nc.files
+    items = t.trash_list(acl, "carl", "p", _trash=trash)
+    assert [i["trash_id"] for i in items] == [out["trash_id"]]
+    deleted = datetime.strptime(items[0]["deleted_at"], "%Y-%m-%dT%H:%M:%SZ")
+    purge = datetime.strptime(items[0]["purge_after"], "%Y-%m-%dT%H:%M:%SZ")
+    assert purge - deleted == timedelta(days=14)
+    assert items[0]["reason"] == "old draft"
+    assert items[0]["deleted_by"] == "carl"
+    assert items[0]["original_path"] == "/docs/a.md"
+
+
+def test_restore_gives_identical_bytes(acl, ad, nc, trash):
+    raw = bytes(range(256))
+    nc.put("docs/a.bin", raw)
+    out = rm(acl, ad, trash, "carl", "/docs/a.bin")
+    res = t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert res["restored"] is True
+    assert nc.files["docs/a.bin"] == raw
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+def test_move_moves_and_reports(acl, ad, nc, trash):
+    nc.put("a/x.md", b"1")
+    out = mv(acl, ad, trash, "carl", "/a/x.md", "/b/c/y.md")
+    assert nc.files["b/c/y.md"] == b"1"
+    assert "a/x.md" not in nc.files
+    assert out["from"] == "/a/x.md"
+    assert out["to"] == "/b/c/y.md"
+
+
+def test_other_projects_trash_never_visible_or_restorable(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "alice", "/a.md")
+    assert t.trash_list(acl, "qowner", "q", _trash=trash) == []
+    with pytest.raises(ValueError, match="no such trash entry"):
+        t.trash_restore(acl, "qowner", "q", out["trash_id"], _files=ad, _trash=trash)
+    assert "a.md" not in nc.files
+
+
+# ------------------------------------------------------------- .trash guard
+
+TRASH_VARIANTS = [
+    ".trash/x", ".TRASH/x", ".Trash/x", "/.trash/x", "//.trash/x", ".trash", " .trash/x", ".trash /x",
+    ".trash./x", "．trash/x", ".tra​sh/x", ".trash:stream/x", "a/../.trash/x", "\\.trash\\x", ".trash\\x",
+    ".trash/x",
+]
+
+
+@pytest.mark.parametrize("bad", TRASH_VARIANTS)
+def test_trash_unreachable_through_every_adapter_method(ad, nc, bad):
+    nc.put(".trash/20260101T000000Z-aaaa/x", b"secret")
+    calls = [
+        lambda: ad.read_file(bad), lambda: ad.read_binary(bad), lambda: ad.write_file(bad, "z"),
+        lambda: ad.write_binary(bad, b"z"), lambda: ad.list_files(bad), lambda: ad.search_files("s", bad),
+        lambda: ad.move(bad, "ok.md"), lambda: ad.move("ok.md", bad), lambda: ad.stat(bad), lambda: ad.walk_tree(bad),
+        lambda: ad.list_shares(bad), lambda: ad.create_share_link(bad, expire_days=3),
+        lambda: ad.move_to_trash(bad, ".trash/s/x"), lambda: ad.restore_from_trash(".trash/s/x", bad),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+    assert [m for m in nc.calls if m[0] in ("PUT", "MOVE", "GET")] == []
+
+
+def test_trash_hidden_from_root_listing_walk_and_search(ad, nc):
+    nc.put("a.md", b"needle")
+    nc.put(".trash/20260101T000000Z-aaaa/b.md", b"needle")
+    assert [e["name"] for e in ad.list_files("/")] == ["a.md"]
+    assert [e["path"] for e in ad._walk("/")] == ["/a.md"]
+    assert [r["path"] for r in ad.search_files("needle")] == ["/a.md"]
+    assert [e["path"] for e in ad.walk_tree("/", allow_root=True)] == ["a.md"]
+
+
+@pytest.mark.parametrize("bad", [".trash/x", ".TRASH/x", "//.trash/x", ".trash\\x", "a/../.trash/x", "．trash/x"])
+def test_trash_unreachable_through_every_tool(acl, ad, nc, trash, bad):
+    nc.put("ok.md", b"1")
+    nc.put(".trash/20260101T000000Z-aaaa/x", b"secret")
+    before = dict(nc.files)
+    for call in (
+        lambda: t_nc.nc_files_read(acl, "carl", "p", bad, _files=ad),
+        lambda: t_nc.nc_files_write(acl, "carl", "p", bad, "z", _files=ad),
+        lambda: t_nc.nc_files_read_binary(acl, "carl", "p", bad, _files=ad),
+        lambda: t_nc.nc_files_list(acl, "carl", "p", bad, _files=ad),
+        lambda: t_nc.nc_files_search(acl, "carl", "p", "s", bad, _files=ad),
+        lambda: t_nc.nc_share_link(acl, "alice", "p", bad, _files=ad),
+        lambda: mv(acl, ad, trash, "carl", bad, "ok2.md"),
+        lambda: mv(acl, ad, trash, "carl", "ok.md", bad),
+        lambda: rm(acl, ad, trash, "carl", bad),
+        lambda: t.trash_restore(acl, "carl", "p", "0" * 16, bad, _files=ad, _trash=trash),
+    ):
+        with pytest.raises((ValueError, AccessDenied)):
+            call()
+    assert nc.files == before
+
+
+def test_restore_to_path_inside_trash_refused(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "/a.md")
+    with pytest.raises(ValueError, match="reserved path"):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], ".Trash/y", _files=ad, _trash=trash)
+
+
+def test_trash_never_indexed(monkeypatch):
+    assert server._index_nc_files_write(None, "u", "p", (".TRASH/x", "text"), {}, None) is None
+    assert server._index_nc_files_write(None, "u", "p", ("ok.md", "text"), {}, None) is not None
+
+
+# ------------------------------------------------------------------- move
+
+def test_move_into_itself_and_same_and_root_refused(acl, ad, nc, trash):
+    nc.put("d/f.md", b"1")
+    for src, dst in (("d", "d/sub"), ("d", "D/sub"), ("d/f.md", "d/f.md")):
+        with pytest.raises(ValueError, match="same|inside"):
+            mv(acl, ad, trash, "carl", src, dst)
+    for bad in ("", "/", "//"):
+        with pytest.raises(ValueError, match="invalid path"):
+            mv(acl, ad, trash, "carl", bad, "x")
+        with pytest.raises(ValueError, match="invalid path"):
+            rm(acl, ad, trash, "carl", bad)
+    assert nc.files == {"d/f.md": b"1"}
+
+
+def test_move_refuses_existing_target_without_overwrite(acl, ad, nc, trash):
+    nc.put("a.md", b"new")
+    nc.put("b.md", b"old")
+    with pytest.raises(ValueError, match="already exists"):
+        mv(acl, ad, trash, "carl", "a.md", "b.md")
+    assert nc.files["b.md"] == b"old"
+    assert nc.files["a.md"] == b"new"
+
+
+def test_overwrite_puts_old_target_in_trash_first(acl, ad, nc, trash):
+    nc.put("a.md", b"new")
+    nc.put("b.md", b"old")
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md", overwrite=True)
+    assert nc.files["b.md"] == b"new"
+    items = t.trash_list(acl, "carl", "p", _trash=trash)
+    assert [i["trash_id"] for i in items] == [out["replaced_trash_id"]]
+    assert items[0]["original_path"] == "/b.md"
+    t.trash_restore(acl, "carl", "p", out["replaced_trash_id"], "b-old.md", _files=ad, _trash=trash)
+    assert nc.files["b-old.md"] == b"old"
+
+
+def test_overwrite_only_file_over_file(acl, ad, nc, trash):
+    nc.put("a/x.md", b"1")
+    nc.put("b/y.md", b"2")
+    with pytest.raises(ValueError, match="overwrite only"):
+        mv(acl, ad, trash, "carl", "a", "b", overwrite=True)
+    assert nc.files == {"a/x.md": b"1", "b/y.md": b"2"}
+
+
+def test_every_move_carries_overwrite_f_and_adapter_has_no_delete(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.put("b.md", b"2")
+    nc.put("c/d.md", b"3")
+    mv(acl, ad, trash, "carl", "a.md", "b.md", overwrite=True)
+    rm(acl, ad, trash, "carl", "/c", recursive=True, expected_count=1)
+    moves = [h for m, _u, h in nc.calls if m == "MOVE"]
+    assert moves
+    assert {h["Overwrite"] for h in moves} == {"F"}
+    assert "DELETE" not in nc.dav_methods()
+    assert not hasattr(ad, "delete")
+    assert not hasattr(ad, "delete_file")
+
+
+def test_move_reports_shares_without_secrets_and_share_follows(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md", "2026-12-24 00:00:00")
+    out = mv(acl, ad, trash, "carl", "a.md", "z/a.md")
+    assert out["shares"] == {"count": 1, "expires": ["2026-12-24"]}
+    assert "TOK" not in json.dumps(out)
+    assert nc.shares[0]["path"] == "/z/a.md"
+    assert "DELETE" not in [m for m, _u, _h in nc.calls]
+
+
+def test_move_reports_references_with_caps(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.put("notes/n.md", b"see /a.md for details")
+    nc.put("notes/other.md", b"nothing")
+    nc.put("notes/big.md", b"a.md" + b"x" * 200_000)
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md")
+    assert out["references"]["files"] == ["/notes/n.md"]
+    assert out["references"]["partial"] is False
+
+
+def test_reference_scan_marks_partial_at_hit_cap(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    for i in range(t.REF_MAX_HITS + 5):
+        nc.put(f"n/{i:03d}.md", b"mentions a.md")
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md")
+    assert len(out["references"]["files"]) == t.REF_MAX_HITS
+    assert out["references"]["partial"] is True
+
+
+def test_reference_scan_off(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.put("n.md", b"a.md")
+    out = mv(acl, ad, trash, "carl", "a.md", "b.md", check_references=False)
+    assert out["references"]["files"] == []
+    assert out["references"]["checked"] is False
+
+
+def test_move_source_missing(acl, ad, trash):
+    with pytest.raises(ValueError, match="not found"):
+        mv(acl, ad, trash, "carl", "nope.md", "b.md")
+
+
+def test_move_folder(acl, ad, nc, trash):
+    nc.put("d/a.md", b"1")
+    nc.put("d/s/b.md", b"2")
+    mv(acl, ad, trash, "carl", "d", "e/d2")
+    assert nc.files == {"e/d2/a.md": b"1", "e/d2/s/b.md": b"2"}
+
+
+# ------------------------------------------------------------------ delete
+
+def test_folder_delete_without_flags_does_nothing(acl, ad, nc, trash):
+    for i in range(25):
+        nc.put(f"d/f{i:02d}.md", b"1")
+    out = rm(acl, ad, trash, "carl", "/d")
+    assert out["deleted"] is False
+    assert out["count"] == 25
+    assert len(out["sample"]) == 20
+    assert out["needs"] == "recursive=true and expected_count=25"
+    assert len(nc.files) == 25
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+@pytest.mark.parametrize("kw", [{"recursive": True}, {"expected_count": 25}, {"recursive": True, "expected_count": 24},
+                                {"recursive": True, "expected_count": 26}, {"recursive": False, "expected_count": 25}])
+def test_folder_delete_needs_both_exact(acl, ad, nc, trash, kw):
+    for i in range(25):
+        nc.put(f"d/f{i:02d}.md", b"1")
+    out = rm(acl, ad, trash, "carl", "/d", **kw)
+    assert out["deleted"] is False
+    assert len(nc.files) == 25
+
+
+def test_folder_delete_with_exact_count(acl, ad, nc, trash):
+    nc.put("d/a.md", b"1")
+    nc.put("d/s/b.md", b"2")
+    out = rm(acl, ad, trash, "carl", "/d", recursive=True, expected_count=2)
+    assert out["deleted"] is True
+    assert out["file_count"] == 2
+    assert out["kind"] == "dir"
+    t.trash_restore(acl, "carl", "p", out["trash_id"], _files=ad, _trash=trash)
+    assert nc.files == {"d/a.md": b"1", "d/s/b.md": b"2"}
+
+
+def test_delete_over_cap_fails_closed(acl, ad, nc, trash, monkeypatch):
+    monkeypatch.setattr(fw, "MAX_TREE_ENTRIES", 5)
+    for i in range(8):
+        nc.put(f"d/f{i}.md", b"1")
+    with pytest.raises(ValueError, match="too many entries"):
+        rm(acl, ad, trash, "carl", "/d", recursive=True, expected_count=8)
+    assert len(nc.files) == 8
+    assert "MOVE" not in [m for m, _u, _h in nc.calls]
+
+
+@pytest.mark.parametrize("reason", ["", "   ", None, 5, "x" * 501])
+def test_reason_required_and_capped(acl, ad, nc, trash, reason):
+    nc.put("a.md", b"1")
+    with pytest.raises(ValueError, match="reason"):
+        rm(acl, ad, trash, "carl", "a.md", reason)
+    assert "a.md" in nc.files
+
+
+def test_reason_500_ok(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    assert rm(acl, ad, trash, "carl", "a.md", "x" * 500)["deleted"] is True
+
+
+def test_delete_revokes_all_public_shares_including_below_folder(acl, ad, nc, trash):
+    nc.put("d/a.md", b"1")
+    nc.put("d/deep/er/b.md", b"2")
+    nc.put("keep.md", b"3")
+    nc.add_share("d")
+    nc.add_share("d/deep/er/b.md", None)
+    nc.add_share("d/a.md", share_type=0)  # a user share is not ours to revoke
+    keep = nc.add_share("keep.md")
+    out = rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=2)
+    assert out["shares_revoked"]["count"] == 2
+    assert [s["id"] for s in nc.shares if s["share_type"] == 3] == [keep]
+    dumped = json.dumps(t.trash_list(acl, "carl", "p", _trash=trash))
+    assert "TOK" not in dumped
+    assert "https" not in dumped
+
+
+def test_file_delete_revokes_its_share(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    assert out["shares_revoked"]["count"] == 1
+    assert nc.shares == []
+
+
+def test_share_revoke_failure_aborts_before_move_and_says_state(acl, ad, nc, trash):
+    nc.put("d/a.md", b"1")
+    nc.add_share("d/a.md")
+    nc.add_share("d")
+    nc.fail_share_delete_after = 1
+    with pytest.raises(ValueError, match="1 of 2 public share links were revoked"):
+        rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=1)
+    assert "d/a.md" in nc.files
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+def test_move_failure_reports_state(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.add_share("a.md")
+    nc.fail_move = True
+    with pytest.raises(ValueError, match="1 public share links were revoked but the move"):
+        rm(acl, ad, trash, "carl", "a.md")
+    assert "a.md" in nc.files
+    assert t.trash_list(acl, "carl", "p", _trash=trash) == []
+
+
+class _BrokenTrash(TrashStore):
+    def add(self, **kw):
+        raise RuntimeError(f"disk full {SECRET}")
+
+
+def test_db_insert_failure_rolls_the_move_back(acl, ad, nc, tmp_path):
+    nc.put("a/b.md", b"1")
+    broken = _BrokenTrash(tmp_path / "broken.db")
+    with pytest.raises(ValueError, match="rolled back") as exc:
+        rm(acl, ad, broken, "carl", "a/b.md")
+    assert nc.files == {"a/b.md": b"1"}
+    assert SECRET not in str(exc.value)
+
+
+# ----------------------------------------------------------------- protected
+
+PROTECTED = ["decisions/x.md", "Decisions/x.md", "agent/notes.md", "docs/plan-approved.md", "docs/Plan-APPROVED.md", "docs/a-draft-2.md",
+             "docs/x-approved/y.md"]
+
+
+@pytest.mark.parametrize("path", PROTECTED)
+def test_protected_source_needs_flag_move_and_delete(acl, ad, nc, trash, path):
+    nc.put(path, b"1")
+    with pytest.raises(ValueError, match="protected"):
+        mv(acl, ad, trash, "carl", path, "free/moved.md")
+    with pytest.raises(ValueError, match="protected"):
+        rm(acl, ad, trash, "carl", path)
+    assert path in nc.files
+    assert mv(acl, ad, trash, "carl", path, "free/moved.md", protected=True)["protected"] is True
+    assert "free/moved.md" in nc.files
+
+
+@pytest.mark.parametrize("dst", ["decisions/new.md", "x/final-approved.md", "agent/z.md"])
+def test_protected_destination_needs_flag(acl, ad, nc, trash, dst):
+    nc.put("a.md", b"1")
+    with pytest.raises(ValueError, match="protected"):
+        mv(acl, ad, trash, "carl", "a.md", dst)
+    assert "a.md" in nc.files
+
+
+def test_protected_overwrite_target(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.put("x-approved.md", b"2")
+    with pytest.raises(ValueError, match="protected"):
+        mv(acl, ad, trash, "carl", "a.md", "x-approved.md", overwrite=True)
+    assert nc.files["x-approved.md"] == b"2"
+
+
+def test_protected_file_inside_deleted_folder(acl, ad, nc, trash):
+    nc.put("d/ok.md", b"1")
+    nc.put("d/final-approved.md", b"2")
+    with pytest.raises(ValueError, match="protected"):
+        rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=2)
+    assert len(nc.files) == 2
+    assert rm(acl, ad, trash, "carl", "d", recursive=True, expected_count=2, protected=True)["deleted"] is True
+
+
+@pytest.mark.parametrize("flag", [1, "yes", None, "true"])
+def test_flags_must_be_real_booleans(acl, ad, nc, trash, flag):
+    nc.put("decisions/x.md", b"1")
+    with pytest.raises(ValueError, match="true or false"):
+        rm(acl, ad, trash, "carl", "decisions/x.md", protected=flag)
+    with pytest.raises(ValueError, match="true or false"):
+        mv(acl, ad, trash, "carl", "decisions/x.md", "y.md", overwrite=flag)
+
+
+def test_restore_to_other_path_cannot_enter_protected(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    out = rm(acl, ad, trash, "carl", "a.md")
+    with pytest.raises(ValueError, match="protected"):
+        t.trash_restore(acl, "carl", "p", out["trash_id"], "decisions/a.md", _files=ad, _trash=trash)
+
+
+# --------------------------------------------------------------------- roles
+
+def test_reader_denied_everything(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    with pytest.raises(AccessDenied):
+        mv(acl, ad, trash, "rae", "a.md", "b.md")
+    with pytest.raises(AccessDenied):
+        rm(acl, ad, trash, "rae", "a.md")
+    with pytest.raises(AccessDenied):
+        t.trash_list(acl, "rae", "p", _trash=trash)
+    with pytest.raises(AccessDenied):
+        t.trash_restore(acl, "rae", "p", "0" * 16, _files=ad, _trash=trash)
+    assert nc.files == {"a.md": b"1"}
+
+
+def test_collaborator_restores_own_but_not_others_owner_restores_all(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    nc.put("b.md", b"2")
+    own = rm(acl, ad, trash, "carl", "a.md")["trash_id"]
+    other = rm(acl, ad, trash, "cora", "b.md")["trash_id"]
+    with pytest.raises(AccessDenied):
+        t.trash_restore(acl, "carl", "p", other, _files=ad, _trash=trash)
+    assert "b.md" not in nc.files
+    assert t.trash_restore(acl, "carl", "p", own, _files=ad, _trash=trash)["restored"] is True
+    assert t.trash_restore(acl, "alice", "p", other, _files=ad, _trash=trash)["restored"] is True
+    assert set(nc.files) == {"a.md", "b.md"}
+
+
+def test_restore_occupied_target_refused_and_entry_stays_active(acl, ad, nc, trash):
+    nc.put("a.md", b"old")
+    tid = rm(acl, ad, trash, "carl", "a.md")["trash_id"]
+    nc.put("a.md", b"newer")
+    with pytest.raises(ValueError, match="occupied"):
+        t.trash_restore(acl, "carl", "p", tid, _files=ad, _trash=trash)
+    assert nc.files["a.md"] == b"newer"
+    assert len(t.trash_list(acl, "carl", "p", _trash=trash)) == 1
+
+
+def test_restore_twice_second_fails(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    tid = rm(acl, ad, trash, "carl", "a.md")["trash_id"]
+    t.trash_restore(acl, "carl", "p", tid, _files=ad, _trash=trash)
+    with pytest.raises(ValueError, match="no such trash entry"):
+        t.trash_restore(acl, "carl", "p", tid, _files=ad, _trash=trash)
+
+
+@pytest.mark.parametrize("bad", ["", "../x", "ZZZ", None, 5, "0" * 17, "0" * 16])
+def test_bad_trash_ids_fail_closed(acl, ad, trash, bad):
+    with pytest.raises(ValueError, match="no such trash entry"):
+        t.trash_restore(acl, "alice", "p", bad, _files=ad, _trash=trash)
+
+
+def test_forged_trash_record_path_outside_trash_refused(acl, ad, nc, trash):
+    nc.put("victim.md", b"precious")
+    trash.add(
+        trash_id="a" * 16, project="p", store="nextcloud", original_path="/restored.md", trash_path="victim.md", kind="file",
+        file_count=1, deleted_by="carl", client_id="", reason="x", shares_revoked={},
+    )
+    with pytest.raises(ValueError):
+        t.trash_restore(acl, "carl", "p", "a" * 16, _files=ad, _trash=trash)
+    assert nc.files == {"victim.md": b"precious"}
+
+
+@pytest.mark.parametrize(("limit", "offset"), [(0, 0), (501, 0), (-1, 0), (10, -1), (True, 0), ("5", 0)])
+def test_trash_list_paging_validated(acl, trash, limit, offset):
+    with pytest.raises(ValueError, match="out of range"):
+        t.trash_list(acl, "carl", "p", limit, offset, _trash=trash)
+
+
+def test_trash_list_paging(acl, ad, nc, trash):
+    for i in range(5):
+        nc.put(f"f{i}.md", b"1")
+        rm(acl, ad, trash, "carl", f"f{i}.md")
+    assert len(t.trash_list(acl, "carl", "p", 2, 0, _trash=trash)) == 2
+    assert len(t.trash_list(acl, "carl", "p", 10, 3, _trash=trash)) == 2
+
+
+def test_client_id_recorded_from_server_side(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    t.nc_files_delete(acl, "carl", "p", "a.md", "r", _files=ad, _trash=trash, _client_id="claude-desktop")
+    assert t.trash_list(acl, "carl", "p", _trash=trash)[0]["client_id"] == "claude-desktop"
+
+
+def test_purge_after_is_server_side_only(trash):
+    import inspect
+
+    assert "purge_after" not in inspect.signature(TrashStore.add).parameters
+    assert "purge_after" not in inspect.signature(t.nc_files_delete).parameters
+
+
+# ------------------------------------------------------- error text / audit
+
+def test_errors_never_contain_argument_values(acl, ad, nc, trash):
+    nc.put("a.md", b"1")
+    attempts = [
+        lambda: mv(acl, ad, trash, "carl", f"{SECRET}.md", "b.md"),
+        lambda: mv(acl, ad, trash, "carl", "a.md", f"x/../{SECRET}"),
+        lambda: mv(acl, ad, trash, "carl", "a.md", f".trash/{SECRET}"),
+        lambda: mv(acl, ad, trash, "carl", f"{SECRET}\x00", "b.md"),
+        lambda: mv(acl, ad, trash, "carl", "a.md", f"decisions/{SECRET}"),
+        lambda: rm(acl, ad, trash, "carl", f"{SECRET}.md"),
+        lambda: rm(acl, ad, trash, "carl", f"..\\{SECRET}"),
+        lambda: rm(acl, ad, trash, "carl", "a.md", SECRET * 40),
+        lambda: rm(acl, ad, trash, "carl", f"decisions/{SECRET}"),
+        lambda: t.trash_restore(acl, "carl", "p", SECRET, _files=ad, _trash=trash),
+        lambda: t.trash_restore(acl, "carl", "p", "0" * 16, f".trash/{SECRET}", _files=ad, _trash=trash),
+    ]
+    for call in attempts:
+        with pytest.raises(ValueError) as exc:
+            call()
+        assert SECRET not in str(exc.value)
+        assert "https://" not in str(exc.value)
+
+
+def test_backend_transport_error_text_is_not_leaked(acl, nc, trash):
+    class Boom:
+        def request(self, method, url, **kw):
+            raise OSError(f"connection to {url} failed for user u")
+
+    ad = WebDavFilesAdapter(BASE, "u", "pw", _http=Boom())
+    with pytest.raises(ValueError) as exc:
+        mv(acl, ad, trash, "carl", "a.md", "b.md")
+    assert "https://" not in str(exc.value)
+    assert "remote.php" not in str(exc.value)
+
+
+def test_audit_logs_no_content_or_reason(acl, ad, nc, trash, tmp_path, monkeypatch):
+    from memaix_gateway.safety.audit import AuditLog
+
+    audit = AuditLog.for_path(tmp_path / "audit.db")
+    monkeypatch.setattr(server, "_get_audit", lambda: audit)
+    monkeypatch.setattr(server, "_get_timeline", lambda: pytest.fail("recorded"))
+    monkeypatch.setattr(server, "_maybe_record_timeline", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_maybe_index_for_search", lambda *a, **k: None)
+    nc.put("a.md", SECRET.encode())
+    server._audited("carl", "p", "nc_files_delete", t.nc_files_delete, acl, "carl", "p", "a.md", f"why {SECRET}", _files=ad, _trash=trash)
+    with pytest.raises(ValueError):
+        server._audited("carl", "p", "nc_files_move", t.nc_files_move, acl, "carl", "p", f"{SECRET}.md", "b.md", _files=ad, _trash=trash)
+    rows = audit.tail(10)
+    assert len(rows) == 2
+    assert SECRET not in json.dumps(rows, default=str)
+
+
+# ------------------------------------------------------- timeline / undo / index
+
+def test_timeline_inverses():
+    summ, inv = TOOL_HANDLERS["nc_files_move"]
+    res = {"moved": True, "from": "/a.md", "to": "/b.md", "protected": True}
+    assert inv((), {}, res) == {"tool": "nc_files_move", "args": {"from_path": "/b.md", "to_path": "/a.md", "protected": True}}
+    assert "/a.md" in summ((), {}, res)
+    assert inv((), {}, {"moved": False}) is None
+    _, dinv = TOOL_HANDLERS["nc_files_delete"]
+    assert dinv((), {}, {"deleted": True, "trash_id": "ab" * 8}) == {"tool": "trash_restore", "args": {"trash_id": "ab" * 8}}
+    assert dinv((), {}, {"deleted": False, "count": 3}) is None
+
+
+def test_dry_run_delete_not_recorded_in_timeline(monkeypatch):
+    rec = []
+    monkeypatch.setattr(server, "_get_timeline", lambda: type("T", (), {"record": lambda self, *a: rec.append(a)})())
+    server._maybe_record_timeline("u", "p", "nc_files_delete", (), {}, {"deleted": False, "count": 3})
+    assert rec == []
+    server._maybe_record_timeline("u", "p", "nc_files_delete", (), {}, {"deleted": True, "trash_id": "ab" * 8, "original_path": "/a"})
+    assert len(rec) == 1
+
+
+def test_undo_delete_and_move_via_timeline(acl, ad, nc, trash, tmp_path, monkeypatch):
+    from memaix_gateway.timeline.store import ActionsStore
+    from memaix_gateway.timeline.undo import undo
+
+    tl = ActionsStore.for_path(tmp_path / "tl.db")
+    monkeypatch.setattr(server, "_get_timeline", lambda: tl)
+    monkeypatch.setattr(server, "_get_nc_files", lambda project, user: ad)
+    monkeypatch.setattr(server, "_get_trash", lambda: trash)
+    monkeypatch.setattr(server, "_maybe_index_for_search", lambda *a, **k: None)
+    nc.put("a.md", b"1")
+    res = t.nc_files_move(acl, "carl", "p", "a.md", "b.md", _files=ad, _trash=trash)
+    server._maybe_record_timeline("carl", "p", "nc_files_move", ("a.md", "b.md"), {}, res)
+    act = tl.list(["p"], 10)[0]
+    assert act["reversible"] is True
+    assert undo(tl, acl, "carl", act["id"])["ok"] is True
+    assert "a.md" in nc.files
+    dres = t.nc_files_delete(acl, "carl", "p", "a.md", "r", _files=ad, _trash=trash)
+    server._maybe_record_timeline("carl", "p", "nc_files_delete", ("a.md", "r"), {}, dres)
+    dact = next(a for a in tl.list(["p"], 10) if a["tool"] == "nc_files_delete")
+    assert "a.md" not in nc.files
+    assert undo(tl, acl, "carl", dact["id"])["ok"] is True
+    assert "a.md" in nc.files
+    # another collaborator may not use the undo as a back door to restore it
+    dres2 = t.nc_files_delete(acl, "carl", "p", "a.md", "r", _files=ad, _trash=trash)
+    server._maybe_record_timeline("carl", "p", "nc_files_delete", ("a.md", "r"), {}, dres2)
+    dact2 = next(a for a in tl.list(["p"], 10) if a["tool"] == "nc_files_delete" and a["status"] == "done")
+    assert undo(tl, acl, "cora", dact2["id"])["ok"] is False
+    assert "a.md" not in nc.files
+
+
+def test_search_index_follows_move_and_delete(acl, ad, nc, trash, tmp_path, monkeypatch):
+    store = EmbeddingStore.for_path(tmp_path / "idx.db")
+    monkeypatch.setattr(server, "_get_search_store", lambda: store)
+    monkeypatch.setattr(server, "_get_search_embedder", lambda: None)
+    monkeypatch.setattr(server, "_get_nc_files", lambda project, user: ad)
+    nc.put("d/a.md", b"alpha text")
+    from memaix_gateway.search.index import index_upsert
+
+    index_upsert(store, None, "p", "nc_file", "/d/a.md", "/d/a.md", "alpha text")
+    index_upsert(store, None, "p", "nc_file", "d/s/b.md", "d/s/b.md", "beta")
+    nc.put("d/s/b.md", b"beta")
+    res = t.nc_files_move(acl, "carl", "p", "d", "e", _files=ad, _trash=trash)
+    server._maybe_index_for_search("carl", "p", "nc_files_move", ("d", "e"), {}, res)
+    assert sorted(store.refs("p", "nc_file")) == ["/e/a.md", "e/s/b.md"]
+    dres = t.nc_files_delete(acl, "carl", "p", "e", "r", recursive=True, expected_count=2, _files=ad, _trash=trash)
+    server._maybe_index_for_search("carl", "p", "nc_files_delete", ("e", "r"), {}, dres)
+    assert store.refs("p", "nc_file") == []
+
+
+def test_server_registers_tools_and_catalog():
+    names = server.all_tool_names()
+    assert {"nc_files_move", "nc_files_delete", "trash_list", "trash_restore"} <= names
