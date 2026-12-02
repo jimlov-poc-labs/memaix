@@ -223,6 +223,16 @@ def _layer_for(parts: tuple[str, ...], op: str) -> tuple[str, str]:
     return LAYER_NEXTCLOUD, "user"
 
 
+def nextcloud_owns(path: object) -> bool:
+    """True when, in nextcloud mode, the router gives this project-relative path to Nextcloud as a user file; False
+    for state, profiles, reserved names, look-alikes and anything that is not a clean path. For the migration tools:
+    a path that is not clearly a user file is never copied in either direction."""
+    try:
+        return _layer_for(clean_rel(path), "read")[0] == LAYER_NEXTCLOUD
+    except FileStoreError:
+        return False
+
+
 def route(acl: Acl, project: str, path: object, *, op: str, memaix_cfg: dict | None = None) -> Route:
     """The only layer picker. Gate off (or project not active): the vault, exactly as
     before. Otherwise: exact state -> vault, look-alikes and reserved names -> refused,

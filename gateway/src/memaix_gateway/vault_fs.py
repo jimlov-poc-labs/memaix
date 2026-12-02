@@ -325,6 +325,57 @@ def write_text(
         fh.write(text)
 
 
+def _check_bytes_target(vault: Path, path: Path | str, owner: bool) -> Path:
+    """The resolved target of a user-facing byte write: the same checks as write_text for owner-only paths and
+    profiles, no size cap (the caller sets its own) and no symlink anywhere in the given path (write_text follows
+    a link whose target lies inside the vault; a restore must never write through one)."""
+    resolved = check(vault, path, user_facing=True)
+    root = Path(vault).resolve()
+    given = Path(path)
+    if not given.is_absolute():
+        given = Path(vault) / given
+    try:
+        rel = given.relative_to(vault)
+    except ValueError:
+        rel = given.relative_to(root)
+    if os.path.normpath(root / rel) != str(resolved):
+        raise VaultPathError(f"link in path: {str(path)!r}")
+    if owner is not True and any(is_owner_write_only(r) for r in _write_spellings(vault, path, resolved)):
+        raise VaultPathError(f"owner-only path: {str(path)!r}")
+    if is_profile(_parts(resolved.relative_to(root))):
+        raise VaultPathError(f"reserved path: {str(path)!r}")
+    if resolved.is_dir():
+        raise ValueError(f"is a directory: {str(path)!r}")
+    return resolved
+
+
+def write_bytes(vault: Path, path: Path | str, data: bytes, *, owner: bool = False, exclusive: bool = False) -> None:
+    """Write *data* to a user-facing *path* (restore of a Nextcloud copy). The content goes to a hidden temp file in
+    the same folder first and is then put in place whole: replaced (default) or, with exclusive=True, linked in so an
+    existing file makes it fail with ExclusiveExists. A crash leaves the old file or the new one, never half of one."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("content must be bytes")
+    resolved = _check_bytes_target(vault, path, owner)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    _check_bytes_target(vault, resolved, owner)  # parents created: re-validate
+    tmp = resolved.parent / f".memaix-tmp-{os.urandom(8).hex()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(bytes(data))
+            fh.flush()
+            os.fsync(fh.fileno())
+        if exclusive:
+            try:
+                os.link(tmp, resolved)
+            except FileExistsError:
+                raise ExclusiveExists from None
+        else:
+            os.replace(tmp, resolved)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def iter_dir(vault: Path, base: Path | str, *, user_facing: bool = False) -> list[Path]:
     """Immediate children of *base* that are not blocked."""
     return [
