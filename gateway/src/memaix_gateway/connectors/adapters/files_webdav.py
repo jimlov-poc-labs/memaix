@@ -926,7 +926,7 @@ class WebDavFilesAdapter:
             return
         raise self._move_failure(code)
 
-    def _move_failure(self, code: int) -> Exception:
+    def _move_failure(self, code: int) -> AdapterError:
         """The fixed-text error for a MOVE answer that is not a success."""
         if code == 401:
             return self._fail_status(401)  # AuthRefused: the same answer as for every other request
