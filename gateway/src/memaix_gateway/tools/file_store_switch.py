@@ -57,6 +57,7 @@ MAX_INLINE_FILES = 300  # files read in one request; a bigger project is compare
 _CREATED_SKEW = timedelta(seconds=5)
 _PENDING = "pending"
 _SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_K_DIGEST, _K_FILES = "vault_digest", "vault_files"
 _UNSAFE = re.compile("[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")  # control and bidi characters: shown as <U+XXXX>
 
 # -- fixed refusals --------------------------------------------------------------------------------------------------
@@ -246,7 +247,7 @@ def _compare_view(rec: dict, now: datetime) -> dict | None:
         return None
     return {
         "green": cmp.get("green") is True, "at": cmp.get("at"), "age_s": _compare_age(rec, now),
-        "vault_files": cmp.get("vault_files"), "bytes": cmp.get("bytes"), "errors": len(cmp.get("errors") or []),
+        _K_FILES: cmp.get(_K_FILES), "bytes": cmp.get("bytes"), "errors": len(cmp.get("errors") or []),
         "collisions": len(cmp.get("collisions") or []), "legacy_trash": cmp.get("legacy_trash"),
     }
 
@@ -436,7 +437,7 @@ def _binding(action: str, rec: dict, gone: list[str]) -> dict:
     The executor requires the same facts at approval time, else the request is stale."""
     if action == ACTIVATE:
         cmp = rec.get("compare") or {}
-        return {"vault_digest": cmp.get("vault_digest"), "root_etag": cmp.get("root_etag")}
+        return {_K_DIGEST: cmp.get(_K_DIGEST), "root_etag": cmp.get("root_etag")}
     return {"gone_digest": _gone_digest(gone)}
 
 
@@ -520,7 +521,7 @@ def execute(
     fresh = deps.acl_now()
     approver = _check_approver(acl, fresh, project, approved_by)
     if action == ACTIVATE:
-        done = _activate(fresh, project, deps, now, approver, {"vault_digest": vault_digest, "root_etag": root_etag})
+        done = _activate(fresh, project, deps, now, approver, {_K_DIGEST: vault_digest, "root_etag": root_etag})
     else:
         done = _rollback(fresh, project, deps, gone_digest)
     return {**done, "project": project, "action": action, "requested_by": user, "approved_by": approver}
@@ -539,7 +540,7 @@ def _fresh_green(rec: dict, now: datetime) -> str:
     age = _compare_age(rec, now)
     if age is None or age < -_CREATED_SKEW.total_seconds() or age > COMPARE_MAX_AGE.total_seconds():
         raise SwitchRefused(COMPARE_STALE)
-    digest = cmp.get("vault_digest")
+    digest = cmp.get(_K_DIGEST)
     if not isinstance(digest, str) or not _SHA.fullmatch(digest):
         raise SwitchRefused(NO_COMPARE)
     return digest
