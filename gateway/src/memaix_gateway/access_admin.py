@@ -21,6 +21,7 @@ from . import gitvault
 from .acl import ROLES, AccessDenied, Acl
 from .cli import hash_password
 from .invites import DEFAULT_TTL_S, InviteStore
+from .nextcloud_folder import FolderResult, valid_nc_user
 from .nextcloud_provision import ProvisionError, ensure_files_possible, provision_project_files
 from .web.acl_writer import AclWriter
 
@@ -55,6 +56,14 @@ def _check_issuer_still_owns(data: dict, issuer: str | None, target: dict) -> No
         agr = actor.get("grants") or {}
         if any(agr.get(p) != "owner" for p in target.get("grants") or {}):
             raise AccessError(_INVALID_INVITATION)
+
+
+def _folder_report(folder: FolderResult | None) -> dict:
+    """What create_project says about the project folder: whether it exists and was shared, and why not."""
+    if folder is None:
+        return {"folder": False, "shared": False}
+    notes = {k: v for k, v in (("folder_note", folder.folder_note), ("share_note", folder.share_note)) if v}
+    return {"folder": folder.folder, "shared": folder.shared, **notes}
 
 
 def _live_admin(acl: Acl, actor: str) -> bool:
@@ -115,13 +124,14 @@ def _apply_invite(data: dict, acl: Acl, actor: str, project: str, user: str, rol
 class AccessAdmin:
     def __init__(
         self, writer: AclWriter, invites: InviteStore, vaults_dir: Path, provisioner=provision_project_files,
-        preflight=ensure_files_possible,
+        preflight=ensure_files_possible, folder_setup=None,
     ) -> None:
         self._writer = writer
         self._invites = invites
         self._vaults = Path(vaults_dir)
         self._provision = provisioner
         self._preflight = preflight
+        self._folder_setup = folder_setup  # (project, files, owner_nc_user=) -> FolderResult; None = no folder step
 
     # ----------------------------------------------------------- permissions
 
@@ -167,18 +177,30 @@ class AccessAdmin:
         self._writer.update(check_and_add)
         try:
             self._build_vault(vault)
-            has_files = self._add_files(name)
+            has_files, folder = self._add_files(name, valid_nc_user(acl.users.get(actor, {}).get("nextcloud_user")))
         except BaseException:
             try:
                 self._rollback_project(actor, name, vault)
             except Exception:
                 log.error("rollback of project %s failed; check acl.yaml and the vault", name)
             raise
-        return {"project": name, "vault": str(vault), "owner": actor, "files": has_files}
+        return {"project": name, "vault": str(vault), "owner": actor, "files": has_files, **_folder_report(folder)}
 
-    def _add_files(self, name: str) -> bool:
-        """Provision the project's Nextcloud account (when configured) and
-        record it as the project's `files:` resource."""
+    def _make_folder(self, name: str, files: dict, owner_nc_user: str | None) -> FolderResult | None:
+        """The `Memaix – <projekt>` folder and the share to the owner; None when no folder step is wired. Never raises:
+        a failed step leaves the project as it was (account root, not activated) and is reported."""
+        if self._folder_setup is None:
+            return None
+        try:
+            return self._folder_setup(name, files, owner_nc_user=owner_nc_user)
+        except Exception:  # noqa: BLE001
+            log.warning("the project folder step for %s failed", name)
+            return FolderResult(files, False, False, "the project folder could not be made")
+
+    def _add_files(self, name: str, owner_nc_user: str | None = None) -> tuple[bool, FolderResult | None]:
+        """Provision the project's Nextcloud account (when configured), make its folder and record the result as the
+        project's `files:` resource. A new project has an empty vault, so with the folder in place it is activated at
+        once (`file_store_active`); the gate (`memaix.file_store_routing`, default off) decides whether that matters."""
         try:
             files = self._provision(name)
         except ProvisionError as exc:
@@ -186,12 +208,15 @@ class AccessAdmin:
         except Exception:
             raise AccessError(f"could not create the file area for {name}: unexpected error") from None
         if files is None:
-            return False
+            return False, None
+        folder = self._make_folder(name, files, owner_nc_user)
         try:
             def record(data: dict) -> None:
-                data["projects"][name]["files"] = files
+                data["projects"][name]["files"] = folder.files if folder and folder.folder else files
                 # A project created with a file area keeps user files there only.
                 data["projects"][name]["single_file_store"] = True
+                if folder and folder.folder:
+                    data["projects"][name]["file_store_active"] = True
 
             self._writer.update(record)
         except Exception:
@@ -199,7 +224,7 @@ class AccessAdmin:
                 f"the file area for {name} was created but could not be recorded; "
                 f"remove the Nextcloud account {files['user']} and its secret before retrying"
             ) from None
-        return True
+        return True, folder
 
     def _rollback_project(self, actor: str, name: str, vault: Path) -> None:
         def undo(data: dict) -> None:

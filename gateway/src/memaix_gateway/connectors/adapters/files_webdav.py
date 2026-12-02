@@ -106,6 +106,9 @@ MAX_TREE_ENTRIES = 10_000
 MAX_TREE_DEPTH = 64
 
 _SHARE_ID_RE = re.compile(r"\d{1,20}")
+# A Nextcloud user id as the provisioning and the share accept it (ASCII letters, digits and . _ @ -, never a leading dot or dash).
+_SHARE_USER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}", re.ASCII)
+SHARE_PERMISSIONS = frozenset({1, 15, 31})  # the role bitmasks of nextcloud_folder.ROLE_PERMISSIONS and nothing else
 SHARE_KINDS = {"0": "user", "1": "group", "3": "public", "4": "email"}  # anything else (federated, circle, ...) = "other"
 _MOVE_ATTEMPTS = 5
 _MSG_UNREADABLE_STORAGE = "unreadable storage response"
@@ -691,6 +694,45 @@ class WebDavFilesAdapter:
         if refused is not None:
             raise ValueError(f"share refused by Nextcloud: {refused}")
         return {"url": url, "token": token, "expires": expires}
+
+    def make_folder(self, path: str) -> None:
+        """Create one folder (MKCOL; parents as needed). A folder that already exists is fine. Used once, by the
+        project's provisioning, for the `Memaix – <project>` folder; errors carry fixed text only."""
+        rel = _safe_rel(path)
+        try:
+            self._ensure_parents(rel)
+            self._mkcol(rel)
+        except AuthRefused:
+            raise
+        except AdapterError:
+            raise
+        except Exception:  # noqa: BLE001 - requests errors embed the server URL
+            raise AdapterError(_MSG_STORAGE) from None
+
+    def share_with_user(self, path: str, user: str, permissions: int) -> dict:
+        """Share a folder with one Nextcloud user (OCS shareType=0). *permissions* must be exactly one of the role
+        bitmasks (1 read, 15 read/change/create/delete, 31 and share): any other number, a bool or a float is refused
+        before a request is made, so a caller cannot ask for a right no role has. Returns {"id"}."""
+        _safe_rel(path)
+        if not isinstance(user, str) or not _SHARE_USER_RE.fullmatch(user):
+            raise ValueError("invalid user")
+        if type(permissions) is not int or permissions not in SHARE_PERMISSIONS:
+            raise ValueError("invalid permissions")
+        endpoint, folder = self._ocs_context()
+        full = "/" + "/".join(x for x in (folder, path.strip("/")) if x)
+        resp = self._ocs_request("POST", endpoint, data={"path": full, "shareType": 0, "shareWith": user, "permissions": permissions})
+        self._expect(resp, (200,))
+        try:
+            ocs = resp.json()["ocs"]
+            code, data = ocs["meta"]["statuscode"], ocs["data"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise AdapterError("unreadable share response") from None
+        if code not in (100, 200):
+            raise ValueError("share refused by Nextcloud")
+        sid = str(data.get("id", "")) if isinstance(data, dict) else ""
+        if not _SHARE_ID_RE.fullmatch(sid):
+            raise AdapterError("unreadable share response")
+        return {"id": sid}
 
     # ------------------------------------------------------------------
     # Move / trash / shares (FEATURE-NEXTCLOUD-BACKEND.md "Flytt, radering och

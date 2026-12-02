@@ -17,6 +17,7 @@ from .. import config
 from ..access_admin import AccessAdmin
 from ..acl import Acl
 from ..invites import InviteStore
+from ..nextcloud_folder import setup_project_folder
 from ..paths import data_dir
 from ..web.acl_writer import AclWriter
 
@@ -26,7 +27,7 @@ ACCESS_TOOLS = ("project_member_set", "user_invite", "user_reset_link")
 def _admin() -> AccessAdmin:
     vaults = Path(os.environ.get("MEMAIX_VAULTS_DIR", "/srv/vaults"))
     invites = InviteStore(Path(os.environ.get("MEMAIX_INVITES_DB", str(data_dir() / "memaix-invites.db"))))
-    return AccessAdmin(AclWriter(config.CONFIG_DIR / "acl.yaml"), invites, vaults)
+    return AccessAdmin(AclWriter(config.CONFIG_DIR / "acl.yaml"), invites, vaults, folder_setup=setup_project_folder)
 
 
 def _fresh_acl() -> Acl:
