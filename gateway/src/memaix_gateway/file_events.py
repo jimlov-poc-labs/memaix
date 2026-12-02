@@ -32,6 +32,11 @@ CAUSE_DENIED, CAUSE_UNCERTAIN, CAUSE_FAILED = "denied", "uncertain", "failed"
 CAUSES = frozenset({CAUSE_DENIED, CAUSE_UNCERTAIN, CAUSE_FAILED})
 
 
+def no_cause_counts() -> dict[str, int]:
+    """Every cause with a count of zero."""
+    return dict.fromkeys(sorted(CAUSES), 0)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
@@ -162,6 +167,21 @@ class FileEventStore:
                 (project, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def cause_counts(self, project: str, window_s: int) -> dict[str, int]:
+        """How many failed events (ok=0) of one project in the last *window_s* seconds, by cause (every cause is present).
+        A row without a cause (an old one) counts as failed."""
+        since = _iso(_now() - timedelta(seconds=window_s))
+        counts = no_cause_counts()
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT COALESCE(cause, ?) AS c, COUNT(*) FROM file_events WHERE project=? AND ok=0 AND ts>=? GROUP BY c",
+                (CAUSE_FAILED, project, since),
+            ).fetchall()
+        for cause, n in rows:
+            if cause in counts:
+                counts[cause] += n
+        return counts
 
     def has_recent_gateway(self, project: str, path: str, window_s: int) -> bool:
         """True when the gateway itself touched *path*, a folder above it or something below it within the last

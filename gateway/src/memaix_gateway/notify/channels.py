@@ -12,6 +12,8 @@ from typing import Protocol
 
 logger = logging.getLogger(__name__)
 
+SMTP_TIMEOUT_S = 30
+
 
 def mask_channel(spec: dict) -> dict:
     """A channel spec safe to show: webhook URLs and tokens are masked (a
@@ -88,7 +90,7 @@ class EmailChannel:
         password = cfg_mod.secret(cfg.get("password_ref"))
         if password is None:
             raise ValueError(f"no password configured for mailbox (project {self._project!r})")
-        with smtplib.SMTP(host, port) as s:
+        with smtplib.SMTP(host, port, timeout=SMTP_TIMEOUT_S) as s:
             s.starttls(context=verified_context())
             s.login(cfg.get("user", ""), password)
             s.send_message(msg)

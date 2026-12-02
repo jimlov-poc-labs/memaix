@@ -751,6 +751,16 @@ def _file_store_sync_loop():
     return sync_loop(_server._nc_sync_projects, _server._nc_sync_tick)
 
 
+def _file_store_health_loop():
+    """Health probe and alarm for projects on the Nextcloud file store (PR 7). Always installed, but each round re-reads
+    the gate and the project markers: with the gate off (or not exactly true) or no active project it sends nothing
+    and creates no table. Projects go one after the other, once a minute."""
+    from .file_store_health import TICK_S
+    from .search.nc_sync import sync_loop
+
+    return sync_loop(_server._nc_sync_projects, _server._file_health_tick, interval_s=TICK_S)
+
+
 # (config-sektion, flagga, loop-fabrik) — ordningen avgör lindningsordningen.
 _BACKGROUND_LOOPS = (
     ("brief", "enabled", _brief_loop),
@@ -761,6 +771,7 @@ _BACKGROUND_LOOPS = (
     ("trash", "auto_purge_enabled", _trash_auto_purge_loop),  # per project: acl.yaml trash_auto_purge (off unless true)
     ("file_events", "purge_enabled", _file_events_purge_loop),  # only if the database exists
     ("file_store", "sync_enabled", _file_store_sync_loop),  # only projects with the gate exactly true and the project active
+    ("file_store", "health_enabled", _file_store_health_loop),  # likewise: probe and alarm
 )
 
 

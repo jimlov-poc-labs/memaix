@@ -68,6 +68,11 @@ _PROPS_BODY = (
     "<d:resourcetype/><d:getcontentlength/><d:getetag/><d:getlastmodified/><oc:fileid/></d:prop></d:propfind>"
 )
 
+_QUOTA_BODY = (
+    '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>'
+)
+_PROBE_TOKEN_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+
 # MKCOL on a folder another request is creating right now answers 423 Locked on
 # Nextcloud; retry briefly (the next MKCOL then reports 405 = exists).
 _MKCOL_ATTEMPTS = 5
@@ -94,6 +99,7 @@ class PreconditionFailed(Exception):
 # funnels its path through _safe_rel, which refuses it, so no tool (read, write,
 # search, share, move, delete, upload, report) can reach or write into it.
 TRASH_DIR = ".trash"
+PROBE_FILE = f"{TRASH_DIR}/_probe/health.txt"  # the only path the health probe ever writes
 
 # Hard caps: a runaway tree must fail closed, never be walked without limit.
 MAX_TREE_ENTRIES = 10_000
@@ -126,6 +132,11 @@ class AuthRefused(AdapterError):
     def __init__(self, message: str, status: int = 401) -> None:
         super().__init__(message)
         self.status = status
+
+
+class ServerError(AdapterError):
+    """The storage answered with a 5xx that is not a transport error (500, 501, ...): a fault of the storage, which
+    the write breaker counts. 423 and 413 are not this: they are about the request."""
 
 
 class TransportError(AdapterError):
@@ -361,6 +372,10 @@ def _clean_fileid(value: object) -> str | None:
     return value if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 20 else None
 
 
+def _clean_quota(value: object) -> int | None:
+    return int(value) if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 18 else None
+
+
 def _prop_text(response, name: str) -> str | None:
     el = next((e for e in response.iter() if e.tag.rsplit("}", 1)[-1] == name), None)
     return el.text.strip() if el is not None and el.text else None
@@ -413,9 +428,11 @@ class WebDavFilesAdapter:
         if code == 423:
             return AdapterError("the file is locked, try again")
         if code == 507:
-            return AdapterError("storage is full")
+            return AdapterError("storage is full")  # about this request (the quota is in the health report), not a fault
         if code in (408, 429, 502, 503, 504) or code >= 520:
             return TransportError(f"storage returned HTTP {code}")  # the outcome of a write may be uncertain
+        if code >= 500:
+            return ServerError(f"storage returned HTTP {code}")
         return AdapterError(f"storage returned HTTP {code}")
 
     def _expect(self, resp, ok: tuple[int, ...]) -> None:
@@ -577,6 +594,8 @@ class WebDavFilesAdapter:
     def _prepare_parents(self, rel: str, *, timeout=None) -> None:
         try:
             self._ensure_parents(rel, timeout=timeout)
+        except AuthRefused:
+            raise
         except Exception:  # noqa: BLE001 - requests errors embed the server URL
             raise AdapterError(_MSG_DEST_FOLDERS) from None
 
@@ -787,6 +806,33 @@ class WebDavFilesAdapter:
             children.append({"name": name, **row.info()})
         return own.info(), children
 
+    # -- health probe (PR 7): fixed path, fixed shape, no caller-supplied path ----------------------------------
+
+    def quota_info(self) -> dict:
+        """{"used", "available"} in bytes of the project's root (one Depth:0 PROPFIND); None for a value that is
+        missing, not a plain number or negative (Nextcloud answers a negative number for 'unknown/unlimited')."""
+        root = self._propfind_root("", "0", _QUOTA_BODY)
+        response = next((r for r in root if r.tag.endswith("response")), None)
+        if response is None:
+            raise AdapterError(_MSG_UNREADABLE_STORAGE)
+        return {"used": _clean_quota(_prop_text(response, "quota-used-bytes")), "available": _clean_quota(_prop_text(response, "quota-available-bytes"))}
+
+    def probe_put(self, token: str) -> None:
+        """Write *token* (32 lower-case hex characters, nothing else) to the one fixed probe file inside the
+        reserved .trash area, which is never listed, indexed or shown in a timeline. The same file is overwritten
+        every time: no delete (Nextcloud may keep a copy of each deleted file in its own recycle bin)."""
+        if not isinstance(token, str) or not _PROBE_TOKEN_RE.fullmatch(token):
+            raise ValueError("invalid probe token")
+        self._put(PROBE_FILE, token.encode("ascii"), PROBE_FILE, False)
+
+    def probe_get(self) -> str:
+        """What the probe file holds now (at most 64 bytes of ASCII); anything else is an error."""
+        data = self._get_bytes(PROBE_FILE, 64)
+        try:
+            return data.decode("ascii")
+        except UnicodeDecodeError:
+            raise AdapterError(_MSG_UNREADABLE_STORAGE) from None
+
     def _stat_rel(self, rel: str) -> dict | None:
         try:
             parsed = self._propfind(rel, "0")
@@ -864,6 +910,8 @@ class WebDavFilesAdapter:
         if not parents_ready:
             try:
                 self._ensure_parents(dst_rel)
+            except AuthRefused:
+                raise  # a refused login is a different answer from a folder that cannot be made
             except Exception:  # noqa: BLE001 - requests errors embed the server URL
                 raise AdapterError(_MSG_DEST_FOLDERS) from None
         headers = {"Destination": destination, "Overwrite": "F"}
@@ -876,6 +924,8 @@ class WebDavFilesAdapter:
         code = resp.status_code
         if code in (201, 204):
             return
+        if code == 401:
+            raise self._fail_status(401)  # AuthRefused: the same answer as for every other request
         if code == 404:
             raise NotFound(_MSG_NOT_FOUND)
         if code == 412:
@@ -890,7 +940,7 @@ class WebDavFilesAdapter:
             # A gateway, proxy or origin timeout can fire after the storage accepted the
             # MOVE and keeps working on it: that is an uncertain outcome, never a refusal.
             raise TransportError(f"storage returned HTTP {code}")
-        raise AdapterError(f"storage returned HTTP {code}")
+        raise self._fail_status(code)
 
     def move(self, from_path: str, to_path: str) -> None:
         """Rename/move a file or folder. Creates missing destination folders.
@@ -957,13 +1007,15 @@ class WebDavFilesAdapter:
             return True
         if code == 404:
             return False
+        if code == 401:
+            raise self._fail_status(401)  # a refused login: AuthRefused, like every other request
         if 300 <= code < 400:
             raise Redirected("cannot delete: the storage redirected the request")  # a redirect is an answer: nothing was deleted
         if code in (408, 502, 503, 504) or code >= 520:
             raise TransportError(f"storage returned HTTP {code}")  # may have been carried out: uncertain
         if code == 423:
             raise AdapterError("cannot delete: the entry is locked, try again")
-        raise AdapterError(f"storage returned HTTP {code}")
+        raise self._fail_status(code)
 
     def _ocs_request(self, method: str, url: str, **kwargs):
         headers = {"OCS-APIRequest": "true", "Accept": "application/json"}

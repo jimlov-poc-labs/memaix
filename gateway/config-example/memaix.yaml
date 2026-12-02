@@ -22,6 +22,16 @@ server:
 # booking:
 #   turnstile_secret_ref: "env:TURNSTILE_SECRET"
 
+# file_store: hälsoprov och larm för projekt på Nextcloud-fillagret (bara aktiverade
+# projekt; se docs/DESIGN-SINGLE-MASTER-FILE-STORE.md 6.4). Larmet går som mejl
+# från brevlådan för alert_project, på samma sätt som booking.watch_to. Utan båda
+# fälten skickas inget larm (bara en varning i loggen). Larmet innehåller bara
+# projektnamn, typ av problem och tid: aldrig adress, konto, sökväg eller innehåll.
+# file_store:
+#   alert_to: "drift@example.com"
+#   alert_project: "mitt-projekt"
+#   health_enabled: true   # false stänger av provet helt
+
 # nextcloud_provision: ett eget Nextcloud-konto per projekt (valfritt). Med
 # detta block skapar project_create även användaren `memaix-<projekt>` via
 # OCS-API:t och kopplar den som projektets `files:`-resurs (syns på /app/files).

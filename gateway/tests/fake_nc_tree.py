@@ -26,6 +26,9 @@ class FakeNcTree:
         self.get_raise_for: dict[str, BaseException] = {}  # per file: the connection fails while reading it
         self.hide_children_of: set[str] = set()  # these folders list as valid but empty (a storage that is not mounted)
         self.status_for_get: int | None = None  # GET only: PROPFIND still works
+        self.status_for_put: int | None = None  # PUT only: everything else still works
+        self.get_body_for: dict[str, bytes] = {}  # per file: a GET answers with this instead of what was stored
+        self.quota: tuple[str, str] | None = None  # (used, available) as the server writes them, for a quota PROPFIND
 
     # -- changing the tree (each change bumps the ETag of the node and every folder above it)
     def _bump(self, path: str) -> None:
@@ -89,9 +92,19 @@ class FakeNcTree:
         kind = "<d:resourcetype><d:collection/></d:resourcetype>" if node["dir"] else f"<d:resourcetype/><d:getcontentlength>{size}</d:getcontentlength>"
         return f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>{kind}{common}</d:prop></d:propstat></d:response>"
 
-    def _propfind(self, rel: str, depth: str) -> Resp:
+    def _quota(self, rel: str) -> Resp:
+        used, avail = self.quota or ("0", "-3")
+        props = f"<d:quota-used-bytes>{used}</d:quota-used-bytes><d:quota-available-bytes>{avail}</d:quota-available-bytes>"
+        href = BASE + quote(rel, safe="/")
+        entry = f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>{props}</d:prop></d:propstat></d:response>"
+        body = f'<?xml version="1.0"?><d:multistatus {NS}>{entry}</d:multistatus>'
+        return Resp(207, body)
+
+    def _propfind(self, rel: str, depth: str, body: str = "") -> Resp:
         if rel not in self.nodes:
             return Resp(404)
+        if "quota-used-bytes" in body:
+            return self._quota(rel)
         out = [self._entry(rel)]
         if depth == "1" and rel not in self.hide_children_of:
             pre = rel + "/" if rel else ""
@@ -109,7 +122,21 @@ class FakeNcTree:
         if rel is None:
             return Resp(404)
         if method == "PROPFIND":
-            return self._propfind(rel, kw.get("headers", {}).get("Depth", "0"))
+            return self._propfind(rel, kw.get("headers", {}).get("Depth", "0"), str(kw.get("data") or ""))
+        if method == "MKCOL":
+            if rel in self.nodes:
+                return Resp(405)
+            if rel.rpartition("/")[0] not in self.nodes:
+                return Resp(409)
+            self.mkdir(rel)
+            return Resp(201)
+        if method == "PUT":
+            if self.status_for_put is not None:
+                return Resp(self.status_for_put)
+            if rel.rpartition("/")[0] not in self.nodes:
+                return Resp(409)
+            self.put(rel, kw.get("data") or b"")
+            return Resp(201)
         if method == "GET":
             if rel in self.get_raise_for:
                 raise self.get_raise_for[rel]
@@ -120,5 +147,7 @@ class FakeNcTree:
             node = self.nodes.get(rel)
             if node is None or node["dir"] or rel in self.fail_get_for:
                 return Resp(404 if node is None else 500)
+            if rel in self.get_body_for:
+                return Resp(200, content=self.get_body_for[rel], headers={"Content-Length": str(len(self.get_body_for[rel]))})
             return Resp(200, content=node["data"], headers={"ETag": f'"e{node["etag"]}"', "Content-Length": str(len(node["data"]))})
         return Resp(405)
