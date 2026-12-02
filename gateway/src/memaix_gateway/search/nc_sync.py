@@ -643,13 +643,19 @@ class SyncManager:
         """Pause the project. Counted once per pause: refusals of a project that is already paused (three requests
         racing, a write and the probe seeing the same bad login) never count towards stopping all syncing."""
         with self._guard:
-            if project in self._paused_here or self._tree.state(project)["paused_reason"]:
+            if project in self._paused_here:
                 return
-            self._auth_failures += 1
+            counted = False
             try:
+                if self._tree.state(project)["paused_reason"]:
+                    return
+                self._auth_failures += 1
+                counted = True
                 self._tree.update_state(project, paused_reason=PAUSED_AUTH)
             except Exception:  # noqa: BLE001
-                self._paused_here.add(project)  # fail closed: the pause holds even if it cannot be written
+                if not counted:
+                    self._auth_failures += 1
+                self._paused_here.add(project)  # fail closed: the pause holds even if it cannot be read or written
         logger.error("nc sync: the file store refused the login; the project is paused until it is resumed by hand")
 
     def _on_failure(self, project: str, exc: Exception) -> None:

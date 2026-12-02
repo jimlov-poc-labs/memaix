@@ -3045,12 +3045,12 @@ def nc_share_link(project: str, path: str, expire_days: int = 7, password: str |
     backend = _get_nc_files(project, user)
     try:
         backend = _breaker_files(acl, project, backend, ("create_share_link",))
+        return _audited(
+            user, project, "nc_share_link", t_nc_files.nc_share_link, acl, user, project, path, expire_days, password,
+            _files=backend,
+        )
     except write_breaker.BreakerOpen:
         raise t_files_routed.write_paused_error() from None
-    return _audited(
-        user, project, "nc_share_link", t_nc_files.nc_share_link, acl, user, project, path, expire_days, password,
-        _files=backend,
-    )
 
 
 @mcp.tool()
@@ -3147,12 +3147,12 @@ def trash_purge(project: str, trash_id: str) -> dict:
 
 
 def _breaker_files(acl, project: str, files, methods: tuple[str, ...]):
-    """For a project on the Nextcloud file store: ask the write breaker first (BreakerOpen when it is closed to writes,
-    and no backend is handed out, so nothing is sent) and report the outcome of *methods* to it. Any other project gets
+    """For a project on the Nextcloud file store: peek at the write breaker (BreakerOpen when it is closed to writes, and
+    no backend is handed out, so nothing is sent); *methods* ask it again right before they run and report their outcome. Any other project gets
     its backend untouched."""
     if not _nc_sync_project_active(acl, project):
         return files
-    write_breaker.DEFAULT.check(project)
+    write_breaker.DEFAULT.peek(project)  # no backend while it is closed; the trial itself is claimed by the call
     return write_breaker.Guarded(files, project, methods)
 
 

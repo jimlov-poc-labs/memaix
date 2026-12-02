@@ -135,7 +135,7 @@ class AuthRefused(AdapterError):
 
 
 class ServerError(AdapterError):
-    """The storage answered with a 5xx that is not a transport error (500, 507, ...): a fault of the storage, which
+    """The storage answered with a 5xx that is not a transport error (500, 501, ...): a fault of the storage, which
     the write breaker counts. 423 and 413 are not this: they are about the request."""
 
 
@@ -428,7 +428,7 @@ class WebDavFilesAdapter:
         if code == 423:
             return AdapterError("the file is locked, try again")
         if code == 507:
-            return ServerError("storage is full")
+            return AdapterError("storage is full")  # about this request (the quota is in the health report), not a fault
         if code in (408, 429, 502, 503, 504) or code >= 520:
             return TransportError(f"storage returned HTTP {code}")  # the outcome of a write may be uncertain
         if code >= 500:

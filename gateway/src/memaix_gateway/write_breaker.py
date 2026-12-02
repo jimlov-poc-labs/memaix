@@ -87,6 +87,15 @@ class WriteBreaker:
         if paused:
             raise BreakerOpen
 
+    def peek(self, project: str) -> None:
+        """Like check(), but never claims the trial: BreakerOpen while the sync is paused for a refused login or the
+        breaker is still open. For code that decides whether to build a backend; the call itself must still check()."""
+        self._refuse_while_auth_paused(project)
+        with self._lock:
+            until = self._open_until.get(project)
+            if until is not None and self._clock() < until:
+                raise BreakerOpen
+
     def check(self, project: str) -> None:
         """Raise BreakerOpen while the project is paused. When the open time is over exactly one caller gets
         through (the trial); the others wait for its result. While the sync is paused for a refused login there is
@@ -219,8 +228,9 @@ class Tap:
 
 
 class Guarded:
-    """A files backend whose listed methods report their outcome to the breaker (purge_trash, create_share_link). The
-    caller has already asked the breaker (check) before building it, so nothing is sent while it is closed to writes."""
+    """A files backend whose listed methods ask the breaker immediately before they run (check: BreakerOpen, nothing
+    is sent) and report their outcome to it. Asking right before the call, not when the backend is built, means a
+    caller that is stopped earlier (not an owner, a bad argument, a record that is not there) never claims the trial."""
 
     def __init__(self, files: object, project: str, methods: tuple[str, ...]) -> None:
         self._files = files
@@ -234,6 +244,7 @@ class Guarded:
         project = self._project
 
         def call(*args, **kwargs):
+            DEFAULT.check(project)
             try:
                 result = attr(*args, **kwargs)
             except Exception as exc:

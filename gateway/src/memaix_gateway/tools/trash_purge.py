@@ -36,6 +36,7 @@ from typing import Callable
 from ..acl import AccessDenied, Acl
 from ..connectors.adapters.files_webdav import AuthRefused, Redirected, TransportError, Unreachable
 from ..trash_store import PURGE_MIN_DAYS, STATUS_PURGE_INCOMPLETE, STATUS_PURGING, TrashStore
+from ..write_breaker import BreakerOpen
 from . import nc_trash as nt
 from . import vault_purge
 
@@ -235,6 +236,8 @@ def _nc_backend(nc_files: Callable[[], object]):
     """The Nextcloud backend, or PurgeFailed (nothing was sent)."""
     try:
         files = nc_files()
+    except BreakerOpen:  # the write breaker is closed: the storage counts as down (retried at once when it closes)
+        raise PurgeFailed(_MSG_UNREACHABLE, False, unreachable=True) from None
     # No backend (not linked, no credentials): the error text may name accounts, so it is not passed on.
     except Exception:  # noqa: BLE001
         logger.warning("trash purge: the Nextcloud backend could not be built")
@@ -263,6 +266,8 @@ def _nc_purge(rec: dict, unique: str, previous: str, nc_files: Callable[[], obje
         return bool(files.purge_trash(f".trash/{unique}"))
     except Unreachable:
         logger.warning("trash purge: the Nextcloud storage is unreachable")
+        raise PurgeFailed(_MSG_UNREACHABLE, False, unreachable=True) from None
+    except BreakerOpen:
         raise PurgeFailed(_MSG_UNREACHABLE, False, unreachable=True) from None
     except AuthRefused:
         logger.warning("trash purge: the Nextcloud storage refused the login")

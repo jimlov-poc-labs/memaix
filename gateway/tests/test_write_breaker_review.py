@@ -100,13 +100,13 @@ def test_a_failed_trial_still_opens_it_again():
 # ------------------------------------------------------------------ 2. 5xx are storage errors
 
 
-@pytest.mark.parametrize("code", [500, 501, 507, 599])
+@pytest.mark.parametrize("code", [500, 501, 502, 503, 504, 599])
 def test_a_5xx_is_a_storage_error(code):
     exc = WebDavFilesAdapter._fail_status(code)
     assert write_breaker.classify(exc) == write_breaker.FAILURE
 
 
-@pytest.mark.parametrize("code", [409, 412, 413, 423])
+@pytest.mark.parametrize("code", [409, 412, 413, 423, 507])
 def test_these_answers_are_not_storage_errors(code):
     assert write_breaker.classify(WebDavFilesAdapter._fail_status(code)) == write_breaker.NEUTRAL
 
@@ -355,3 +355,132 @@ def test_the_probe_file_is_never_indexed_or_in_the_tree(hub):
     paths = server._get_nc_sync().tree.file_paths("proj")
     assert not [p for p in paths if "trash" in p or "probe" in p]
     assert hub.nc.nodes[PROBE]["data"]
+
+
+# ------------------------------------------------------------------ review round 2
+
+
+def _trial_ready(project="proj"):
+    """Open the process-wide breaker and let its open time pass: the next check() would claim the trial."""
+    for _ in range(write_breaker.THRESHOLD):
+        write_breaker.DEFAULT.note_failure(project, dav.ServerError("storage returned HTTP 500"))
+    real = write_breaker.DEFAULT._clock
+    write_breaker.DEFAULT._clock = lambda: real() + write_breaker.OPEN_S + 1
+    return real
+
+
+def test_a_non_owner_cannot_burn_the_trial_through_nc_share_link(live, monkeypatch):
+    import os
+
+    real = _trial_ready()
+    try:
+        monkeypatch.setitem(os.environ, "MEMAIX_USER", "carl")  # a collaborator, not an owner
+        for _ in range(5):
+            server._rate_limiter._windows.clear()
+            with pytest.raises(Exception):
+                server.nc_share_link("proj", "docs/a.md")
+        write_breaker.DEFAULT.check("proj")  # the trial was never claimed: someone else can still take it
+    finally:
+        write_breaker.DEFAULT._clock = real
+
+
+def test_a_bad_expire_days_cannot_burn_the_trial(live):
+    real = _trial_ready()
+    try:
+        for _ in range(5):
+            server._rate_limiter._windows.clear()
+            with pytest.raises(ValueError, match="expire_days"):
+                server.nc_share_link("proj", "docs/a.md", expire_days=0)
+        write_breaker.DEFAULT.check("proj")
+    finally:
+        write_breaker.DEFAULT._clock = real
+
+
+def test_a_share_that_is_sent_settles_the_trial(live):
+    real = _trial_ready()
+    try:
+        server.nc_share_link("proj", "docs/a.md")
+        write_breaker.DEFAULT.check("proj")
+        write_breaker.DEFAULT.check("proj")  # closed for everybody
+    finally:
+        write_breaker.DEFAULT._clock = real
+
+
+def test_a_purge_that_never_reaches_the_delete_does_not_hold_the_trial(live):
+    real = _trial_ready()
+    try:
+        _vault_root, nc_files = server._purge_backends(live.acl, "proj", "alice")
+        nc_files()  # built, never used
+        write_breaker.DEFAULT.check("proj")
+    finally:
+        write_breaker.DEFAULT._clock = real
+
+
+def test_a_refused_check_in_a_guarded_call_raises_before_the_method():
+    calls = []
+
+    class Files:
+        def purge_trash(self, _p):
+            calls.append(1)
+
+    write_breaker.DEFAULT.record_failure("proj", auth=True)
+    with pytest.raises(BreakerOpen):
+        write_breaker.Guarded(Files(), "proj", ("purge_trash",)).purge_trash("x")
+    assert calls == []
+
+
+# a 507 is about the request (the quota is in the health report): it never opens the breaker
+
+
+def test_a_full_quota_never_opens_the_breaker(on):
+    on.backend.write_error = dav.AdapterError("storage is full")
+    for _ in range(write_breaker.THRESHOLD + 3):
+        with pytest.raises(ValueError):
+            server.files_write("proj", "docs/a.md", "x")
+    write_breaker.DEFAULT.check("proj")
+
+
+# the refusal pause is fail closed when its own state cannot be read
+
+
+def test_a_refusal_with_an_unreadable_state_still_pauses_and_does_not_raise(rig, monkeypatch):
+    def broken(_project):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(rig.manager.tree, "state", broken)
+    rig.manager.report_refusal("proj")
+    assert rig.manager.paused_reason("proj") == nc_sync.PAUSED_AUTH
+
+
+def test_a_pause_that_cannot_be_saved_does_not_raise_either(rig, monkeypatch):
+    def broken(*_a, **_k):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(rig.manager.tree, "update_state", broken)
+    rig.manager.report_refusal("proj")
+    assert rig.manager.paused_reason("proj") == nc_sync.PAUSED_AUTH
+
+
+# auto-purge: a closed breaker is 'storage down', not a failure with a six hour back-off
+
+
+def test_a_closed_breaker_is_unreachable_for_the_auto_purge():
+    from memaix_gateway.tools import trash_purge as tp
+
+    def closed():
+        raise BreakerOpen
+
+    with pytest.raises(tp.PurgeFailed) as ei:
+        tp._nc_backend(closed)
+    assert ei.value.unreachable is True
+
+    class Files:
+        def purge_trash(self, _p):
+            raise BreakerOpen
+
+        def stat_trash(self, _p):
+            raise AssertionError("no second request")
+
+    with pytest.raises(tp.PurgeFailed) as ei2:
+        tp._nc_purge({"kind": "folder"}, "20260101T000000Z-" + "a" * 16, "claimed", lambda: Files())
+    assert ei2.value.unreachable is True
