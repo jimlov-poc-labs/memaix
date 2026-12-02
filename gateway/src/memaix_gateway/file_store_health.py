@@ -275,13 +275,13 @@ class HealthMonitor:
             self._store.save(project, down_since=None, kind=None, alerted_at=None, last_ok=now)
             self._last_attempt.pop(project, None)
             if was_announced:
-                self._announce(project, f"File store recovered: {project}", f"Project: {project}\nThe file store answers again.")
+                self._announce(f"File store recovered: {project}", f"Project: {project}\nThe file store answers again.")
             return
         down_since = row.down_since or now
         self._store.save(project, down_since=down_since, kind=kind)
         if self._alert_due(kind, down_since, row.alerted_at, now) and self._may_try(project, now):
             subject, body = _message(project, kind, down_since)
-            if self._announce(project, subject, body):
+            if self._announce(subject, body):
                 self._store.save(project, alerted_at=now)
 
     @staticmethod
@@ -298,7 +298,7 @@ class HealthMonitor:
         self._last_attempt[project] = now
         return True
 
-    def _announce(self, project: str, subject: str, body: str) -> bool:
+    def _announce(self, subject: str, body: str) -> bool:
         """Send one message; True only when a channel took it. No channel is a warning, a failing one too: the
         class of the error is logged, never its text (it can carry an address)."""
         if self._send is None:

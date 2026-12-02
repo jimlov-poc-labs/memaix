@@ -924,23 +924,26 @@ class WebDavFilesAdapter:
         code = resp.status_code
         if code in (201, 204):
             return
+        raise self._move_failure(code)
+
+    def _move_failure(self, code: int) -> Exception:
+        """The fixed-text error for a MOVE answer that is not a success."""
         if code == 401:
-            raise self._fail_status(401)  # AuthRefused: the same answer as for every other request
-        if code == 404:
-            raise NotFound(_MSG_NOT_FOUND)
-        if code == 412:
-            raise TargetExists("destination already exists")
-        if code == 409:
-            raise AdapterError("cannot move: a destination folder is missing or a file is in the way")
-        if code == 423:
-            raise AdapterError("cannot move: source or destination is locked, try again")
-        if code == 403:
-            raise AdapterError("move refused by storage")
+            return self._fail_status(401)  # AuthRefused: the same answer as for every other request
+        fixed = {
+            404: NotFound(_MSG_NOT_FOUND),
+            412: TargetExists("destination already exists"),
+            409: AdapterError("cannot move: a destination folder is missing or a file is in the way"),
+            423: AdapterError("cannot move: source or destination is locked, try again"),
+            403: AdapterError("move refused by storage"),
+        }
+        if code in fixed:
+            return fixed[code]
         if code in (408, 502, 503, 504) or code >= 520:
             # A gateway, proxy or origin timeout can fire after the storage accepted the
             # MOVE and keeps working on it: that is an uncertain outcome, never a refusal.
-            raise TransportError(f"storage returned HTTP {code}")
-        raise self._fail_status(code)
+            return TransportError(f"storage returned HTTP {code}")
+        return self._fail_status(code)
 
     def move(self, from_path: str, to_path: str) -> None:
         """Rename/move a file or folder. Creates missing destination folders.
