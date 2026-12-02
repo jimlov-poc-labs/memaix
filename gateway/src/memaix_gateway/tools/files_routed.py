@@ -250,31 +250,29 @@ def _move(
 
 def move_file(
     acl, user: str, project: str, from_path: str, to_path: str, overwrite: bool = False, protected: bool = False,
-    *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, _trash=None, _client_id: str = "", **_ignored,
+    *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, **ctx,
 ) -> dict:
-    """files_move on a project in nextcloud mode."""
+    """files_move on a project in nextcloud mode. `ctx` carries the optional _trash/_client_id of the caller."""
     return _move(
         acl, user, project, from_path, to_path, overwrite, False, protected,
-        files=files, cfg=cfg, limiter=limiter, trash=_trash, client_id=_client_id,
+        files=files, cfg=cfg, limiter=limiter, trash=ctx.get("_trash"), client_id=ctx.get("_client_id", ""),
     )
 
 
 def nc_move_file(
     acl, user: str, project: str, from_path: str, to_path: str, overwrite: bool = False, check_references: bool = False,
-    protected: bool = False, *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, _trash=None,
-    _client_id: str = "", **_ignored,
+    protected: bool = False, *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, **ctx,
 ) -> dict:
     """nc_files_move on a project in nextcloud mode."""
     return _move(
         acl, user, project, from_path, to_path, overwrite, check_references, protected,
-        files=files, cfg=cfg, limiter=limiter, trash=_trash, client_id=_client_id,
+        files=files, cfg=cfg, limiter=limiter, trash=ctx.get("_trash"), client_id=ctx.get("_client_id", ""),
     )
 
 
 def delete_file(
     acl, user: str, project: str, path: str, reason: str, recursive: bool = False, expected_count: int | None = None,
-    protected: bool = False, *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, _trash=None,
-    _client_id: str = "", **_ignored,
+    protected: bool = False, *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, **ctx,
 ) -> dict:
     """files_delete and nc_files_delete on a project in nextcloud mode: the object goes to the project's .trash."""
     try:
@@ -282,7 +280,7 @@ def delete_file(
         _nc_only(store, limiter, user, project)
         return store.trash(
             path, reason, recursive=recursive, expected_count=expected_count, protected=protected,
-            trash=_trash, client_id=_client_id,
+            trash=ctx.get("_trash"), client_id=ctx.get("_client_id", ""),
         )
     except (FileStoreError, VaultPathError) as exc:
         raise _as_tool_error(exc, path) from None
