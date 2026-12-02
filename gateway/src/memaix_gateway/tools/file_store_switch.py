@@ -20,6 +20,7 @@ Errors are fixed text (`MESSAGES`): never a path, a URL, an account or a server 
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -50,10 +51,13 @@ ACTION_TTL_HOURS = 24
 COMPARE_MAX_AGE = timedelta(minutes=30)  # a comparison older than this is not "fresh"
 COMPARE_COOLDOWN_S = 30  # between two comparisons of one project (each one reads every file)
 RESUME_COOLDOWN_S = 3600  # after a refused login: Nextcloud's brute-force guard counts every wrong one
+RESUME_GLOBAL_COOLDOWN_S = 60  # ... and no resume of ANY project for a minute after a refused one (in memory)
+GONE_SHOWN = 20  # deleted-in-Nextcloud files named in a rollback preview
 MAX_INLINE_FILES = 300  # files read in one request; a bigger project is compared by the operator script
 _CREATED_SKEW = timedelta(seconds=5)
 _PENDING = "pending"
 _SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_UNSAFE = re.compile("[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")  # control and bidi characters: shown as <U+XXXX>
 
 # -- fixed refusals --------------------------------------------------------------------------------------------------
 INVALID_CONFIG, GATE_OFF, NOT_READY, ALREADY_ACTIVE, NOT_ACTIVE, NOT_FROZEN = (
@@ -279,6 +283,7 @@ def _status(acl: Acl, project: str, deps: Deps) -> dict:
 def _set_freeze(acl: Acl, project: str, deps: Deps, frozen: bool) -> dict:
     st = _standing(acl, project)
     if frozen:
+        _require_gate(deps)  # a freeze with the gate off would change nothing: refuse instead of saying "frozen"
         _require_ready(st)
     if st.frozen == frozen:
         return {"project": project, "action": FREEZE if frozen else UNFREEZE, "frozen": frozen}
@@ -344,8 +349,8 @@ def _resume_sync(acl: Acl, project: str, deps: Deps) -> dict:
         raise SwitchRefused(NOT_ACTIVE)
     if deps.sync.stopped():
         raise SwitchRefused(SYNC_STOPPED)
-    key = (RESUME_SYNC, project)
-    if deps.limits.blocked(key):
+    key, everywhere = (RESUME_SYNC, project), (RESUME_SYNC, "*")
+    if deps.limits.blocked(key) or deps.limits.blocked(everywhere):
         raise SwitchRefused(COOLDOWN)
     out = {"project": project, "action": RESUME_SYNC, "resumed": False}
     if not deps.sync.paused_reason(project):
@@ -354,6 +359,7 @@ def _resume_sync(acl: Acl, project: str, deps: Deps) -> dict:
     if outcome != "ok":
         if outcome == "login_refused":
             deps.limits.block(key, RESUME_COOLDOWN_S)
+            deps.limits.block(everywhere, RESUME_GLOBAL_COOLDOWN_S)
         return {**out, "reason": outcome}
     try:
         deps.sync.resume(project)
@@ -390,7 +396,31 @@ def _early_checks(acl: Acl, project: str, action: str, deps: Deps) -> Standing:
     return st
 
 
-def _preview(action: str, project: str, rec: dict, now: datetime) -> str:
+def _shown(name: str) -> str:
+    return _UNSAFE.sub(lambda m: f"<U+{ord(m.group()):04X}>", name)
+
+
+def _gone_digest(gone: list[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(gone)).encode("utf-8")).hexdigest()
+
+
+def _rollback_text(project: str, gone: list[str]) -> str:
+    text = (
+        f"Återställ {project} till valvet (rollback)\n"
+        "Har något skrivits i Nextcloud efter aktiveringen måste omvänd migrering köras först, annars nekas åtgärden.\n"
+        "Valvkopiorna raderas aldrig."
+    )
+    if not gone:
+        return text
+    names = "\n".join(f"  {_shown(n)}" for n in gone[:GONE_SHOWN])
+    more = f"\n  ... och {len(gone) - GONE_SHOWN} till" if len(gone) > GONE_SHOWN else ""
+    return (
+        f"{text}\nRaderade i Nextcloud sedan aktiveringen men kvar i valvet ({len(gone)} filer): de återuppstår som de var vid "
+        f"aktiveringen. Godkänn bara om det är avsett.\n{names}{more}"
+    )
+
+
+def _preview(action: str, project: str, rec: dict, now: datetime, gone: list[str]) -> str:
     if action == ACTIVATE:
         cmp = _compare_view(rec, now) or {}
         return (
@@ -398,16 +428,23 @@ def _preview(action: str, project: str, rec: dict, now: datetime) -> str:
             f"Filer: {cmp.get('vault_files')}, byte: {cmp.get('bytes')}, jämförelse grön: {cmp.get('green')} ({cmp.get('at')})\n"
             "Valvkopiorna ligger kvar. Återgång: rollback."
         )
-    return (
-        f"Återställ {project} till valvet (rollback)\n"
-        "Har något skrivits i Nextcloud efter aktiveringen måste omvänd migrering köras först, annars nekas åtgärden.\n"
-        "Valvkopiorna raderas aldrig."
-    )
+    return _rollback_text(project, gone)
 
 
-def _existing(outbox: _Outbox, project: str, action: str, now: datetime) -> dict | None:
+def _binding(action: str, rec: dict, gone: list[str]) -> dict:
+    """What the approval is bound to: the comparison (activate) or the exact set of files that come back (rollback).
+    The executor requires the same facts at approval time, else the request is stale."""
+    if action == ACTIVATE:
+        cmp = rec.get("compare") or {}
+        return {"vault_digest": cmp.get("vault_digest"), "root_etag": cmp.get("root_etag")}
+    return {"gone_digest": _gone_digest(gone)}
+
+
+def _existing(outbox: _Outbox, project: str, action: str, now: datetime, bound: dict) -> dict | None:
+    """A waiting request for the same action AND the same facts: one bound to an older comparison is never reused."""
     for row in outbox.list([project], _PENDING):
-        if row["tool"] != TOOL or (row.get("args") or {}).get("action") != action:
+        args = row.get("args") or {}
+        if row["tool"] != TOOL or args.get("action") != action or any(args.get(k) != v for k, v in bound.items()):
             continue
         expires = _parse_time(row.get("expires_at"))
         if expires is not None and expires > now:
@@ -418,9 +455,14 @@ def _existing(outbox: _Outbox, project: str, action: str, now: datetime) -> dict
 def _queue(acl: Acl, user: str, project: str, action: str, deps: Deps) -> dict:
     _early_checks(acl, project, action, deps)
     now = deps.clock()
-    text = _preview(action, project, deps.state.get(project), now)
-    found = _existing(deps.outbox, project, action, now)
-    action_id = found["id"] if found else deps.outbox.enqueue(user, project, TOOL, {"action": action}, text, ttl_h=ACTION_TTL_HOURS)
+    rec = deps.state.get(project)
+    gone = _gone_files(acl, project, deps) if action == ROLLBACK else []
+    bound = _binding(action, rec, gone)
+    text = _preview(action, project, rec, now, gone)
+    found = _existing(deps.outbox, project, action, now, bound)
+    action_id = found["id"] if found else deps.outbox.enqueue(
+        user, project, TOOL, {"action": action, **bound}, text, ttl_h=ACTION_TTL_HOURS,
+    )
     return {
         "pending": True, "action_id": action_id, "action": action, "preview": text,
         "note": "Väntar på godkännande i webbgränssnittets utkorg",
@@ -450,9 +492,21 @@ def _check_approver(acl: Acl, fresh: Acl, project: str, approved_by: object) -> 
     return approved_by
 
 
+def _require_bound(rec: dict, bound: dict) -> None:
+    """The request was made for one comparison; it only runs while that is still the one on record (a newer comparison,
+    or a request without the binding, is stale: ask again)."""
+    cmp = rec.get("compare")
+    if not isinstance(cmp, dict):
+        raise SwitchRefused(NO_COMPARE)
+    for key, value in bound.items():
+        if not isinstance(value, str) or not value or cmp.get(key) != value:
+            raise SwitchRefused(EXPIRED)
+
+
 def execute(
     acl: Acl, user: str, project: str, action: object, *, deps: Deps, approved_by: object, expires_at: object,
-    created_at: object = None, _confirmed: bool = False,
+    created_at: object = None, _confirmed: bool = False, vault_digest: object = None, root_etag: object = None,
+    gone_digest: object = None,
 ) -> dict:
     """What an APPROVED outbox action runs (outbox/execute.py). Refuses unless the outbox says it is confirmed, the
     request is alive and the approver is an owner now. Only activate and rollback are ever run from here."""
@@ -465,7 +519,10 @@ def execute(
         raise SwitchRefused(EXPIRED)
     fresh = deps.acl_now()
     approver = _check_approver(acl, fresh, project, approved_by)
-    done = _activate(fresh, project, deps, now, approver) if action == ACTIVATE else _rollback(fresh, project, deps)
+    if action == ACTIVATE:
+        done = _activate(fresh, project, deps, now, approver, {"vault_digest": vault_digest, "root_etag": root_etag})
+    else:
+        done = _rollback(fresh, project, deps, gone_digest)
     return {**done, "project": project, "action": action, "requested_by": user, "approved_by": approver}
 
 
@@ -533,7 +590,7 @@ def _require_health(files, deps: Deps) -> None:
         raise SwitchRefused(HEALTH_FAILED)
 
 
-def _check_activation(acl: Acl, project: str, deps: Deps, now: datetime, vault: Path) -> None:
+def _check_activation(acl: Acl, project: str, deps: Deps, now: datetime, vault: Path, bound: dict) -> None:
     _require_gate(deps)
     st = _standing(acl, project)
     _require_ready(st)
@@ -544,7 +601,9 @@ def _check_activation(acl: Acl, project: str, deps: Deps, now: datetime, vault: 
     if deps.sync.paused_reason(project):  # also true when all syncing is stopped: nothing is sent
         raise SwitchRefused(SYNC_PAUSED)
     rec = deps.state.get(project)
-    _require_vault_unchanged(vault, _fresh_green(rec, now))
+    digest = _fresh_green(rec, now)
+    _require_bound(rec, bound)  # the comparison approved is the one on record
+    _require_vault_unchanged(vault, digest)
     _require_backup(vault)
     files = _files(deps, project)
     _require_nextcloud_unchanged(files, rec, deps)
@@ -591,10 +650,10 @@ def _switch_index(project: str, deps: Deps) -> str:
     return "queued"
 
 
-def _activate(acl: Acl, project: str, deps: Deps, now: datetime, approver: str) -> dict:
+def _activate(acl: Acl, project: str, deps: Deps, now: datetime, approver: str, bound: dict) -> dict:
     vault = _vault_root(acl, project)
     with vault_fs.vault_lock(vault):  # the same lock (and key) as every VaultStore write
-        _check_activation(acl, project, deps, now, vault)
+        _check_activation(acl, project, deps, now, vault, bound)
         _flip(project, deps, activating=True)
         deps.reload()  # inside the lock: a waiting vault write must see the new mode
     deps.state.save_activation(project, approver, now)
@@ -608,17 +667,17 @@ def _activate(acl: Acl, project: str, deps: Deps, now: datetime, approver: str) 
 # -- rollback --------------------------------------------------------------------------------------------------------
 
 
-def _require_nothing_newer_in_nextcloud(vault: Path, project: str, deps: Deps) -> None:
+def _require_nothing_newer_in_nextcloud(vault: Path, project: str, deps: Deps, *, hold_lock: bool) -> list[str]:
     """A dry-run reverse migration: every Nextcloud file must already be what the vault has (or be vault state that is
-    never copied), and the vault must lack nothing Nextcloud has deleted. Otherwise the vault would not be the master
-    again without losing something: run the reverse migration first."""
+    never copied). A file deleted in Nextcloud is fine while its vault copy is still the manifest's (it comes back as it
+    was; the list is returned so the owner can accept it knowingly). Anything else: run the reverse migration first."""
     if deps.sync.paused_reason(project):
         raise SwitchRefused(SYNC_PAUSED)
     files = _files(deps, project)
     try:
         out = fm.reverse(
             vault, files, deps.state.manifest(project), apply=False, pace=deps.sync.throttle, max_files=MAX_INLINE_FILES,
-            hold_lock=False,
+            hold_lock=hold_lock,
         )
     except fm.TooManyFiles:
         raise SwitchRefused(TOO_MANY_FILES) from None
@@ -627,11 +686,17 @@ def _require_nothing_newer_in_nextcloud(vault: Path, project: str, deps: Deps) -
     rows = out["files"]
     if any(r["status"] == fm.S_ERROR for r in rows):
         raise SwitchRefused(NEXTCLOUD_UNREADABLE)
-    if out["gone_in_nc"] or any(r["status"] not in fm.CLEAN_STATUSES for r in rows):
+    if out["gone_changed"] or any(r["status"] not in fm.CLEAN_STATUSES for r in rows):
         raise SwitchRefused(REVERSE_NEEDED)
+    return list(out["gone_in_nc"])
 
 
-def _rollback(acl: Acl, project: str, deps: Deps) -> dict:
+def _gone_files(acl: Acl, project: str, deps: Deps) -> list[str]:
+    """The files a rollback would bring back (deleted in Nextcloud, vault copy intact), for the preview and the binding."""
+    return _require_nothing_newer_in_nextcloud(_vault_root(acl, project), project, deps, hold_lock=True)
+
+
+def _rollback(acl: Acl, project: str, deps: Deps, gone_digest: object) -> dict:
     vault = _vault_root(acl, project)
     with vault_fs.vault_lock(vault):
         st = _standing(acl, project)
@@ -640,10 +705,12 @@ def _rollback(acl: Acl, project: str, deps: Deps) -> dict:
             raise SwitchRefused(NOT_ACTIVE)
         if not st.frozen:
             raise SwitchRefused(NOT_FROZEN)
-        _require_nothing_newer_in_nextcloud(vault, project, deps)
+        gone = _require_nothing_newer_in_nextcloud(vault, project, deps, hold_lock=False)
+        if gone_digest != _gone_digest(gone):  # not the set of files the owner was shown
+            raise SwitchRefused(EXPIRED)
         _flip(project, deps, activating=False)
         deps.reload()
     return {
-        "active": False,
+        "active": False, "restored_from_vault": len(gone),
         "next": "Run search_reindex(project) as the owner so the search index follows the vault again; the vault copies were never touched.",
     }

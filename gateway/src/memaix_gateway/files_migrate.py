@@ -338,6 +338,12 @@ def _compare_all(nc: _Paced, shas: dict[str, str]) -> _Compared:
     return _Compared(matching, missing, differing, errors)
 
 
+def _etag_errors(before: str | None, after: str | None) -> list[dict]:
+    if before is None or after is None:
+        return [{_KIND: "root_etag_unreadable", _PATH: ""}]
+    return [] if before == after else [{_KIND: "nextcloud_changed", _PATH: ""}]
+
+
 def _limit_errors(files: int, size: int, max_files: int, max_bytes: int) -> list[dict]:
     out: list[dict] = []
     if files > max_files:
@@ -362,6 +368,7 @@ def compare(
     errors = [{_KIND: "vault_unreadable", _PATH: p} for p in manifest.errors]
     errors += _limit_errors(len(manifest.shas), sum(manifest.sizes.values()), max_files, max_bytes)
     plan = sorted([*manifest.shas, *manifest.too_large])
+    etag = _root_etag(nc)  # before the files are read, and once more after: a change in between makes it red
     nc_paths: list[str] | None = None
     nc_files: list[str] = []
     try:
@@ -374,9 +381,7 @@ def compare(
     if not errors:  # a comparison over the caps would read every file for nothing
         result = _compare_all(nc, manifest.shas)
         errors += result.errors
-    etag = _root_etag(nc)
-    if etag is None:
-        errors.append({_KIND: "root_etag_unreadable", _PATH: ""})
+    errors += _etag_errors(etag, _root_etag(nc))
     collisions = collision_audit(plan, nc_paths)
     extra = sorted(p for p in nc_files if p not in manifest.shas and file_store.nextcloud_owns(p) and p not in manifest.too_large)
     green = not (errors or collisions or result.missing or result.differing or manifest.too_large)
@@ -452,6 +457,21 @@ class TooManyFiles(ValueError):
     """The Nextcloud tree holds more files than the caller allows to be read in one run (nothing was read)."""
 
 
+def _gone_changed(vault: Path, shas: dict[str, str], gone: list[str], hold_lock: bool) -> list[str]:
+    """Of the files Nextcloud no longer has: those whose vault copy is missing or is no longer the manifest's. The
+    others will simply be there again after a rollback (their vault copy was never touched)."""
+    changed = []
+    with vault_fs.vault_lock(vault) if hold_lock else contextlib.nullcontext():
+        for rel in gone:
+            try:
+                same = _vault_sha(vault, rel) == shas[rel]
+            except ValueError:
+                same = False
+            if not same:
+                changed.append(rel)
+    return changed
+
+
 def reverse(
     vault: Path, backend, manifest: object, *, apply: bool = False, pace: Pace | None = None, max_files: int | None = None,
     hold_lock: bool = True,
@@ -473,6 +493,8 @@ def reverse(
     with vault_fs.vault_lock(vault) if hold_lock else contextlib.nullcontext():
         rows = [_reverse_one(vault, nc, rel, shas, apply) for rel in remote]
     clean = apply and all(r[_STATUS] in CLEAN_STATUSES for r in rows)
+    gone = sorted(set(shas) - set(remote))
     return {
-        "apply": apply, "files": rows, "counts": _count(rows), "gone_in_nc": sorted(set(shas) - set(remote)), "clean": clean,
+        "apply": apply, "files": rows, "counts": _count(rows), "gone_in_nc": gone, "clean": clean,
+        "gone_changed": _gone_changed(vault, shas, gone, hold_lock),
     }

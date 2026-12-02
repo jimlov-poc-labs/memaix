@@ -530,6 +530,14 @@ och `single_file_store: true`, en ägare som kan godkänna i webben, ett färskt
    `... <projekt> --reverse` (torrkörning: vad som skulle skrivas tillbaka), sedan `--reverse --apply` (kräver fryst projekt;
    skriver bara om valvets sha256 fortfarande är manifestets, annars `conflict`, och raderar aldrig en valvkopia), sedan `rollback`.
    Efter rollback: `search_reindex(project)` så att indexet följer valvet igen.
+    *Filer som raderats i Nextcloud efter aktiveringen* hindrar inte en rollback så länge valvkopian fortfarande har manifestets
+    sha256: förhandsvisningen räknar upp dem (antal och de 20 första) och de återuppstår som de var vid aktiveringen. Godkänn bara
+    om det är avsett. Godkännandet är bundet till exakt den mängden; ändras den efter köandet nekas det (`expired`, be om på nytt).
+    **Nödrutin (break-glass)** när rollback är nekad och inte kan göras ordentligt (Nextcloud nere, synken pausad, över 300 filer,
+    manifest saknas): operatören tar bort `file_store_active` och `file_store_freeze` för projektet i `acl.yaml` med `AclWriter`
+    (eller återställer `acl.yaml.bak1`), startar om gatewayen, och kör sedan `search_reindex(project)`. Valvkopiorna är orörda, men
+    allt som skrivits i Nextcloud sedan aktiveringen syns inte i valvet förrän `--reverse` körts; notera vad som saknas. Gör detta
+    bara efter att ha sett att inget annat går, och skriv upp varför.
 10. **Städning.** Valvkopiorna ligger kvar; deras borttagning är ett separat mänskligt beslut efter en karenstid (steg 8 i 9.2).
 
 Stannar något: gör inget mer; `unfreeze` återställer skrivning utan att aktivera. Felar samma kommando tre gånger i rad: stanna.
@@ -652,7 +660,17 @@ och `If-Match` ger 412; avbruten PUT lämnar ingen halv fil; MOVE `Overwrite: T`
 - *Skript:* `gateway/scripts/migrate_vault_files_to_nextcloud.py` har `--compare` och `--reverse` (båda torrkörning om inte `--apply`); `--reverse --apply` kräver ett fryst projekt. Skriptet rör aldrig ett projekt som redan är aktiverat (utom `--reverse`).
 - *Frysen före aktivering:* `file_store_freeze: true` nekar nu, med grinden på, varje skrivväg även i ett projekt som inte är aktiverat än (`files_write`, `nc_files_write`, binär skrivning, rapport, webbuppladdning, flytt, radering, återställning och ångra-vägarna; `files_routed.refuse_if_frozen_before_activation`, `dispatch(..., writes=True)`, `nc_write_guard`). Utan detta hade körbokens steg 4 varit verkningslöst eftersom routern bara körs för aktiverade projekt. En frysflagga som inte är en riktig boolean nekar skrivning (fail closed). Med grinden av ändrar flaggan ingenting. Läsning påverkas aldrig.
 - *AclWriter:* skrivlåset är nu per fil och inte per instans (varje anropsställe skapar sin egen `AclWriter`), så att en ACL-skrivning från webbadmin, projektskapande eller `file_store_switch` inte skriver över en annans ändring.
+- *Granskningsrunda 1 (Simon):* godkännandet binds till jämförelsen (`vault_digest`, `root_etag` i utkorgsradens `args`; en väntande rad med äldre värden återanvänds inte), jämförelsen läser rot-ETag före och efter, rollback accepterar filer raderade i Nextcloud när valvkopian är oförändrad (med uppräkning i förhandsvisningen) och nödrutin finns i 9.5, `freeze` kräver grinden på, `resume_sync` har en global spärr (ett nekat försök stoppar alla projekt i en minut), regexen använder `fullmatch`, och `execute_pending` skickar bara klassnamnet för oväntade fel.
 - *Ej gjort:* rollsynk i `set_member` (8.4: delningens rättigheter följer inte ett rollbyte; drift rapporteras inte än); Activity-flöde; paus-kontroll på läsvägar; `_move` i synken i en transaktion; `rollback` av ett projekt med fler än 300 filer (kontrollen ryms inte i ett anrop; operatörsskriptet har ingen motsvarande godkänd väg än); rollback när Nextcloud inte svarar eller synken är pausad (nekas: ingen kan visa att Nextcloud saknar nyare innehåll).
+
+**Checklista efter granskningen av PR 8:**
+- Delningens rättigheter återkallas eller uppdateras inte vid rollbyte eller när en ägare tas bort (§8.4 är inte byggd): RAID, drift rapporteras inte än.
+- `AclWriter._write_atomic` skriver `acl.yaml` på plats (krävs av bind-mounten); en krasch mitt i skrivningen kan ge en trasig fil (`.bak1` finns). Backlog.
+- Operatörsskriptet tvingar inte ett fryst projekt vid `--apply` (framåt); bara `--reverse --apply` kräver frysning. Frysen vid kopiering är körbokens ansvar.
+- Backupkontrollen kräver bara ett rent träd med minst en commit, inte att commiten är färsk eller att tarballen finns.
+- Hälsoprovet skriver under `.trash` och ändrar rotens ETag. Ett prov (aktiveringens eget, eller en annan) mellan jämförelsen och aktiveringen ger `nextcloud_changed`; aktiveringen läser ETag före sitt eget prov så att det inte räknas mot sig själv. Wash ska verifiera ETag-beteendet mot Nextcloud 32; överväg annars att ta provet före jämförelsens ETag-läsning.
+- Jämförelsen läser rot-ETag före och efter filläsningen; en ändring emellan gör den röd (`nextcloud_changed`).
+- Godkännandet av `activate` är bundet till jämförelsens `vault_digest` och `root_etag` (och rollback till mängden raderade filer); en nyare jämförelse gör en väntande begäran stale.
 
 **Att ta med i PR 5/6 (från granskningen av PR 4):** `file_events.ok=0` täcker både nekat och oklart utfall: lägg en orsakskolumn (`denied`/`uncertain`/`failed`). Retentionen (400 dagar) körs bara när butiken öppnas: lägg en bakgrundsloop. En `if_match`-skrivning mot en saknad fil kan skapa föräldramappar (MKCOL) innan 412 kommer. NFD-uppslag mot `nc_tree` (10.3) behövs för att inte skapa syskonfil när en befintlig fil har NFD-namn: PR 4 skriver alltid den rensade NFC-stavningen på alla skrivvägar. `if_match` nekar komma och `*` (ingen lista, inget jokertecken).
 
@@ -722,5 +740,7 @@ omkopplat alla redan flaggade projekt samtidigt utan förkontroll, och de hade t
 6. Mappning av roller till Nextcloud-rättigheter: reader = 1, collaborator = 15, owner = 31; gatewayn upprätthåller ACL ändå; drift bara rapporterad. Beslutat.
 7. Pollning först; Activity i PR 7 om Wash bekräftar API:t; ingen webhook förrän den behövs. Beslutat.
 8. `untrusted: true` på sökträffar från Nextcloud. Beslutat.
+
+Avsteg från punkt 1 (PR 8): `project_create` får skriva `file_store_active` för det nyss skapade, tomma projektet (det finns inget att migrera); allt annat aktiveras bara av `file_store_switch`.
 
 Övrigt beslutat samma dag: backupen av Nextcloud är dagligt med 3 dagars retention (avviker medvetet från R7:s 30 dagar: ingen disk), eget restic-repo på alienqronk; larm via `jimlov-larm` (kräver `installed:true` och `maintenance:false`). Originalkravfilen (`production/MEMAIX-REQ-single-master-file-store-v0.1-proposal.md`) är läst i fulltext mot R1-R10. Flaggan slås inte på för något projekt förrän Jimmy säger till (D3).

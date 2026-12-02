@@ -71,5 +71,7 @@ def execute_pending(acl, action: dict, *, tools: dict[str, Callable] | None = No
             **extra,
             _confirmed=True,
         )
-    except Exception as exc:  # noqa: BLE001 - surfaced to caller as a result dict
+    except (ValueError, PermissionError) as exc:  # the tools' own refusals: fixed texts written for the caller
         return {"error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - anything else may carry a path, a URL or an account: class name only
+        return {"error": f"the action failed unexpectedly ({type(exc).__name__})"}

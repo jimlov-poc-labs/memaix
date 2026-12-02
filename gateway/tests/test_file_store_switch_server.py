@@ -146,7 +146,8 @@ def test_activate_over_mcp_only_queues(env):
     assert env.raw() == before
     assert "file_store_active" not in env.project()
     action = env.queue.get(out["action_id"])
-    assert (action["tool"], action["args"], action["status"]) == ("file_store_switch", {"action": "activate"}, "pending")
+    assert (action["tool"], action["args"]["action"], action["status"]) == ("file_store_switch", "activate", "pending")
+    assert action["args"]["vault_digest"] and action["args"]["root_etag"]
 
 
 def test_approval_over_mcp_is_refused_and_the_request_stays_pending(env):

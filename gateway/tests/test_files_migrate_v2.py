@@ -167,6 +167,22 @@ def test_compare_red_when_the_tree_listing_fails_never_an_empty_tree(vault):
     assert rep["errors"]
 
 
+def test_compare_red_when_the_root_etag_changes_while_the_files_are_read(vault):
+    nc = _copied(vault)
+    nc.on_read = lambda: setattr(nc, "etag", '"root-2"')
+    rep = fm.compare(vault, nc)
+    assert rep["green"] is False
+    assert any(e["kind"] == "nextcloud_changed" for e in rep["errors"])
+
+
+def test_compare_reads_the_root_etag_before_and_after_the_files(vault):
+    nc = _copied(vault)
+    fm.compare(vault, nc)
+    kinds = nc.methods()
+    assert kinds[0] == "stat" and kinds[-1] == "stat"
+    assert kinds.index("read") > 0
+
+
 def test_compare_red_on_a_read_error(vault):
     nc = _copied(vault)
     nc.fail_read.add("README.md")
@@ -271,6 +287,16 @@ def test_reverse_new_file_over_an_existing_untracked_vault_file_is_a_conflict(va
     rep = fm.reverse(vault, nc, manifest, apply=True)
     assert rep["counts"].get("conflict") == 1
     assert (vault / "new" / "b.md").read_text() == "already here"
+
+
+def test_reverse_says_whether_a_gone_files_vault_copy_is_still_the_manifests(vault):
+    nc = _copied(vault)
+    manifest = _manifest(vault)
+    del nc.files["docs/a.md"], nc.files["README.md"]
+    (vault / "README.md").write_text("edited")
+    rep = fm.reverse(vault, nc, manifest)
+    assert rep["gone_in_nc"] == ["README.md", "docs/a.md"]
+    assert rep["gone_changed"] == ["README.md"]
 
 
 def test_reverse_never_deletes_a_vault_copy_that_is_gone_from_nextcloud(vault):

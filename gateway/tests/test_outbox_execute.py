@@ -31,7 +31,7 @@ def test_execute_pending_catches_exception():
 
     action = {"memaix_user": "alice", "project": "proj", "tool": "email_send", "args": {}}
     result = execute_pending("acl-stub", action, tools={"email_send": failing})
-    assert result == {"error": "smtp down"}
+    assert result == {"error": "the action failed unexpectedly (RuntimeError)"}  # never the exception's own text
 
 
 def test_execute_pending_unknown_tool_returns_error():
@@ -62,3 +62,24 @@ def test_redact_links_leaves_other_results_untouched():
 
     assert redact_links({"status": "sent"}) == {"status": "sent"}
     assert redact_links({"error": "x"}) == {"error": "x"}
+
+
+def test_an_unexpected_exception_is_reported_as_a_class_name_never_its_text():
+    from memaix_gateway.outbox.execute import execute_pending
+
+    def boom(*a, **k):
+        raise RuntimeError("secret https://nc.example/remote.php/dav/files/memaix-p/ pw")
+
+    out = execute_pending(None, {"tool": "x", "memaix_user": "u", "project": "p", "args": {}}, tools={"x": boom})
+    assert "secret" not in out["error"] and "nc.example" not in out["error"]
+    assert "RuntimeError" in out["error"]
+
+
+def test_the_fixed_texts_of_known_refusals_still_reach_the_caller():
+    from memaix_gateway.outbox.execute import execute_pending
+
+    def refuse(*a, **k):
+        raise ValueError("the request has expired or is not valid: ask again")
+
+    out = execute_pending(None, {"tool": "x", "memaix_user": "u", "project": "p", "args": {}}, tools={"x": refuse})
+    assert out == {"error": "the request has expired or is not valid: ask again"}

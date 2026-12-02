@@ -29,7 +29,7 @@ FOLDER_PREFIX = "Memaix \u2013 "
 NOTE_NO_USER = "no nextcloud_user for the owner: nothing was shared"
 NOTE_SHARE_FAILED = "the folder was made but could not be shared with the owner"
 NOTE_FOLDER_FAILED = "the project folder could not be made: the project keeps the account root and is not activated"
-_PROJECT = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
 _NC_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}", re.ASCII)
 
 
@@ -78,7 +78,7 @@ def setup_project_folder(project: str, files: dict, *, owner_nc_user: str | None
     """Make the folder, share it with the owner, and return `files` with its url pointing at the folder. Never raises
     and never deletes: a failed MKCOL returns the files unchanged (folder=False), a failed share keeps the folder."""
     failed = FolderResult(files, False, False, NOTE_FOLDER_FAILED)
-    if not isinstance(project, str) or not _PROJECT.match(project):
+    if not isinstance(project, str) or not _PROJECT.fullmatch(project):
         return failed
     try:
         adapter = adapter_for(files)

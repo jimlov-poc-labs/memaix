@@ -17,7 +17,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
 _SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _SUMMARY_KEYS = (
     "green", "vault_files", "bytes", "nc_files", "matching", "missing_in_nc", "differing", "extra_in_nc", "collisions",
@@ -40,7 +40,7 @@ class StateStore:
         self._lock = threading.Lock()
 
     def _path(self, project: object) -> Path:
-        if not isinstance(project, str) or not _NAME.match(project):
+        if not isinstance(project, str) or not _NAME.fullmatch(project):
             raise ValueError("invalid project name")
         return self._base / f"{project}.json"
 

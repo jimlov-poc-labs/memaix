@@ -85,6 +85,11 @@ def test_a_manifest_with_a_bad_entry_is_no_manifest(store, tmp_path):
     assert store.manifest("proj") == {}
 
 
+def test_a_project_name_with_a_trailing_newline_is_refused(store):
+    with pytest.raises(ValueError):
+        store.get("proj\n")
+
+
 def test_a_green_compare_of_an_empty_vault_replaces_an_older_manifest(store):
     store.save_compare("proj", REPORT, NOW)
     store.save_compare("proj", {**REPORT, "manifest": {}, "vault_files": 0}, NOW)

@@ -1762,12 +1762,13 @@ def file_store_switch(project: str, action: str) -> dict:
 
 def _execute_file_store_switch(
     acl, user, project, action, *, _confirmed=False, _approved_by=None, _expires_at=None, _created_at=None,
+    vault_digest=None, root_etag=None, gone_digest=None,
 ):
     """Outbox executor for an APPROVED file_store_switch (outbox/execute.py). Not an MCP tool, and refuses to run unless
     the outbox says it is confirmed: the approver (decided_by) must be an owner, the request younger than 24 h."""
     return t_switch.execute(
         acl, user, project, action, deps=_switch_deps(), approved_by=_approved_by, expires_at=_expires_at,
-        created_at=_created_at, _confirmed=_confirmed,
+        created_at=_created_at, _confirmed=_confirmed, vault_digest=vault_digest, root_etag=root_etag, gone_digest=gone_digest,
     )
 
 

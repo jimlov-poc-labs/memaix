@@ -17,6 +17,7 @@ class FakeBackend:
         self.fail_read: set[str] = set()
         self.tree_error: Exception | None = None
         self.refuse_login = False
+        self.on_read = None  # a callable run at every read: lets a test change the server mid-run
         self.probe_ok = True
         self.probe_token = ""
 
@@ -40,6 +41,8 @@ class FakeBackend:
 
     def read_binary(self, path, max_bytes=None):
         self.calls.append(("read", path))
+        if self.on_read is not None:
+            self.on_read()
         rel = path.strip("/")
         if rel in self.fail_read:
             raise dav.AdapterError("storage request failed")

@@ -26,7 +26,7 @@ from .nextcloud_provision import ProvisionError, ensure_files_possible, provisio
 from .web.acl_writer import AclWriter
 
 log = logging.getLogger(__name__)
-_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
 _ADMIN_LOCKED = "a system admin's access cannot be changed here"
 _INVALID_INVITATION = "invalid or expired invitation"
 _RESERVED_USERS = {"admin", "root", "system", "memaix", "anonymous"}
@@ -96,7 +96,7 @@ def _other_owners(users: dict, user: str, project: str) -> list[str]:
 
 def _require_inviteable_user(acl: Acl, user: str) -> None:
     """Fail closed unless *user* is a well-formed, non-reserved, non-admin id."""
-    if not isinstance(user, str) or not _NAME.match(user) or user in _RESERVED_USERS:
+    if not isinstance(user, str) or not _NAME.fullmatch(user) or user in _RESERVED_USERS:
         raise AccessError("user id must be 2-32 chars of a-z, 0-9, '-' or '_' and not reserved")
     if acl.is_admin(user):
         raise AccessError(_ADMIN_LOCKED)
@@ -149,7 +149,7 @@ class AccessAdmin:
     def create_project(self, acl: Acl, actor: str, name: str) -> dict:
         if not _live_admin(acl, actor):
             raise AccessDenied("only a system admin may create projects")
-        if not isinstance(name, str) or not _NAME.match(name):
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise AccessError("project name must be 2-32 chars of a-z, 0-9, '-' or '_'")
         vault = self._vaults / name
         if vault.exists():

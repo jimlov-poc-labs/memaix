@@ -707,3 +707,11 @@ def test_rollback_failure_does_not_mask_the_original_error(env):
     admin = AccessAdmin(BrokenRollback(env.path), env.invites, env.vaults, provisioner=failing)
     with pytest.raises(AccessError, match="file area.*997"):
         admin.create_project(env.acl(), "root", "itsq")
+
+
+def test_a_project_name_or_user_id_with_a_trailing_newline_is_refused(env):
+    with pytest.raises(AccessError):
+        env.admin.create_project(env.acl(), "root", "newproj\n")
+    assert "newproj\n" not in env.acl().projects
+    with pytest.raises(AccessError):
+        env.admin.invite(env.acl(), "root", "acme", "newbie\n", "reader")

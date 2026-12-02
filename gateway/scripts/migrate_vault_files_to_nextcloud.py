@@ -66,7 +66,7 @@ def _reverse(vault: Path, backend, project: str, acl_project: dict, args, state:
         return _refuse("there is no manifest on record for this project (it is written by a green --compare or compare)")
     report = files_migrate.reverse(vault, backend, state.manifest(project), apply=args.apply, pace=pace)
     out(json.dumps(report, indent=2, ensure_ascii=False))
-    clean = all(r["status"] in files_migrate.CLEAN_STATUSES for r in report["files"]) and not report["gone_in_nc"]
+    clean = all(r["status"] in files_migrate.CLEAN_STATUSES for r in report["files"]) and not report["gone_changed"]
     return 0 if clean else 1
 
 

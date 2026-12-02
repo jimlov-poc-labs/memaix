@@ -230,6 +230,12 @@ def test_setup_unexpected_error_is_a_failed_folder_not_a_crash():
     assert out.folder_note == nf.NOTE_FOLDER_FAILED
 
 
+def test_setup_with_a_trailing_newline_in_the_name_does_nothing(adapter, server):
+    out = nf.setup_project_folder("itsq\n", FILES, owner_nc_user="alice", adapter_for=lambda f: adapter)
+    assert out.folder is False
+    assert server.calls == []
+
+
 def test_setup_with_an_invalid_project_name_does_nothing(adapter, server):
     out = nf.setup_project_folder("../x", FILES, owner_nc_user="alice", adapter_for=lambda f: adapter)
     assert out.folder is False

@@ -25,7 +25,7 @@ NOW = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
 SECRETS = ("https://nc.example", "memaix-proj", "file:/cfg/secrets/nc-proj")
 BASE = {
     "users": {
-        "alice": {"grants": {PROJECT: "owner", "other": "owner"}},
+        "alice": {"grants": {PROJECT: "owner", "other": "owner", "proj2": "owner"}},
         "bob": {"grants": {PROJECT: "collaborator"}},
         "carl": {"grants": {PROJECT: "reader"}},
         "olga": {"grants": {"other": "owner"}},
@@ -100,6 +100,10 @@ class Rig:
                 "files": {"url": SECRETS[0] + "/remote.php/dav/files/memaix-proj/", "user": SECRETS[1], "password_ref": SECRETS[2]},
             },
             "other": {"vault": str(tmp_path / "other")},
+            "proj2": {
+                "vault": str(tmp_path / "vault2"), "single_file_store": True, "file_store_active": True,
+                "files": {"url": SECRETS[0] + "/remote.php/dav/files/memaix-proj2/", "user": "memaix-proj2", "password_ref": SECRETS[2]},
+            },
         }
         self.path = tmp_path / "acl.yaml"
         self.path.write_text(yaml.safe_dump(data), encoding="utf-8")
@@ -144,9 +148,10 @@ class Rig:
 
     def execute(self, action: str, approver: str = "alice", *, row: dict | None = None, confirmed: bool = True, project: str = PROJECT):
         row = row or self.queued(action)
+        bound = {k: v for k, v in (row.get("args") or {}).items() if k != "action"}
         return sw.execute(
             self.acl(), "alice", project, action, deps=self.deps, approved_by=approver, expires_at=row["expires_at"],
-            created_at=row["created_at"], _confirmed=confirmed,
+            created_at=row["created_at"], _confirmed=confirmed, **bound,
         )
 
     def queued(self, action: str) -> dict:
@@ -365,8 +370,10 @@ def test_activate_is_queued_never_run_by_the_request(rig):
     assert rig.raw() == before
     assert rig.reloads == 1  # the freeze only
     row = rig.queue.get(out["action_id"])
+    cmp = rig.state.get(PROJECT)["compare"]
     assert (row["tool"], row["args"], row["project"], row["status"], row["memaix_user"]) == (
-        "file_store_switch", {"action": "activate"}, PROJECT, "pending", "alice",
+        "file_store_switch", {"action": "activate", "vault_digest": cmp["vault_digest"], "root_etag": cmp["root_etag"]},
+        PROJECT, "pending", "alice",
     )
     created = datetime.fromisoformat(row["created_at"])
     assert timedelta(hours=23, minutes=59) < datetime.fromisoformat(row["expires_at"]) - created <= timedelta(hours=24, seconds=5)
@@ -799,10 +806,70 @@ def test_rollback_refused_for_a_new_file_in_nextcloud(rig):
     refused(lambda: rig.execute("rollback", row=row), sw.REVERSE_NEEDED)
 
 
-def test_rollback_refused_when_a_vault_copy_is_gone_from_nextcloud(rig):
+def _gone(rig) -> dict:
+    """The project is active and frozen, and somebody deleted docs/a.md in Nextcloud afterwards."""
+    rig.activated()
+    rig.request("freeze")
+    del rig.nc.files["docs/a.md"]
+    return rig.queued("rollback")
+
+
+def test_rollback_accepts_a_file_deleted_in_nextcloud_when_the_vault_copy_is_still_the_manifests(rig):
+    """The way out of the dead end: the file comes back from the vault copy, which is never deleted."""
+    row = _gone(rig)
+    rig.execute("rollback", row=row)
+    assert "file_store_active" not in rig.project()
+    assert (rig.vault / "docs" / "a.md").read_text() == "alpha"
+
+
+def test_the_rollback_preview_lists_what_will_come_back_and_how_many(rig):
+    row = _gone(rig)
+    assert "docs/a.md" in row["preview"]
+    assert "1" in row["preview"]
+
+
+def test_the_rollback_preview_names_at_most_twenty_files(rig):
+    rig.activated()
+    rig.request("freeze")
+    for i in range(30):
+        (rig.vault / "bulk").mkdir(exist_ok=True)
+        (rig.vault / "bulk" / f"f{i:02d}.md").write_text(str(i))
+    gitvault.commit(rig.vault, ["bulk"], "bulk")
+    rig.state.save_compare(PROJECT, {"green": True, "manifest": fm.vault_manifest(rig.vault).shas}, rig.clock())
+    fm.migrate(rig.vault, rig.nc, apply=True)
+    for i in range(30):
+        del rig.nc.files[f"bulk/f{i:02d}.md"]
+    text = rig.queued("rollback")["preview"]
+    assert "30" in text
+    assert "bulk/f19.md" in text
+    assert "bulk/f20.md" not in text
+
+
+def test_the_preview_shows_a_name_with_control_or_bidi_characters_safely(rig):
+    rig.activated()
+    rig.request("freeze")
+    odd = "docs/a\u202eb.md"
+    (rig.vault / odd).write_text("x")
+    rig.state.save_compare(PROJECT, {"green": True, "manifest": fm.vault_manifest(rig.vault).shas}, rig.clock())
+    del rig.nc.files["docs/a.md"]
+    text = rig.queued("rollback")["preview"]
+    assert "\u202e" not in text
+
+
+def test_rollback_refused_when_a_gone_files_vault_copy_was_changed(rig):
+    rig.activated()
+    rig.request("freeze")
+    del rig.nc.files["docs/a.md"]
+    (rig.vault / "docs" / "a.md").write_text("edited in the vault after the activation")
+    refused(lambda: rig.queued("rollback"), sw.REVERSE_NEEDED)
+
+
+def test_a_file_deleted_after_the_rollback_was_queued_is_not_something_the_owner_accepted(rig):
     row = _active_frozen(rig)
     del rig.nc.files["docs/a.md"]
-    refused(lambda: rig.execute("rollback", row=row), sw.REVERSE_NEEDED)
+    before = rig.raw()
+    refused(lambda: rig.execute("rollback", row=row), sw.EXPIRED)
+    assert rig.raw() == before
 
 
 def test_rollback_refused_when_nextcloud_cannot_be_listed(rig):
@@ -823,7 +890,10 @@ def test_rollback_refused_when_there_are_too_many_files_to_check_inline(rig, mon
 
 def test_rollback_refused_when_not_frozen_or_not_active(rig):
     rig.activated()
-    row = {"expires_at": (NOW + timedelta(hours=1)).isoformat(), "created_at": NOW.isoformat()}
+    row = {
+        "expires_at": (NOW + timedelta(hours=1)).isoformat(), "created_at": NOW.isoformat(),
+        "args": {"gone_digest": sw._gone_digest([])},
+    }
     refused(lambda: rig.execute("rollback", row=row), sw.NOT_FROZEN)
     rig.request("freeze")
     rig.execute("rollback", row=row)
@@ -940,3 +1010,88 @@ def test_a_resume_that_cannot_be_saved_leaves_the_pause_and_says_so(rig):
     assert out["resumed"] is False
     assert out["reason"] == "not_saved"
     assert rig.sync.paused == "auth"
+
+
+# =================================================================== review round 1
+
+
+def _new_comparison_after_queueing(rig, *, vault_change: bool) -> None:
+    if vault_change:
+        (rig.vault / "docs" / "a.md").write_text("alpha, new")
+        rig.nc.put("docs/a.md", b"alpha, new")
+    rig.nc.etag = '"root-2"'
+    rig.mono.t += 100
+    assert rig.request("compare")["green"] is True
+
+
+@pytest.mark.parametrize("vault_change", [True, False])
+def test_an_approval_is_bound_to_the_comparison_it_was_asked_for(rig, vault_change):
+    rig.ready()
+    row = rig.queued("activate")
+    assert row["args"]["vault_digest"] and row["args"]["root_etag"]
+    _new_comparison_after_queueing(rig, vault_change=vault_change)
+    before = rig.raw()
+    refused(lambda: rig.execute("activate", row=row), sw.EXPIRED)
+    assert rig.raw() == before
+    assert "file_store_active" not in rig.project()
+
+
+def test_a_waiting_request_is_not_reused_once_the_comparison_has_moved_on(rig):
+    rig.ready()
+    first = rig.request("activate")
+    _new_comparison_after_queueing(rig, vault_change=True)
+    (rig.vault / "docs").mkdir(exist_ok=True)
+    second = rig.request("activate")
+    assert second["action_id"] != first["action_id"]
+    assert rig.request("activate")["action_id"] == second["action_id"]
+
+
+@pytest.mark.parametrize("missing", ["vault_digest", "root_etag", "both"])
+def test_activate_without_the_binding_is_refused(rig, missing):
+    rig.ready()
+    row = rig.queued("activate")
+    args = dict(row["args"])
+    for key in ("vault_digest", "root_etag"):
+        if missing in (key, "both"):
+            args.pop(key)
+    stripped = {**row, "args": args}
+    before = rig.raw()
+    refused(lambda: rig.execute("activate", row=stripped), sw.EXPIRED)
+    assert rig.raw() == before
+
+
+def test_the_approved_request_still_works_when_nothing_moved(rig):
+    rig.ready()
+    row = rig.queued("activate")
+    rig.mono.t += 100
+    rig.request("compare")  # the same state again: same digest, same ETag
+    assert rig.execute("activate", row=row)["active"] is True
+
+
+def test_freeze_with_the_gate_off_is_refused_not_answered_frozen(rig):
+    rig.cfg = {}
+    before = rig.raw()
+    refused(lambda: rig.request("freeze"), sw.GATE_OFF)
+    assert rig.raw() == before
+    rig.cfg = {"file_store_routing": "true"}
+    refused(lambda: rig.request("freeze"), sw.GATE_OFF)
+
+
+def test_unfreeze_still_works_with_the_gate_off(rig):
+    rig.freeze()
+    rig.cfg = {}
+    assert rig.request("unfreeze")["frozen"] is False
+
+
+def test_one_refused_login_stops_a_resume_for_every_project_for_a_minute(rig):
+    rig.activated()
+    rig.sync.paused = "auth"
+    rig.nc.refuse_login = True
+    assert rig.request("resume_sync")["reason"] == "login_refused"
+    rig.nc.calls.clear()
+    refused(lambda: rig.request("resume_sync", project="proj2"), sw.COOLDOWN)
+    assert rig.nc.calls == []
+    rig.mono.t += sw.RESUME_GLOBAL_COOLDOWN_S + 1
+    rig.nc.refuse_login = False
+    assert rig.request("resume_sync", project="proj2")["resumed"] is True
+    assert [c[0] for c in rig.nc.calls] == ["quota"]
