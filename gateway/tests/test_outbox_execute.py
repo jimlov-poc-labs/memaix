@@ -83,3 +83,50 @@ def test_the_fixed_texts_of_known_refusals_still_reach_the_caller():
 
     out = execute_pending(None, {"tool": "x", "memaix_user": "u", "project": "p", "args": {}}, tools={"x": refuse})
     assert out == {"error": "the request has expired or is not valid: ask again"}
+
+
+def test_access_errors_keep_their_clear_text():
+    """AccessError and AccessDenied are plain Exceptions of ours: the approval of project_member_set / user_invite shows why."""
+    from memaix_gateway.access_admin import AccessError
+    from memaix_gateway.acl import AccessDenied
+    from memaix_gateway.outbox.execute import execute_pending
+
+    for exc in (AccessError("cannot remove the last project owner; add another owner first"), AccessDenied("bob needs owner on p (has reader)")):
+        def refuse(*a, _exc=exc, **k):
+            raise _exc
+
+        out = execute_pending(None, {"tool": "x", "memaix_user": "u", "project": "p", "args": {}}, tools={"x": refuse})
+        assert out == {"error": str(exc)}
+
+
+def test_a_library_value_error_never_passes_its_text_on():
+    """requests.InvalidURL and pydantic's ValidationError are ValueErrors too, and their text names the URL or the input."""
+    import pydantic
+    import requests
+
+    from memaix_gateway.outbox.execute import execute_pending
+
+    class Model(pydantic.BaseModel):
+        n: int
+
+    def invalid_url(*a, **k):
+        raise requests.exceptions.InvalidURL("Invalid URL 'https://nc.example/remote.php/dav/files/memaix-p/': secret")
+
+    def invalid_model(*a, **k):
+        Model(n="secret-input")
+
+    for fn, name in ((invalid_url, "InvalidURL"), (invalid_model, "ValidationError")):
+        out = execute_pending(None, {"tool": "x", "memaix_user": "u", "project": "p", "args": {}}, tools={"x": fn})
+        assert "secret" not in out["error"] and "nc.example" not in out["error"]
+        assert name in out["error"]
+
+
+def test_our_own_refusal_classes_keep_their_text():
+    from memaix_gateway.outbox.execute import execute_pending
+    from memaix_gateway.tools.file_store_switch import MESSAGES, SwitchRefused
+
+    def refuse(*a, **k):
+        raise SwitchRefused("gate_off")
+
+    out = execute_pending(None, {"tool": "x", "memaix_user": "u", "project": "p", "args": {}}, tools={"x": refuse})
+    assert out == {"error": MESSAGES["gate_off"]}

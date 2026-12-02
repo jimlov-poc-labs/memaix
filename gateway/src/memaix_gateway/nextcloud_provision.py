@@ -37,7 +37,7 @@ _ALREADY_EXISTS = 102
 _REQUIRED_OCS = ("url", "admin_user", "admin_password_ref")
 _REQUIRED_SSH = ("url", "ssh_host", "ssh_user", "ssh_key_file", "ssh_known_hosts")
 _EXISTS_EXIT = 10
-_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
 _ALPHABET = string.ascii_letters + string.digits
 _PASSWORD_LEN = 32
 _TIMEOUT_S = 15  # ssh path's own timeout; used as _TIMEOUT_S * 2 there, unaffected by the OCS bump below
@@ -392,7 +392,7 @@ def provision_project_files(
         if required:
             raise ProvisionError(_MISSING_BLOCK)
         return None
-    if not isinstance(name, str) or not _NAME.match(name):
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise ProvisionError(f"invalid project name: {name!r}")
     user = f"memaix-{name}"
     secret_path = config.CONFIG_DIR / "secrets" / f"nc-{name}"

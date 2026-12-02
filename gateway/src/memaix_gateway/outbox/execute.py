@@ -43,6 +43,16 @@ def redact_links(result: dict) -> dict:
     return stored
 
 
+def _error_text(exc: Exception) -> str:
+    """The text of a refusal WE wrote (any exception class defined in this package, AccessError and AccessDenied
+    included, or a plain ValueError/PermissionError), else a fixed text with the class name only: a library error (a
+    ValueError subclass such as requests.InvalidURL or pydantic's ValidationError) names the URL or the input."""
+    kind = type(exc)
+    if kind in (ValueError, PermissionError) or kind.__module__.startswith("memaix_gateway"):
+        return str(exc)
+    return f"the action failed unexpectedly ({kind.__name__})"
+
+
 def execute_pending(acl, action: dict, *, tools: dict[str, Callable] | None = None) -> dict:
     """Run the tool behind a queued action with `_confirmed=True`.
 
@@ -71,7 +81,6 @@ def execute_pending(acl, action: dict, *, tools: dict[str, Callable] | None = No
             **extra,
             _confirmed=True,
         )
-    except (ValueError, PermissionError) as exc:  # the tools' own refusals: fixed texts written for the caller
-        return {"error": str(exc)}
-    except Exception as exc:  # noqa: BLE001 - anything else may carry a path, a URL or an account: class name only
-        return {"error": f"the action failed unexpectedly ({type(exc).__name__})"}
+    except Exception as exc:  # noqa: BLE001 - surfaced to caller as a result dict
+        return {"error": _error_text(exc)}
+

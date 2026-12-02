@@ -24,6 +24,7 @@ import hashlib
 import logging
 import re
 import threading
+import unicodedata
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -58,7 +59,7 @@ _CREATED_SKEW = timedelta(seconds=5)
 _PENDING = "pending"
 _SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _K_DIGEST, _K_FILES = "vault_digest", "vault_files"
-_UNSAFE = re.compile("[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")  # control and bidi characters: shown as <U+XXXX>
+_ESCAPED = frozenset({"Cc", "Cf", "Zl", "Zp"})  # control, format (bidi, zero-width, BOM, tags), line and paragraph separators
 
 # -- fixed refusals --------------------------------------------------------------------------------------------------
 INVALID_CONFIG, GATE_OFF, NOT_READY, ALREADY_ACTIVE, NOT_ACTIVE, NOT_FROZEN = (
@@ -398,11 +399,13 @@ def _early_checks(acl: Acl, project: str, action: str, deps: Deps) -> Standing:
 
 
 def _shown(name: str) -> str:
-    return _UNSAFE.sub(lambda m: f"<U+{ord(m.group()):04X}>", name)
+    """A file name for a human to read: every character that is invisible or changes the direction of the text is shown
+    as <U+XXXX> (the name itself is unchanged)."""
+    return "".join(f"<U+{ord(c):04X}>" if unicodedata.category(c) in _ESCAPED else c for c in name)
 
 
 def _gone_digest(gone: list[str]) -> str:
-    return hashlib.sha256("\n".join(sorted(gone)).encode("utf-8")).hexdigest()
+    return hashlib.sha256("\0".join(sorted(gone)).encode("utf-8")).hexdigest()
 
 
 def _rollback_text(project: str, gone: list[str]) -> str:
@@ -457,7 +460,7 @@ def _queue(acl: Acl, user: str, project: str, action: str, deps: Deps) -> dict:
     _early_checks(acl, project, action, deps)
     now = deps.clock()
     rec = deps.state.get(project)
-    gone = _gone_files(acl, project, deps) if action == ROLLBACK else []
+    gone = _gone_files_limited(acl, project, deps) if action == ROLLBACK else []
     bound = _binding(action, rec, gone)
     text = _preview(action, project, rec, now, gone)
     found = _existing(deps.outbox, project, action, now, bound)
@@ -674,6 +677,10 @@ def _require_nothing_newer_in_nextcloud(vault: Path, project: str, deps: Deps, *
     was; the list is returned so the owner can accept it knowingly). Anything else: run the reverse migration first."""
     if deps.sync.paused_reason(project):
         raise SwitchRefused(SYNC_PAUSED)
+    if not deps.state.manifest(project) and fm.vault_user_files(vault):
+        # Without the manifest a file deleted in Nextcloud cannot be seen. Only a project whose vault holds no user
+        # files (one project_create activated empty) can be rolled back without one.
+        raise SwitchRefused(NO_COMPARE)
     files = _files(deps, project)
     try:
         out = fm.reverse(
@@ -690,6 +697,17 @@ def _require_nothing_newer_in_nextcloud(vault: Path, project: str, deps: Deps, *
     if out["gone_changed"] or any(r["status"] not in fm.CLEAN_STATUSES for r in rows):
         raise SwitchRefused(REVERSE_NEEDED)
     return list(out["gone_in_nc"])
+
+
+def _gone_files_limited(acl: Acl, project: str, deps: Deps) -> list[str]:
+    """_gone_files for a rollback REQUEST: up to 300 paced reads in the caller's own request, so one at a time per project
+    and no more often than a comparison (the same slot and cooldown pattern as _compare)."""
+    key = (ROLLBACK, project)
+    if deps.limits.blocked(key):
+        raise SwitchRefused(TOO_SOON)
+    with deps.limits.exclusive(key):
+        deps.limits.block(key, COMPARE_COOLDOWN_S)
+        return _gone_files(acl, project, deps)
 
 
 def _gone_files(acl: Acl, project: str, deps: Deps) -> list[str]:

@@ -155,6 +155,7 @@ class Rig:
         )
 
     def queued(self, action: str) -> dict:
+        self.mono.t += 100  # clear the per-project cooldown of a rollback request
         out = self.request(action)
         return self.queue.get(out["action_id"])
 
@@ -1095,3 +1096,128 @@ def test_one_refused_login_stops_a_resume_for_every_project_for_a_minute(rig):
     rig.nc.refuse_login = False
     assert rig.request("resume_sync", project="proj2")["resumed"] is True
     assert [c[0] for c in rig.nc.calls] == ["quota"]
+
+
+# =================================================================== review round 2
+
+
+def test_a_rollback_request_has_the_same_cooldown_as_a_comparison(rig):
+    _active_frozen(rig)
+    rig.mono.t += 100
+    rig.request("rollback")
+    rig.nc.calls.clear()
+    refused(lambda: rig.request("rollback"), sw.TOO_SOON)
+    assert rig.nc.calls == []
+    rig.mono.t += sw.COMPARE_COOLDOWN_S + 1
+    assert rig.request("rollback")["pending"] is True
+
+
+def test_two_rollback_requests_at_once_are_not_both_let_into_nextcloud(rig):
+    rig.activated()
+    rig.request("freeze")
+    rig.mono.t += 100
+    seen = []
+
+    def during_the_reads():
+        rig.nc.on_read = None
+        try:
+            rig.request("rollback")
+        except sw.SwitchRefused as exc:
+            seen.append(exc.code)
+
+    rig.nc.on_read = during_the_reads
+    rig.request("rollback")
+    assert seen == [sw.TOO_SOON]  # the slot is blocked before the reads start: the second request never reaches Nextcloud
+
+
+def test_a_held_rollback_slot_refuses_with_busy_and_sends_nothing(rig):
+    rig.activated()
+    rig.request("freeze")
+    rig.mono.t += 100
+    with rig.deps.limits.exclusive((sw.ROLLBACK, PROJECT)):
+        refused(lambda: rig.request("rollback"), sw.BUSY)
+    assert rig.nc.calls == []
+
+
+def _lose_manifest(rig) -> None:
+    path = rig.tmp / "fs" / f"{PROJECT}.json"
+    data = json.loads(path.read_text())
+    data.pop("manifest")
+    path.write_text(json.dumps(data))
+
+
+def test_rollback_refused_without_a_manifest_when_the_vault_has_files(rig):
+    rig.activated()
+    rig.request("freeze")
+    row = rig.queued("rollback")
+    _lose_manifest(rig)
+    del rig.nc.files["docs/a.md"]  # invisible without a manifest
+    before = rig.raw()
+    refused(lambda: rig.execute("rollback", row=row), sw.NO_COMPARE)
+    assert rig.raw() == before
+    refused(lambda: rig.queued("rollback"), sw.NO_COMPARE)
+
+
+def test_rollback_refused_with_an_empty_manifest_when_the_vault_has_files(rig):
+    rig.activated()
+    rig.request("freeze")
+    path = rig.tmp / "fs" / f"{PROJECT}.json"
+    data = json.loads(path.read_text())
+    data["manifest"] = {}
+    path.write_text(json.dumps(data))
+    refused(lambda: rig.queued("rollback"), sw.NO_COMPARE)
+
+
+def test_rollback_without_a_manifest_is_fine_when_the_vault_has_no_user_files(rig):
+    """A project that project_create activated with an empty vault never had a manifest."""
+    rig.activated()
+    rig.request("freeze")
+    _lose_manifest(rig)
+    for rel in ("README.md", "docs/a.md"):
+        (rig.vault / rel).unlink()
+    rig.nc.files.clear()
+    rig.execute("rollback", row=rig.queued("rollback"))
+    assert "file_store_active" not in rig.project()
+
+
+@pytest.mark.parametrize(
+    "char", ["\u200e", "\u200f", "\u061c", "\u200b", "\u2028", "\u2029", "\ufeff", "\x85", "\U000e0041", "\u202e", "\u2066"],
+)
+def test_the_preview_escapes_invisible_and_direction_characters(rig, char):
+    rig.activated()
+    rig.request("freeze")
+    odd = f"docs/a{char}b.md"
+    (rig.vault / odd).write_text("x")
+    rig.state.save_compare(PROJECT, {"green": True, "manifest": fm.vault_manifest(rig.vault).shas}, rig.clock())
+    fm.migrate(rig.vault, rig.nc, apply=True)
+    del rig.nc.files[odd]
+    text = rig.queued("rollback")["preview"]
+    assert char not in text
+    assert f"<U+{ord(char):04X}>" in text
+
+
+def test_ordinary_non_ascii_names_are_shown_as_they_are(rig):
+    rig.activated()
+    rig.request("freeze")
+    name = "docs/åäö-日本.md"
+    (rig.vault / name).write_text("x")
+    rig.state.save_compare(PROJECT, {"green": True, "manifest": fm.vault_manifest(rig.vault).shas}, rig.clock())
+    fm.migrate(rig.vault, rig.nc, apply=True)
+    del rig.nc.files[name]
+    assert name in rig.queued("rollback")["preview"]
+
+
+def test_the_gone_digest_separates_names_with_a_nul_like_the_vault_digest():
+    import hashlib
+
+    assert sw._gone_digest(["b", "a"]) == hashlib.sha256(b"a\0b").hexdigest()
+    assert sw._gone_digest(["a\nb"]) != sw._gone_digest(["a", "b"])
+
+
+def test_project_name_patterns_do_not_accept_a_trailing_newline():
+    from memaix_gateway import mailbox_admin, nextcloud_provision
+
+    for pattern in (nextcloud_provision._NAME, mailbox_admin._PROJECT_RE):
+        assert pattern.fullmatch("itsq")
+        assert not pattern.fullmatch("itsq\n")
+        assert not pattern.pattern.endswith("$")

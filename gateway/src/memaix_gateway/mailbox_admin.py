@@ -64,7 +64,7 @@ from pathlib import Path
 from .web.acl_writer import AclWriter
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
 
 # tools/email.py's `_make_mailbox` (the shared-mailbox IMAP adapter this
 # resource feeds) calls `MailBox(cfg["host"], ...)` with no port argument at
@@ -135,7 +135,7 @@ def set_mailbox(
     it is validated but never written to the resource, so any OTHER value
     is rejected rather than silently stored-but-ignored.
     """
-    if not isinstance(project, str) or not _PROJECT_RE.match(project):
+    if not isinstance(project, str) or not _PROJECT_RE.fullmatch(project):
         raise MailboxAdminError("project name must be 2-32 chars of a-z, 0-9, '-' or '_'")
     if not isinstance(email, str) or not _EMAIL_RE.match(email):
         raise MailboxAdminError(f"not a valid email address: {email!r}")
