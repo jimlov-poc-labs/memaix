@@ -638,3 +638,52 @@ def test_every_call_site_that_writes_to_nextcloud_is_on_the_list():
 
 def t_files_routed_exports() -> bool:
     return all(hasattr(files_routed, n) for n in ("guarded", "nc_write_guard", "dispatch"))
+
+
+# ------------------------------------------------------------------ review round: one spelling, ACL noise, if_match lists
+
+COMPOSED, DECOMPOSED = "docs/caf\u00e9.pdf", "docs/cafe\u0301.pdf"
+
+
+def test_binary_write_uses_the_cleaned_nfc_spelling(on):
+    server.nc_files_write_binary("proj", DECOMPOSED, "aGk=")
+    assert _writes(on) == [("write_binary", COMPOSED)]
+
+
+def test_guarded_hands_the_cleaned_path_to_the_wrapped_tool(on):
+    seen = []
+    files_routed.guarded(lambda acl, user, project, path, *t, **k: seen.append(path))(on.acl, "alice", "proj", DECOMPOSED)
+    assert seen == [COMPOSED]
+
+
+def test_guard_gate_off_hands_the_path_over_untouched(env):
+    with files_routed.nc_write_guard(env.acl, "alice", "proj", DECOMPOSED) as target:
+        assert target == DECOMPOSED
+
+
+def test_text_write_and_binary_write_use_the_same_spelling(on):
+    server.files_write("proj", DECOMPOSED, "x")
+    server.nc_files_write_binary("proj", DECOMPOSED, "aGk=", create_only=False)
+    assert {c[1] for c in _writes(on)} == {COMPOSED}
+
+
+@pytest.mark.parametrize("tool", ["files_write", "nc_files_write", "nc_files_write_binary"])
+def test_a_reader_leaves_no_file_event(on, events, monkeypatch, tool):
+    monkeypatch.setenv("MEMAIX_USER", "bob")
+    args = ("docs/new.pdf", "aGk=") if tool.endswith("binary") else ("docs/new.md", "x")
+    with pytest.raises(AccessDenied):
+        getattr(server, tool)("proj", *args)
+    assert not events.exists() or server._get_file_events().list("proj") == []
+
+
+def test_a_refusal_for_a_writer_is_still_logged(on, events):
+    with pytest.raises(ValueError):
+        server.files_write("proj", "Memory/x.md", "x")
+    assert [r["ok"] for r in server._get_file_events().list("proj")] == [0]
+
+
+@pytest.mark.parametrize("bad", ["a,*", "*", "a,b", '"a","b"', 'W/"a",*'])
+def test_an_if_match_with_a_comma_or_a_star_is_refused(on, bad):
+    with pytest.raises(ValueError, match="invalid argument"):
+        server.files_write("proj", "docs/a.md", "x", if_match=bad)
+    assert on.backend.calls == []

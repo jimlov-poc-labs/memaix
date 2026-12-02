@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,7 +88,7 @@ class FileEventStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS file_events (
@@ -121,7 +122,7 @@ class FileEventStore:
             _clip(event.path, MAX_PATH_CHARS) or "", _clip(event.to_path, MAX_PATH_CHARS), size,
             _clip(event.etag, MAX_FIELD_CHARS), event.source, 1 if event.ok else 0,
         )
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             conn.execute(
                 "INSERT INTO file_events (ts, project, user, client_id, tool, op, path, to_path, bytes, etag, source, ok) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -132,7 +133,7 @@ class FileEventStore:
     def list(self, project: str, limit: int = 100) -> list[dict]:
         """The newest events of one project, newest first (limit capped at 1000)."""
         limit = max(1, min(int(limit), 1000))
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT id, ts, project, user, client_id, tool, op, path, to_path, bytes, etag, source, ok "
                 "FROM file_events WHERE project = ? ORDER BY id DESC LIMIT ?",
@@ -144,7 +145,7 @@ class FileEventStore:
         """Delete events older than the retention (400 days); the number of rows removed. Called when the store
         opens; a background loop is not part of this PR."""
         cutoff = _iso(_now() - timedelta(days=retention_days))
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             n = conn.execute("DELETE FROM file_events WHERE ts < ?", (cutoff,)).rowcount
             conn.commit()
         return n

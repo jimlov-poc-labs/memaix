@@ -351,8 +351,8 @@ async def _put_checked(acl, sc: ServiceClient, project: str, backend, rel: str, 
     is a _Deny and, for a project in nextcloud mode, a file event with ok=0."""
     try:
         try:
-            with nc_write_guard(acl, sc.acts_as, project, rel, size=size):
-                await run_in_threadpool(backend.put_stream, rel, spool, size)
+            with nc_write_guard(acl, sc.acts_as, project, rel, size=size) as target:
+                await run_in_threadpool(backend.put_stream, target, spool, size)
         except FileExists as exc:
             raise _Deny("exists", 409, f"refused to overwrite {rel}") from exc
         except WriteRefused as exc:

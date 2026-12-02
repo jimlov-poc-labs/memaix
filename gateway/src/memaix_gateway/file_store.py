@@ -384,7 +384,7 @@ def validate_write_args(create_only: object, protected: object, if_match: object
         raise FileStoreError(_INVALID_ARG)
     if if_match is None:
         return
-    if create_only or not isinstance(if_match, str) or if_match.strip() == "*" or dav.clean_etag(if_match) is None:
+    if create_only or not isinstance(if_match, str) or dav.clean_if_match(if_match) is None:
         raise FileStoreError(_INVALID_ARG)
 
 

@@ -100,3 +100,28 @@ def test_handlers_read_the_tools_argument_order():
     assert FILE_EVENT_HANDLERS["nc_files_write_binary"](("a.pdf", "x"), {}, ok, True) == ("create", "a.pdf", 9)
     assert FILE_EVENT_HANDLERS["nc_files_write_binary"](("a.pdf", "x", False), {}, None, False) == ("write", "a.pdf", None)
     assert FILE_EVENT_HANDLERS["nc_generate_report"](("r.odt",), {}, ok, True) == ("write", "r.odt", 11)
+
+
+def test_every_connection_is_really_closed(store, monkeypatch):
+    opened = []
+    real = sqlite3.connect
+
+    class Spy(sqlite3.Connection):
+        closed = False
+
+        def close(self):
+            Spy.closed = True
+            super().close()
+
+    def connect(*a, **k):
+        conn = real(*a, factory=Spy, **k)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    store.record(_event())
+    store.list("p")
+    store.purge()
+    assert len(opened) == 3
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")

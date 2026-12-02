@@ -57,7 +57,7 @@ def test_a_412_without_any_precondition_is_a_plain_adapter_error():
         adapter(Script(Resp(412))).write_file("a.md", "x")
 
 
-@pytest.mark.parametrize("bad", ["", "   ", "*", '"x"\ny', "a" * 300, "é", 5, b"x", ["x"]])
+@pytest.mark.parametrize("bad", ["", "   ", "*", "a,*", "a,b", '"a","b"', '"x"\ny', "a" * 300, "é", 5, b"x", ["x"]])
 def test_an_if_match_that_is_not_a_clean_etag_is_refused_before_any_request(bad):
     http = Script(Resp(204))
     with pytest.raises(ValueError, match="if_match must be an ETag"):

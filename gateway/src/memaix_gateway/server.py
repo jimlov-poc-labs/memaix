@@ -355,7 +355,8 @@ def _audited(user: str, project: str, tool: str, fn, *args, idempotency_key: str
         return result
     except Exception as exc:
         _get_audit().log(user, project, tool, False, str(exc))
-        _maybe_record_file_event(user, project, tool, args[3:], kwargs, None, False)
+        if not isinstance(exc, AccessDenied):  # no row for a caller who may not write here at all
+            _maybe_record_file_event(user, project, tool, args[3:], kwargs, None, False)
         raise
 
 

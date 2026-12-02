@@ -328,6 +328,12 @@ def clean_etag(value: object) -> str | None:
     return text
 
 
+def clean_if_match(value: object) -> str | None:
+    """An If-Match value: ONE clean ETag. A comma (a list) or a star (a wildcard) anywhere refuses it."""
+    text = clean_etag(value)
+    return None if text is None or "," in text or "*" in text else text
+
+
 def _clean_modified(value: object) -> str | None:
     """getlastmodified (RFC 1123) as an ISO-8601 UTC string; None when it does not parse."""
     if not isinstance(value, str) or len(value) > 64:
@@ -527,8 +533,8 @@ class WebDavFilesAdapter:
         that is not a clean ETag is refused: dropping it would turn a guarded write into an unconditional one."""
         if if_match is None:
             return {"If-None-Match": "*"} if create_only else {}
-        validated = clean_etag(if_match)
-        if create_only or validated is None or validated == "*":
+        validated = clean_if_match(if_match)
+        if create_only or validated is None:
             raise ValueError("if_match must be an ETag from files_stat or files_list, and cannot be combined with create_only")
         return {"If-Match": validated}
 

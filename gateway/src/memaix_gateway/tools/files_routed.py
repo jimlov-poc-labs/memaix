@@ -135,15 +135,17 @@ def legacy_nc_write_file(acl, user: str, project: str, path: str, content: str, 
 
 
 @contextmanager
-def nc_write_guard(acl, user: str, project: str, path: object, *, size: int | None = None) -> Iterator[None]:
+def nc_write_guard(acl, user: str, project: str, path: object, *, size: int | None = None) -> Iterator[object]:
     """The router check, the policy hook and the cache invalidation for the Nextcloud writes that do not go
-    through a store (nc_files_write_binary, nc_generate_report, the web upload). Not in nextcloud mode: does nothing.
+    through a store (nc_files_write_binary, nc_generate_report, the web upload). Not in nextcloud mode: does nothing
+    and yields *path* untouched. Otherwise it yields the cleaned (NFC) path, which the caller must write to, so every
+    write path uses the same spelling as the routed text write.
     Otherwise, BEFORE the write: the router must give the path to Nextcloud (state paths, look-alikes, reserved
     names and frozen projects are refused) and the hook must allow it. After the write, whatever happened (an
     error or an unclear outcome included), the cache entry of the path and its folders is dropped."""
     cfg = active_cfg(acl, project)
     if cfg is None:
-        yield
+        yield path
         return
     try:
         r = file_store.route(acl, project, path, op=file_store.OP_WRITE, memaix_cfg=cfg)
@@ -153,7 +155,7 @@ def nc_write_guard(acl, user: str, project: str, path: object, *, size: int | No
     except (FileStoreError, VaultPathError) as exc:
         raise WriteRefused(str(_as_tool_error(exc, path))) from None
     try:
-        yield
+        yield r.rel
     finally:
         cache_mod.DEFAULT_CACHE.invalidate(project, r.rel)
 
@@ -165,8 +167,8 @@ def guarded(legacy: Callable, size_of: Callable[[tuple], int | None] | None = No
     def call(acl, user: str, project: str, path, *tail, **kw):
         acl.enforce(user, project, _ROLE)
         size = size_of(tail) if size_of is not None else None
-        with nc_write_guard(acl, user, project, path, size=size):
-            return legacy(acl, user, project, path, *tail, **kw)
+        with nc_write_guard(acl, user, project, path, size=size) as target:
+            return legacy(acl, user, project, target, *tail, **kw)
 
     return call
 
