@@ -181,7 +181,7 @@ def _nfc_twins(vault_files: list[str]) -> list[dict]:
     groups: dict[str, list[str]] = {}
     for rel in vault_files:
         groups.setdefault(unicodedata.normalize("NFC", rel), []).append(rel)
-    return [{_KIND: COLLISION_NFC_TWINS, _PATH: sorted(g)[0]} for g in groups.values() if len(g) > 1]
+    return [{_KIND: COLLISION_NFC_TWINS, _PATH: min(g)} for g in groups.values() if len(g) > 1]
 
 
 def _shadowed(nc_paths: list[str]) -> list[dict]:

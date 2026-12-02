@@ -21,7 +21,8 @@ from memaix_gateway.web.acl_writer import AclWriter
 from tests.fake_migrate_backend import FakeBackend
 
 PROJECT = "proj"
-NOW = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+# Relative to the real clock: the real outbox stamps created_at with the real time, so a fixed date goes stale.
+NOW = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
 SECRETS = ("https://nc.example", "memaix-proj", "file:/cfg/secrets/nc-proj")
 BASE = {
     "users": {

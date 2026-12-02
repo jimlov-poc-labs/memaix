@@ -58,6 +58,7 @@ _RETRY_STATUS = frozenset({429, 502, 503, 504})
 _IDEMPOTENT = frozenset({"GET", "PROPFIND", "HEAD"})
 _MSG_NOT_FOUND = "not found"
 _MSG_STORAGE = "storage request failed"
+_MSG_SHARE_UNREADABLE = "unreadable share response"
 _MSG_DEST_FOLDERS = "cannot create the destination folders"
 # Server-supplied metadata is untrusted data: bounded and printable-ASCII only (an ETag is sent back
 # in a header, so a CR/LF in it would be header injection).
@@ -690,7 +691,7 @@ class WebDavFilesAdapter:
                 out = ocs["data"]
                 url, token = out["url"], out.get("token")
         except (ValueError, KeyError, TypeError, AttributeError):
-            raise AdapterError("unreadable share response") from None
+            raise AdapterError(_MSG_SHARE_UNREADABLE) from None
         if refused is not None:
             raise ValueError(f"share refused by Nextcloud: {refused}")
         return {"url": url, "token": token, "expires": expires}
@@ -726,12 +727,12 @@ class WebDavFilesAdapter:
             ocs = resp.json()["ocs"]
             code, data = ocs["meta"]["statuscode"], ocs["data"]
         except (ValueError, KeyError, TypeError, AttributeError):
-            raise AdapterError("unreadable share response") from None
+            raise AdapterError(_MSG_SHARE_UNREADABLE) from None
         if code not in (100, 200):
             raise ValueError("share refused by Nextcloud")
         sid = str(data.get("id", "")) if isinstance(data, dict) else ""
         if not _SHARE_ID_RE.fullmatch(sid):
-            raise AdapterError("unreadable share response")
+            raise AdapterError(_MSG_SHARE_UNREADABLE)
         return {"id": sid}
 
     # ------------------------------------------------------------------
