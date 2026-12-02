@@ -22,6 +22,10 @@ class EmbeddingStore:
         self._lock = threading.Lock()
         self._init_db()
 
+    @property
+    def db_path(self) -> Path:
+        return self._path
+
     @classmethod
     def for_path(cls, db_path: Path) -> "EmbeddingStore":
         return cls(db_path)
@@ -74,13 +78,17 @@ class EmbeddingStore:
     # Public API
     # ------------------------------------------------------------------
 
-    def replace_chunks(self, project: str, source_type: str, ref: str, chunks: list[dict]) -> None:
+    def replace_chunks(
+        self, project: str, source_type: str, ref: str, chunks: list[dict], *, updated_at: str | None = None,
+    ) -> None:
         """Replace all chunks for (project, source_type, ref) with *chunks*.
 
         Each chunk: {"chunk_ix": int, "title": str, "text": str,
-        "vector": list[float] | None}.
+        "vector": list[float] | None}. *updated_at* (an ISO time) is the document's own modification time
+        (the Nextcloud sync passes the file's `modified`, so a re-index does not make everything look new);
+        default: now.
         """
-        now = self._now()
+        now = updated_at or self._now()
         with self._lock, self._connect() as conn:
             conn.execute(
                 "DELETE FROM chunks WHERE project=? AND source_type=? AND ref=?",
@@ -121,6 +129,28 @@ class EmbeddingStore:
                 (project, source_type, ref),
             )
             conn.commit()
+
+    def rename_ref(self, project: str, source_type: str, old_ref: str, new_ref: str) -> int:
+        """Point the rows of (project, source_type, old_ref) at new_ref (also their title) without re-embedding.
+        Rows already at new_ref are removed first (the moved document replaces them). Returns the rows moved."""
+        if old_ref == new_ref:
+            return 0
+        with self._lock, self._connect() as conn:
+            for table in ("chunks", "chunks_fts"):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE project=? AND source_type=? AND ref=?",  # nosec B608 -- table is one of two literals
+                    (project, source_type, new_ref),
+                )
+            moved = conn.execute(
+                "UPDATE chunks SET ref=?, title=? WHERE project=? AND source_type=? AND ref=?",
+                (new_ref, new_ref, project, source_type, old_ref),
+            ).rowcount
+            conn.execute(
+                "UPDATE chunks_fts SET ref=?, title=? WHERE project=? AND source_type=? AND ref=?",
+                (new_ref, new_ref, project, source_type, old_ref),
+            )
+            conn.commit()
+        return moved
 
     def refs(self, project: str, source_type: str) -> list[str]:
         with self._lock, self._connect() as conn:

@@ -341,6 +341,16 @@ def _cfg_if_gate_on() -> dict | None:
     return None
 
 
+def gate_is_on() -> bool:
+    """The routing gate is exactly true (anything else, a broken config included, is off). For the sync loop."""
+    return _cfg_if_gate_on() is not None
+
+
+def mode_is_nextcloud(acl, project: str, memaix_cfg: dict | None = None) -> bool:
+    """The project is served by the Nextcloud file store. Raises FileStoreError on a broken gate or marker."""
+    return file_store.file_store_mode(acl, project, memaix_cfg) == file_store.LAYER_NEXTCLOUD
+
+
 def active_cfg(acl, project: str) -> dict | None:
     """The config when the project is served by the Nextcloud file store (gate exactly true, project active), else
     None (= the legacy path, untouched). Broken project markers fail closed with a fixed text."""

@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""A fake Nextcloud for the sync tests: a tree with ETags that propagate to the root, opaque numeric file ids
+(kept by a move), PROPFIND Depth 0/1 and GET. Plugs into WebDavFilesAdapter as `_http`."""
+
+from __future__ import annotations
+
+import unicodedata
+from urllib.parse import quote, unquote
+
+from tests.test_nc_files_hardening import Resp
+
+URL = "https://nc.example.com/remote.php/dav/files/memaix-proj/"
+BASE = "/remote.php/dav/files/memaix-proj/"
+NS = 'xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"'
+MOD = "Tue, 01 Dec 2026 10:00:00 GMT"
+
+
+class FakeNcTree:
+    def __init__(self) -> None:
+        self.nodes: dict[str, dict] = {"": {"dir": True, "etag": 1, "id": 1, "data": b""}}
+        self._seq = 1
+        self.calls: list[tuple[str, str]] = []
+        self.status_for_all: int | None = None  # e.g. 401: every request is answered with this status
+        self.fail_get_for: set[str] = set()
+
+    # -- changing the tree (each change bumps the ETag of the node and every folder above it)
+    def _bump(self, path: str) -> None:
+        while True:
+            self._seq += 1
+            self.nodes[path]["etag"] = self._seq
+            if not path:
+                return
+            path = path.rpartition("/")[0]
+
+    def _new_id(self) -> int:
+        self._seq += 1
+        return self._seq + 1000
+
+    def mkdir(self, path: str) -> None:
+        parts = path.split("/")
+        for i in range(1, len(parts) + 1):
+            sub = "/".join(parts[:i])
+            if sub not in self.nodes:
+                self.nodes[sub] = {"dir": True, "etag": 0, "id": self._new_id(), "data": b""}
+                self._bump(sub)
+
+    def put(self, path: str, data: bytes | str = b"x") -> None:
+        if isinstance(data, str):
+            data = data.encode()
+        parent = path.rpartition("/")[0]
+        if parent:
+            self.mkdir(parent)
+        node = self.nodes.get(path)
+        if node is None:
+            node = self.nodes[path] = {"dir": False, "etag": 0, "id": self._new_id(), "data": data}
+        node["data"] = data
+        self._bump(path)
+
+    def delete(self, path: str) -> None:
+        for p in [p for p in self.nodes if p == path or p.startswith(path + "/")]:
+            del self.nodes[p]
+        self._bump(path.rpartition("/")[0])
+
+    def move(self, src: str, dst: str) -> None:
+        moved = {p: n for p, n in self.nodes.items() if p == src or p.startswith(src + "/")}
+        for p in moved:
+            del self.nodes[p]
+        parent = dst.rpartition("/")[0]
+        if parent:
+            self.mkdir(parent)
+        for p, n in moved.items():
+            self.nodes[dst + p[len(src):]] = n
+        self._bump(src.rpartition("/")[0])
+        self._bump(dst.rpartition("/")[0])
+
+    def count(self, method: str) -> int:
+        return sum(1 for m, _ in self.calls if m == method)
+
+    # -- the HTTP side
+    def _entry(self, path: str) -> str:
+        node = self.nodes[path]
+        href = BASE + quote(path, safe="/") + ("/" if node["dir"] and path else "")
+        common = f'<d:getetag>"e{node["etag"]}"</d:getetag><d:getlastmodified>{MOD}</d:getlastmodified><oc:fileid>{node["id"]:08d}</oc:fileid>'
+        size = len(node["data"])
+        kind = "<d:resourcetype><d:collection/></d:resourcetype>" if node["dir"] else f"<d:resourcetype/><d:getcontentlength>{size}</d:getcontentlength>"
+        return f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>{kind}{common}</d:prop></d:propstat></d:response>"
+
+    def _propfind(self, rel: str, depth: str) -> Resp:
+        if rel not in self.nodes:
+            return Resp(404)
+        out = [self._entry(rel)]
+        if depth == "1":
+            pre = rel + "/" if rel else ""
+            kids = sorted(p for p in self.nodes if p and p.startswith(pre) and "/" not in p[len(pre):] and p != rel)
+            out += [self._entry(k) for k in kids]
+        return Resp(207, f'<?xml version="1.0"?><d:multistatus {NS}>' + "".join(out) + "</d:multistatus>")
+
+    def request(self, method, url, **kw):
+        rel = unquote(url[len(URL):]).strip("/") if url.startswith(URL) else None
+        if rel is not None:  # like Nextcloud, a name is found whatever its Unicode form (NFC or NFD)
+            rel = {unicodedata.normalize("NFC", k): k for k in self.nodes}.get(unicodedata.normalize("NFC", rel), rel)
+        self.calls.append((method, rel if rel is not None else url))
+        if self.status_for_all is not None:
+            return Resp(self.status_for_all)
+        if rel is None:
+            return Resp(404)
+        if method == "PROPFIND":
+            return self._propfind(rel, kw.get("headers", {}).get("Depth", "0"))
+        if method == "GET":
+            node = self.nodes.get(rel)
+            if node is None or node["dir"] or rel in self.fail_get_for:
+                return Resp(404 if node is None else 500)
+            return Resp(200, content=node["data"], headers={"ETag": f'"e{node["etag"]}"', "Content-Length": str(len(node["data"]))})
+        return Resp(405)

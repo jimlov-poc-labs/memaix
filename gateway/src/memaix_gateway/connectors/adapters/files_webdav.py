@@ -118,6 +118,11 @@ class AdapterError(Exception):
     path or file content (the text reaches the client and the audit log)."""
 
 
+class AuthRefused(AdapterError):
+    """The server answered 401/403. Callers that poll in the background stop at once: a repeated wrong login
+    trips Nextcloud's brute-force protection."""
+
+
 class TransportError(AdapterError):
     """The storage did not answer (timeout, connection error, unusable URL). A
     request that ended like this may or may not have been carried out."""
@@ -399,7 +404,7 @@ class WebDavFilesAdapter:
         if code == 404:
             return NotFound(_MSG_NOT_FOUND)
         if code in (401, 403):
-            return AdapterError("storage refused the request")
+            return AuthRefused("storage refused the request")
         if code == 423:
             return AdapterError("the file is locked, try again")
         if code == 507:
@@ -759,6 +764,23 @@ class WebDavFilesAdapter:
                 continue
             entries.append({"name": name, **{k: v for k, v in row.info().items() if k != "fileid"}})
         return sorted(entries, key=lambda e: (e["type"] == "file", e["name"]))
+
+    def list_dir_meta(self, path: str = "/") -> tuple[dict, list[dict]]:
+        """(the folder itself, its children) from ONE Depth:1 PROPFIND, each with type/size/etag/modified/fileid
+        (list_info drops the fileid; this is for the sync poller). The root listing hides .trash. A missing
+        folder raises NotFound; an answer without the folder's own row raises AdapterError."""
+        rel = _safe_rel(path, allow_root=True)
+        rows = self._propfind_meta(rel, "1")
+        if not rows:
+            raise AdapterError(_MSG_UNREADABLE_STORAGE)
+        own = min(rows, key=lambda r: r.href.count("/"))
+        children = []
+        for row in rows:
+            name = row.href.rsplit("/", 1)[-1]
+            if row is own or not name or (rel == "" and is_trash_name(name)):
+                continue
+            children.append({"name": name, **row.info()})
+        return own.info(), children
 
     def _stat_rel(self, rel: str) -> dict | None:
         try:
