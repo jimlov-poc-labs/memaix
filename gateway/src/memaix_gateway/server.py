@@ -415,20 +415,26 @@ def _record_file_event(
         logger.warning("file event recording failed for tool %r", tool)
 
 
+UNDO_PREFIX = "undo:"
+
+
 def _maybe_record_file_event(
     user: str, project: str, tool: str, tail: tuple, kwargs: dict, result, ok: bool, exc: BaseException | None = None,
+    label: str | None = None,
 ) -> None:
     from .file_events import FILE_EVENT_HANDLERS
 
-    handler = FILE_EVENT_HANDLERS.get(tool)
+    handler = FILE_EVENT_HANDLERS.get(tool if label is None else label.removeprefix(UNDO_PREFIX))
     if handler is None:
         return
+    if ok and isinstance(result, dict) and result.get("deleted") is False:
+        return  # a dry-run delete answered "needs recursive/expected_count": nothing happened, nothing is logged
     try:
         fields = handler(tail, kwargs, result, ok)
     except Exception:
         logger.warning("file event fields failed for tool %r", tool)
         return
-    _record_file_event(user, project, tool, fields, ok, cause=None if ok else t_files_routed.event_cause(exc))
+    _record_file_event(user, project, tool if label is None else label, fields, ok, cause=None if ok else t_files_routed.event_cause(exc))
 
 
 def _maybe_record_timeline(user: str, project: str, tool: str, tail: tuple, kwargs: dict, result) -> None:
@@ -706,33 +712,58 @@ def _get_notify():
     return _notify_store
 
 
+def _undo_with_event(user: str, project: str, tool: str, tail: tuple, run):
+    """Run an undo executor and write its file event (tool "undo:<tool>", same op and cause rules as the tool itself;
+    only for a project in nextcloud mode, like every file event)."""
+    label = UNDO_PREFIX + tool
+    try:
+        result = run()
+    except Exception as exc:
+        _maybe_record_file_event(user, project, tool, tail, {}, None, False, exc, label)
+        raise
+    _maybe_record_file_event(user, project, tool, tail, {}, result, True, None, label)
+    return result
+
+
 def _undo_nc_files_move(acl, user, project, **args):
     """timeline_undo executor: the inverse move, through the same tool (so the
     role, protected-path and .trash checks apply), plus the search-index update."""
-    result = _routed_nc_move(
-        acl, user, project, args["from_path"], args["to_path"], False, False, bool(args.get("protected")),
-        _files=_get_nc_files(project, user), _trash=_get_trash(), _client_id=_caller_client_id(),
-    )
-    _maybe_index_for_search(user, project, "nc_files_move", (), {}, result)
-    return result
+
+    def run():
+        result = _routed_nc_move(
+            acl, user, project, args["from_path"], args["to_path"], False, False, bool(args.get("protected")),
+            _files=_get_nc_files(project, user), _trash=_get_trash(), _client_id=_caller_client_id(),
+        )
+        _maybe_index_for_search(user, project, "nc_files_move", (), {}, result)
+        return result
+
+    return _undo_with_event(user, project, "nc_files_move", (args["from_path"], args["to_path"]), run)
 
 
 def _undo_files_move(acl, user, project, **args):
     """timeline_undo executor for files_move: the inverse move through the same tool
     (role, protected-path, state and .trash checks apply), plus the search-index update."""
-    result = _routed_files_move(
-        acl, user, project, args["from_path"], args["to_path"], False, bool(args.get("protected")),
-        _trash=_get_trash(), _client_id=_caller_client_id(),
-    )
-    _maybe_index_for_search(user, project, "files_move", (), {}, result)
-    return result
+
+    def run():
+        result = _routed_files_move(
+            acl, user, project, args["from_path"], args["to_path"], False, bool(args.get("protected")),
+            _trash=_get_trash(), _client_id=_caller_client_id(),
+        )
+        _maybe_index_for_search(user, project, "files_move", (), {}, result)
+        return result
+
+    return _undo_with_event(user, project, "files_move", (args["from_path"], args["to_path"]), run)
 
 
 def _undo_trash_restore(acl, user, project, **args):
     """The record says which layer the object is in; the Nextcloud backend is built only for a Nextcloud entry."""
-    return _routed_trash_restore(
-        acl, user, project, args["trash_id"], None, _trash=_get_trash(), _nc_files=lambda: _get_nc_files(project, user),
-    )
+
+    def run():
+        return _routed_trash_restore(
+            acl, user, project, args["trash_id"], None, _trash=_get_trash(), _nc_files=lambda: _get_nc_files(project, user),
+        )
+
+    return _undo_with_event(user, project, "trash_restore", (args["trash_id"], None), run)
 
 
 def _get_trash():

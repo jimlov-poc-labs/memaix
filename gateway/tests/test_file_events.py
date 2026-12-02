@@ -205,3 +205,32 @@ def test_the_loop_is_installed_by_default():
     from memaix_gateway import server_http
 
     assert any(section == "file_events" for section, _flag, _make in server_http._BACKGROUND_LOOPS)
+
+
+def test_two_connections_adding_the_cause_column_do_not_race(tmp_path):
+    db = tmp_path / "race.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE file_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, project TEXT NOT NULL, "
+            "user TEXT NOT NULL, client_id TEXT NOT NULL DEFAULT '', tool TEXT NOT NULL, op TEXT NOT NULL, path TEXT NOT NULL, "
+            "to_path TEXT, bytes INTEGER, etag TEXT, source TEXT NOT NULL DEFAULT 'gateway', ok INTEGER NOT NULL)"
+        )
+    first, second = sqlite3.connect(db), sqlite3.connect(db)
+    try:
+        first.execute("ALTER TABLE file_events ADD COLUMN cause TEXT")  # the other process was faster
+        first.commit()
+        FileEventStore._add_cause_column(second)  # still believes the column is missing: must carry on
+        names = [r[1] for r in second.execute("PRAGMA table_info(file_events)")]
+    finally:
+        first.close()
+        second.close()
+    assert names.count("cause") == 1
+
+
+def test_another_database_error_while_adding_the_column_is_not_swallowed(tmp_path):
+    conn = sqlite3.connect(tmp_path / "none.db")  # no file_events table: the ALTER fails for another reason
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            FileEventStore._add_cause_column(conn)
+    finally:
+        conn.close()

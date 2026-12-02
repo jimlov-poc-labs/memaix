@@ -613,3 +613,56 @@ def test_the_timeline_says_nextcloud_not_the_vault_for_a_routed_move_and_delete(
 def test_the_timeline_keeps_saying_vault_for_a_vault_move(world):
     server.files_move("proj", "docs/v.md", "docs/w.md")
     assert any("i valvet" in a["summary"] for a in server._get_timeline().list(["proj"]))
+
+
+# ------------------------------------------------------------------ review round: dry run and undo events
+
+
+def test_a_dry_run_delete_is_not_logged_as_a_delete(live):
+    out = server.nc_files_delete("proj", "docs", "cleanup")  # a folder without recursive and expected_count
+    assert out["deleted"] is False
+    out = server.files_delete("proj", "docs", "cleanup")
+    assert out["deleted"] is False
+    assert _events() == []
+    assert server.files_delete("proj", "docs", "cleanup", recursive=True, expected_count=2)["deleted"] is True
+    assert [(r["op"], r["ok"]) for r in _events()] == [("delete", 1)]
+
+
+def _undo_rows():
+    return [(r["tool"], r["op"], r["path"], r["to_path"], r["ok"], r["cause"]) for r in reversed(_events())]
+
+
+def test_the_undo_paths_write_file_events(live):
+    server.files_move("proj", "docs/a.md", "docs/c.md")
+    server._undo_files_move(live.acl, "alice", "proj", from_path="/docs/c.md", to_path="/docs/a.md", protected=False)
+    server.nc_files_move("proj", "docs/a.md", "docs/c.md")
+    server._undo_nc_files_move(live.acl, "alice", "proj", from_path="/docs/c.md", to_path="/docs/a.md", protected=False)
+    out = server.files_delete("proj", "docs/a.md", "cleanup")
+    server._undo_trash_restore(live.acl, "alice", "proj", trash_id=out["trash_id"])
+    undo = [r for r in _undo_rows() if r[0].startswith("undo:")]
+    assert undo == [
+        ("undo:files_move", "move", "/docs/c.md", "/docs/a.md", 1, None),
+        ("undo:nc_files_move", "move", "/docs/c.md", "/docs/a.md", 1, None),
+        ("undo:trash_restore", "restore", "/docs/a.md", None, 1, None),
+    ]
+
+
+def test_a_failed_undo_is_logged_with_its_cause(live):
+    with pytest.raises(ValueError):
+        server._undo_files_move(live.acl, "alice", "proj", from_path="/docs/a.md", to_path="/Memory/x.md", protected=False)
+    with pytest.raises(ValueError):
+        server._undo_trash_restore(live.acl, "alice", "proj", trash_id="0123456789abcdef")
+    live.nc.timeout_after_move = "dead"
+    with pytest.raises(ValueError):
+        server._undo_nc_files_move(live.acl, "alice", "proj", from_path="/docs/a.md", to_path="/docs/c.md", protected=False)
+    assert [(r[0], r[4], r[5]) for r in _undo_rows()] == [
+        ("undo:files_move", 0, "denied"),
+        ("undo:trash_restore", 0, "failed"),
+        ("undo:nc_files_move", 0, "uncertain"),
+    ]
+
+
+def test_an_undo_in_a_project_not_on_the_file_store_writes_no_event(world):
+    server.files_move("proj", "docs/v.md", "docs/w.md")
+    server._undo_files_move(world.acl, "alice", "proj", from_path="/docs/w.md", to_path="/docs/v.md", protected=False)
+    assert not server._file_events_path().exists()

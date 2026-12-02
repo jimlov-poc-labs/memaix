@@ -119,8 +119,18 @@ class FileEventStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_file_events_project_ts ON file_events (project, ts)")
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(file_events)")}
             if "cause" not in columns:  # a database made by PR 4: add the column, keep every row
-                conn.execute("ALTER TABLE file_events ADD COLUMN cause TEXT")
+                self._add_cause_column(conn)
             conn.commit()
+
+    @staticmethod
+    def _add_cause_column(conn: sqlite3.Connection) -> None:
+        """ALTER TABLE ... ADD COLUMN cause. Another process may have added it between our check and the ALTER:
+        that one error is the expected outcome of the race; any other database error is raised."""
+        try:
+            conn.execute("ALTER TABLE file_events ADD COLUMN cause TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
 
     def record(self, event: FileEvent) -> None:
         """Append one event. A row that does not fit the schema's vocabulary is refused (ValueError)."""
