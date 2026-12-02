@@ -75,6 +75,7 @@ APPROVAL_ROLE: dict[str, str] = {
     "project_member_set": "owner",
     "user_invite": "owner",
     "user_reset_link": "owner",
+    "file_store_switch": "owner",  # activate / rollback of the single master file store; refused over MCP too (_WEB_ONLY_TOOLS)
     "trash_purge": "owner",  # real deletion of a trashed object; also refused over MCP/elicitation (server.py _WEB_ONLY_TOOLS)
 }
 

@@ -21,6 +21,15 @@ from typing import Any
 import yaml
 
 _BACKUPS = 3
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    """One lock per acl.yaml for the whole process: web admin, project creation and file_store_switch each make their
+    own AclWriter, and a read-modify-write of one must not overwrite a change made by another."""
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(str(Path(path).resolve()), threading.Lock())
 
 
 class AclWriter:
@@ -28,7 +37,7 @@ class AclWriter:
 
     def __init__(self, acl_path: Path) -> None:
         self._path = Path(acl_path)
-        self._lock = threading.Lock()
+        self._lock = _lock_for(self._path)
 
     # ------------------------------------------------------------------
     # Mutations

@@ -591,6 +591,24 @@ class SyncManager:
         """A caller outside the sync got 401/403: the same pause, and the same count towards stopping everything."""
         self._on_refused(project)
 
+    def resume(self, project: str) -> None:
+        """Lift an auth pause (the owner's file_store_switch resume_sync, after a login that worked). Makes no call to
+        Nextcloud. Refused while all syncing is stopped (that needs a restart), and a pause that cannot be cleared in the
+        database stays: the in-memory hold is only dropped after the saved one is gone."""
+        if self.stopped():
+            raise ValueError("all file syncing was stopped: restart the gateway")
+        with self._guard:
+            self._tree.update_state(project, paused_reason=None, consecutive_failures=0)
+            self._paused_here.discard(project)
+            self._next_try.pop(project, None)
+
+    def reset_project_index(self, project: str) -> None:
+        """Activation of a project: drop its Nextcloud index rows, mark every tracked file stale and forget the root
+        ETag, so the next ticks index the whole tree again (design 4.5). Vault copies of the same files (source `file`)
+        are replaced as the tree is indexed and dropped as orphans after a complete pass."""
+        with self._lock_for(project):  # never in the middle of a pass
+            self._reset(project)
+
     def health_view(self, project: str) -> SyncView:
         """What the sync knows, for the health report: reads only, never a call to Nextcloud."""
         state = self._tree.state(project)

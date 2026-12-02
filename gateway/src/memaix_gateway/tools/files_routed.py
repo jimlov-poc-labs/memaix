@@ -179,6 +179,10 @@ def nc_write_guard(acl, user: str, project: str, path: object, *, size: int | No
     error or an unclear outcome included), the cache entry of the path and its folders is dropped."""
     cfg = active_cfg(acl, project)
     if cfg is None:
+        try:
+            refuse_if_frozen_before_activation(acl, project)
+        except ValueError as exc:
+            raise WriteRefused(str(exc)) from None
         yield path
         return
     try:
@@ -357,6 +361,21 @@ def _cfg_if_gate_on() -> dict | None:
     return None
 
 
+def refuse_if_frozen_before_activation(acl, project: str) -> None:
+    """A write to a project that is NOT in nextcloud mode yet: with the gate exactly true and the project frozen
+    (`file_store_freeze: true`, the migration's step 3) it is refused with the fixed `frozen` text, on every write path.
+    This is what makes the freeze real while the files are still compared and copied (design 9.2 steps 3-6). Gate off:
+    nothing here, ever (the flag alone changes nothing). A freeze flag that is not a boolean refuses too."""
+    if _cfg_if_gate_on() is None:
+        return
+    try:
+        frozen = file_store.is_frozen(acl, project)
+    except FileStoreError as exc:
+        raise tool_error(exc) from None
+    if frozen:
+        raise tool_error(FileStoreError("frozen"))
+
+
 def gate_is_on() -> bool:
     """The routing gate is exactly true (anything else, a broken config included, is off). For the sync loop."""
     return _cfg_if_gate_on() is not None
@@ -401,14 +420,18 @@ def routed_layer(acl, project: str, path: object) -> tuple[str, str] | None:
 
 
 def dispatch(legacy: Callable, routed: Callable, *, files_for: Callable[[str, str], Any] | None = None,
-             limiter: Limiter | None = None) -> Callable:
+             limiter: Limiter | None = None, writes: bool = False) -> Callable:
     """A tool function with the signature of *legacy* that serves projects in nextcloud mode
-    through *routed* and everything else through *legacy*, unchanged."""
+    through *routed* and everything else through *legacy*, unchanged. A tool that *writes* (write, move, delete,
+    restore) is refused for a frozen project that is not in nextcloud mode yet (gate on): see
+    refuse_if_frozen_before_activation."""
 
     def call(acl, user: str, project: str, *tail, **kw):
         acl.enforce(user, project, _ROLE)
         cfg = active_cfg(acl, project)
         if cfg is None:
+            if writes:
+                refuse_if_frozen_before_activation(acl, project)
             return legacy(acl, user, project, *tail, **kw)
         files = _backend_getter(project, user, kw, files_for)
         extra = {"limiter": limiter} if limiter is not None else {}

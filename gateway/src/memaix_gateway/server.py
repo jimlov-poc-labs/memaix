@@ -15,6 +15,7 @@ import os
 import posixpath
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import NoReturn
 
@@ -38,6 +39,7 @@ from .tools import backlog as t_backlog
 from .tools import calendar as t_cal
 from .tools import contacts as t_contacts
 from .tools import email as t_email
+from .tools import file_store_switch as t_switch
 from .tools import files as t_files
 from .tools import files_routed as t_files_routed
 from .tools import memory as t_memory
@@ -334,15 +336,15 @@ def _nc_backend_for(project: str, user: str):
 # Move, delete and restore (PR 5): a project that is not exactly gate-on and active gets the old function, called with
 # the very same arguments. Tools and undo executors use the same wrappers, so no path skips the router.
 _routed_files_move = t_files_routed.dispatch(
-    t_vault_trash.files_move, t_files_routed.move_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+    t_vault_trash.files_move, t_files_routed.move_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation, writes=True,
 )
 _routed_files_delete = t_files_routed.dispatch(
-    t_vault_trash.files_delete, t_files_routed.delete_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+    t_vault_trash.files_delete, t_files_routed.delete_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation, writes=True,
 )
-_routed_nc_move = t_files_routed.dispatch(t_nc_trash.nc_files_move, t_files_routed.nc_move_file, limiter=_rl_nc_mutation)
-_routed_nc_delete = t_files_routed.dispatch(t_nc_trash.nc_files_delete, t_files_routed.delete_file, limiter=_rl_nc_mutation)
+_routed_nc_move = t_files_routed.dispatch(t_nc_trash.nc_files_move, t_files_routed.nc_move_file, limiter=_rl_nc_mutation, writes=True)
+_routed_nc_delete = t_files_routed.dispatch(t_nc_trash.nc_files_delete, t_files_routed.delete_file, limiter=_rl_nc_mutation, writes=True)
 _routed_trash_restore = t_files_routed.dispatch(
-    t_vault_trash.trash_restore, t_files_routed.restore_entry, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+    t_vault_trash.trash_restore, t_files_routed.restore_entry, files_for=_nc_backend_for, limiter=_rl_nc_mutation, writes=True,
 )
 
 
@@ -1563,10 +1565,15 @@ _MAIL_SEND_TOOLS = frozenset({"email_send", "email_forward", "email_reply"})
 # trash_purge (really deleting a trashed object, FEATURE-NEXTCLOUD-BACKEND.md) is held to the same rule: the
 # model that asked for the purge must not be able to approve it, over MCP or by elicitation. Only an owner in
 # the web UI (session cookie: web/api/outbox.py, board/routes.py) approves it.
-_WEB_ONLY_TOOLS = _MAIL_SEND_TOOLS | {t_trash_purge.TOOL}
+# file_store_switch (activate / rollback of a project's single master file store) is held to the same rule.
+_WEB_ONLY_TOOLS = _MAIL_SEND_TOOLS | {t_trash_purge.TOOL, t_switch.TOOL}
 _WEB_ONLY_REASON = {
     t_trash_purge.TOOL: (
         "approval_web_only: permanent radering ur soptunnan kan inte godkännas via MCP — "
+        "godkänn åtgärden i webbgränssnittet (utkorgen)"
+    ),
+    t_switch.TOOL: (
+        "approval_web_only: aktivering och återställning av fillagret kan inte godkännas via MCP — "
         "godkänn åtgärden i webbgränssnittet (utkorgen)"
     ),
 }
@@ -1701,6 +1708,68 @@ def file_store_health(project: str) -> dict:
     last write-and-read-back probe, free space, the file sync (paused? failing? how far behind), the write breaker and
     the failed file operations of the last day. `{active: false}` for a project that is not on the Nextcloud file store."""
     return _tool_call("file_store_health", project, _file_store_health_report)
+
+
+class _LazySync:
+    """The sync manager, built when first used: a project that is not on the file store never creates its tables."""
+
+    def __getattr__(self, name: str):
+        return getattr(_get_nc_sync(), name)
+
+
+_switch_limits = t_switch.Limits(time.monotonic)
+
+
+def _legacy_vault_trash(project: str) -> int:
+    """Old `store=vault` trash entries of a project: they cannot be restored once it is on the Nextcloud file store."""
+    rows = _get_trash().list_active(project, 1000, 0, include_incomplete=True)
+    return sum(1 for r in rows if r.get("store") == "vault")
+
+
+def _switch_deps() -> t_switch.Deps:
+    """The real collaborators of file_store_switch (the tests replace this function)."""
+    import secrets
+    from datetime import datetime, timezone
+
+    from .file_store_state import StateStore
+    from .search.nc_sync import SYNC_USER
+    from .web.acl_writer import AclWriter
+
+    return t_switch.Deps(
+        writer=AclWriter(config.CONFIG_DIR / "acl.yaml"), reload=reload_acl, files_for=lambda project: _get_nc_files(project, SYNC_USER),
+        sync=_LazySync(), state=StateStore(_data_dir() / "file-store"), outbox=_get_outbox(), memaix_cfg=lambda: config.load()["memaix"],
+        acl_now=lambda: Acl.from_config(config.load()["acl"]), legacy_trash=_legacy_vault_trash,
+        clock=lambda: datetime.now(timezone.utc), token=lambda: secrets.token_hex(16), limits=_switch_limits,
+    )
+
+
+@mcp.tool()
+def file_store_switch(project: str, action: str) -> dict:
+    """Move a project to (or back from) Nextcloud as its single master file store (owner only). Actions: status;
+    compare (read-only: reads both sides, green only at 100 % and no collisions); freeze / unfreeze (writes denied while
+    the files are compared and copied); resume_sync (lifts a pause after a refused login, after ONE successful login);
+    activate and rollback. activate and rollback change nothing by themselves: they queue a request in the outbox
+    (answer: pending=true, action_id, preview) that a person must approve in the web interface (the outbox page). It
+    cannot be approved over MCP, with outbox_approve or by a dialog, so do not retry: tell the person to open the
+    outbox. Activation needs a frozen project, a fresh green compare, a passing health probe and a backed-up vault;
+    rollback needs the project frozen and nothing newer in Nextcloud (else run the reverse migration first). Nothing
+    is ever deleted from the vault."""
+    user = _user()
+    _rl(user, project)
+    acl = _get_acl()
+    return _audited(user, project, "file_store_switch", t_switch.request, acl, user, project, action, deps=_switch_deps())
+
+
+def _execute_file_store_switch(
+    acl, user, project, action, *, _confirmed=False, _approved_by=None, _expires_at=None, _created_at=None,
+    vault_digest=None, root_etag=None, gone_digest=None,
+):
+    """Outbox executor for an APPROVED file_store_switch (outbox/execute.py). Not an MCP tool, and refuses to run unless
+    the outbox says it is confirmed: the approver (decided_by) must be an owner, the request younger than 24 h."""
+    return t_switch.execute(
+        acl, user, project, action, deps=_switch_deps(), approved_by=_approved_by, expires_at=_expires_at,
+        created_at=_created_at, _confirmed=_confirmed, vault_digest=vault_digest, root_etag=root_etag, gone_digest=gone_digest,
+    )
 
 
 @mcp.tool()
@@ -2326,7 +2395,9 @@ def files_write(
     for a project on the Nextcloud file store, where a write of unclear outcome is reported
     as `uncertain` and never repeated: check the file before you write again.
     """
-    fn = t_files_routed.dispatch(t_files_routed.legacy_write_file, t_files_routed.write_file, files_for=_nc_backend_for)
+    fn = t_files_routed.dispatch(
+        t_files_routed.legacy_write_file, t_files_routed.write_file, files_for=_nc_backend_for, writes=True,
+    )
     return _tool_call("files_write", project, fn, path, content, protected, create_only, if_match)
 
 
@@ -2980,7 +3051,7 @@ def nc_files_write(
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
-    fn = t_files_routed.dispatch(t_files_routed.legacy_nc_write_file, t_files_routed.nc_write_file)
+    fn = t_files_routed.dispatch(t_files_routed.legacy_nc_write_file, t_files_routed.nc_write_file, writes=True)
     return _audited(
         user, project, "nc_files_write", fn, acl, user, project, path, content, create_only, protected, if_match,
         _files=backend,
