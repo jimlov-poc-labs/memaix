@@ -210,12 +210,13 @@ class AccessAdmin:
         if files is None:
             return False, None
         folder = self._make_folder(name, files, owner_nc_user)
+        recorded, in_folder = (folder.files, True) if folder is not None and folder.folder else (files, False)
         try:
             def record(data: dict) -> None:
-                data["projects"][name]["files"] = folder.files if folder and folder.folder else files
+                data["projects"][name]["files"] = recorded
                 # A project created with a file area keeps user files there only.
                 data["projects"][name]["single_file_store"] = True
-                if folder and folder.folder:
+                if in_folder:
                     data["projects"][name]["file_store_active"] = True
 
             self._writer.update(record)

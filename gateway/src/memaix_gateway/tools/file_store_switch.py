@@ -551,23 +551,27 @@ def _check_activation(acl: Acl, project: str, deps: Deps, now: datetime, vault: 
     _require_health(files, deps)
 
 
+def _check_flip(proj: object, activating: bool, deps: Deps) -> dict:
+    """The checks of the ACL write itself, on the file as it is at that moment: the gate, a file area, the project's own
+    marker and freeze. Returns the project's entry."""
+    if not isinstance(proj, dict):
+        raise SwitchRefused(NOT_READY)
+    if activating:
+        _require_gate(deps)
+        if not proj.get("files") or proj.get("single_file_store") is not True:
+            raise SwitchRefused(NOT_READY)
+    if _flag(proj.get(file_store.ACTIVE_KEY)) == activating:
+        raise SwitchRefused(ALREADY_ACTIVE if activating else NOT_ACTIVE)
+    if not _flag(proj.get(file_store.FREEZE_KEY)):
+        raise SwitchRefused(NOT_FROZEN)
+    return proj
+
+
 def _flip(project: str, deps: Deps, *, activating: bool) -> None:
-    """The ONE acl.yaml write: re-checks the file as it is at this moment, then sets or clears the marker and always
-    removes the freeze."""
+    """The ONE acl.yaml write: re-checks, then sets or clears the marker and always removes the freeze."""
 
     def apply(data: dict) -> None:
-        proj = (data.get("projects") or {}).get(project)
-        if not isinstance(proj, dict):
-            raise SwitchRefused(NOT_READY)
-        if activating:
-            _require_gate(deps)
-            if not proj.get("files") or proj.get("single_file_store") is not True:
-                raise SwitchRefused(NOT_READY)
-        active, frozen = _flag(proj.get(file_store.ACTIVE_KEY)), _flag(proj.get(file_store.FREEZE_KEY))
-        if active == activating:
-            raise SwitchRefused(ALREADY_ACTIVE if activating else NOT_ACTIVE)
-        if not frozen:
-            raise SwitchRefused(NOT_FROZEN)
+        proj = _check_flip((data.get("projects") or {}).get(project), activating, deps)
         if activating:
             proj[file_store.ACTIVE_KEY] = True
         else:
