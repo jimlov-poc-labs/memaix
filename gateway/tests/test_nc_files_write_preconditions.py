@@ -80,7 +80,15 @@ def test_a_timeout_after_the_request_left_is_not_repeated():
     assert http.methods() == ["PUT"]
 
 
-def test_a_missing_folder_is_created_and_the_precondition_is_kept_on_the_second_put():
+@pytest.mark.parametrize("status", [404, 409])
+def test_a_guarded_write_into_a_missing_folder_makes_no_folders_and_is_stale(status):
+    http = Script(Resp(status), Resp(201), Resp(201))
+    with pytest.raises(PreconditionFailed):
+        adapter(http).write_file("d/a.md", "x", if_match=ETAG)
+    assert http.methods() == ["PUT"]  # no MKCOL: there is no file there that could match
+
+
+def test_a_missing_folder_is_still_created_for_an_unguarded_write():
     http = Script(Resp(409), Resp(201), Resp(201))
-    adapter(http).write_file("d/a.md", "x", if_match=ETAG)
-    assert [h for h in _put_headers(http) if h is not None] == [{"If-Match": ETAG}, {"If-Match": ETAG}]
+    adapter(http).write_file("d/a.md", "x")
+    assert http.methods() == ["PUT", "MKCOL", "PUT"]

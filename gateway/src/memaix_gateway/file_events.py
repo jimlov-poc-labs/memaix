@@ -9,8 +9,11 @@ is a length, `path` the client's own path, clipped. All SQL is parametrised.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import sqlite3
 import threading
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -21,8 +24,12 @@ RETENTION_DAYS = 400
 MAX_PATH_CHARS = 1024
 MAX_FIELD_CHARS = 200
 OP_WRITE = "write"
-OPS = frozenset({OP_WRITE, "create", "move", "delete", "restore", "purge"})  # move/delete/restore/purge: PR 5
+OPS = frozenset({OP_WRITE, "create", "move", "delete", "restore", "purge"})
 SOURCES = frozenset({"gateway", "human"})
+# Why an event has ok=0: the call was refused (denied), its outcome is unknown and must be checked by hand
+# (uncertain), or it failed for another reason (failed). None for ok=1.
+CAUSE_DENIED, CAUSE_UNCERTAIN, CAUSE_FAILED = "denied", "uncertain", "failed"
+CAUSES = frozenset({CAUSE_DENIED, CAUSE_UNCERTAIN, CAUSE_FAILED})
 
 
 def _now() -> datetime:
@@ -53,6 +60,7 @@ class FileEvent:
     bytes: int | None = None
     etag: str | None = None
     source: str = "gateway"
+    cause: str | None = None  # only with ok=False; one of CAUSES
 
 
 class FileEventStore:
@@ -109,23 +117,37 @@ class FileEventStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_file_events_project_ts ON file_events (project, ts)")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(file_events)")}
+            if "cause" not in columns:  # a database made by PR 4: add the column, keep every row
+                self._add_cause_column(conn)
             conn.commit()
+
+    @staticmethod
+    def _add_cause_column(conn: sqlite3.Connection) -> None:
+        """ALTER TABLE ... ADD COLUMN cause. Another process may have added it between our check and the ALTER:
+        that one error is the expected outcome of the race; any other database error is raised."""
+        try:
+            conn.execute("ALTER TABLE file_events ADD COLUMN cause TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
 
     def record(self, event: FileEvent) -> None:
         """Append one event. A row that does not fit the schema's vocabulary is refused (ValueError)."""
         if event.op not in OPS or event.source not in SOURCES:
             raise ValueError("unknown file event op or source")
         size = event.bytes if isinstance(event.bytes, int) and not isinstance(event.bytes, bool) and event.bytes >= 0 else None
+        cause = event.cause if not event.ok and event.cause in CAUSES else None
         row = (
             _iso(_now()), _clip(event.project, MAX_FIELD_CHARS), _clip(event.user, MAX_FIELD_CHARS),
             _clip(event.client_id, MAX_FIELD_CHARS) or "", _clip(event.tool, MAX_FIELD_CHARS), event.op,
             _clip(event.path, MAX_PATH_CHARS) or "", _clip(event.to_path, MAX_PATH_CHARS), size,
-            _clip(event.etag, MAX_FIELD_CHARS), event.source, 1 if event.ok else 0,
+            _clip(event.etag, MAX_FIELD_CHARS), event.source, 1 if event.ok else 0, cause,
         )
         with self._lock, closing(self._connect()) as conn:
             conn.execute(
-                "INSERT INTO file_events (ts, project, user, client_id, tool, op, path, to_path, bytes, etag, source, ok) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO file_events (ts, project, user, client_id, tool, op, path, to_path, bytes, etag, source, ok, cause) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 row,
             )
             conn.commit()
@@ -135,7 +157,7 @@ class FileEventStore:
         limit = max(1, min(int(limit), 1000))
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT id, ts, project, user, client_id, tool, op, path, to_path, bytes, etag, source, ok "
+                "SELECT id, ts, project, user, client_id, tool, op, path, to_path, bytes, etag, source, ok, cause "
                 "FROM file_events WHERE project = ? ORDER BY id DESC LIMIT ?",
                 (project, limit),
             ).fetchall()
@@ -143,7 +165,7 @@ class FileEventStore:
 
     def purge(self, retention_days: int = RETENTION_DAYS) -> int:
         """Delete events older than the retention (400 days); the number of rows removed. Called when the store
-        opens; a background loop is not part of this PR."""
+        opens and by purge_loop (once a day)."""
         cutoff = _iso(_now() - timedelta(days=retention_days))
         with self._lock, closing(self._connect()) as conn:
             n = conn.execute("DELETE FROM file_events WHERE ts < ?", (cutoff,)).rowcount
@@ -159,6 +181,7 @@ class EventFields(NamedTuple):
     op: str
     path: object
     bytes: int | None
+    to_path: object = None
 
 
 def _text_len(value: object) -> int | None:
@@ -194,9 +217,53 @@ def _fields_nc_generate_report(tail: tuple, kwargs: dict, result: object, ok: bo
     return EventFields(OP_WRITE, _arg(tail, 0), _result_int(result, "bytes", ok))
 
 
+def _fields_move(tail: tuple, kwargs: dict, result: object, ok: bool) -> EventFields:  # (from_path, to_path, ...)
+    return EventFields("move", _arg(tail, 0), None, _arg(tail, 1))
+
+
+def _fields_delete(tail: tuple, kwargs: dict, result: object, ok: bool) -> EventFields:  # (path, reason, ...)
+    return EventFields("delete", _arg(tail, 0), None)
+
+
+def _fields_restore(tail: tuple, kwargs: dict, result: object, ok: bool) -> EventFields:  # (trash_id, to_path)
+    shown = result.get("path") if ok and isinstance(result, dict) else _arg(tail, 1)
+    return EventFields("restore", shown, None)  # the trash id is not a path: a failed restore without to_path logs ""
+
+
 FILE_EVENT_HANDLERS = {
+    "files_move": _fields_move,
+    "nc_files_move": _fields_move,
+    "files_delete": _fields_delete,
+    "nc_files_delete": _fields_delete,
+    "trash_restore": _fields_restore,
     "files_write": _fields_files_write,
     "nc_files_write": _fields_nc_files_write,
     "nc_files_write_binary": _fields_nc_files_write_binary,
     "nc_generate_report": _fields_nc_generate_report,
 }
+
+
+PURGE_INTERVAL_S = 24 * 3600
+
+
+def purge_existing(db_path: Path) -> int:
+    """Purge the retention of the database at *db_path* if it exists; a missing file is NOT created. Never raises."""
+    try:
+        if not db_path.exists():
+            return 0
+        return FileEventStore.for_path(db_path).purge()
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).warning("file events: retention purge failed")
+        return 0
+
+
+async def purge_loop(db_path_fn: Callable[[], Path], *, interval_s: int = PURGE_INTERVAL_S) -> None:
+    """Background loop (server_http.py): once a day, delete events older than the retention. The database is only
+    touched when it exists (a gateway without a project on the Nextcloud file store never makes it). A failing tick
+    is logged and the next one runs; the loop ends when it is cancelled."""
+    while True:
+        try:
+            await asyncio.to_thread(lambda: purge_existing(db_path_fn()))
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).warning("file events: retention tick failed")
+        await asyncio.sleep(interval_s)

@@ -134,7 +134,8 @@ def _nc_delete_inverse(tail: tuple, kwargs: dict, result: dict) -> dict | None:
 
 def _vault_move_summary(tail: tuple, kwargs: dict, result: dict) -> str:
     res = result if _is_dict(result) else {}
-    return f"Flyttade {res.get('from', '?')} till {res.get('to', '?')} i valvet"
+    where = "" if "shares" in res else " i valvet"  # a routed files_move in Nextcloud answers like nc_files_move (shares)
+    return f"Flyttade {res.get('from', '?')} till {res.get('to', '?')}{where}"
 
 
 def _vault_move_inverse(tail: tuple, kwargs: dict, result: dict) -> dict | None:
@@ -149,7 +150,8 @@ def _vault_move_inverse(tail: tuple, kwargs: dict, result: dict) -> dict | None:
 
 def _vault_delete_summary(tail: tuple, kwargs: dict, result: dict) -> str:
     res = result if _is_dict(result) else {}
-    return f"Flyttade {res.get('original_path', '?')} i valvet till soptunnan"
+    where = "" if res.get("store") == "nextcloud" else " i valvet"  # a routed files_delete in Nextcloud
+    return f"Flyttade {res.get('original_path', '?')}{where} till soptunnan"
 
 
 # ------------------------------------------------------------------

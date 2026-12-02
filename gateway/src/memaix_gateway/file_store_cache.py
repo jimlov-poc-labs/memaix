@@ -165,6 +165,18 @@ class ReadCache:
             for kind in _META_KINDS:
                 self._drop((project, kind, rel))
 
+    def invalidate_tree(self, project: str, rel: str) -> None:
+        """A folder (or file) moved, was deleted or restored: forget the path itself, everything below it,
+        and what invalidate() forgets (the parent and the folders above)."""
+        if not isinstance(project, str) or not isinstance(rel, str):
+            return
+        norm = _norm(rel)
+        below = norm + "/"
+        self.invalidate(project, rel)
+        with self._lock:
+            for key in [k for k in self._data if k[0] == project and (k[2] == norm or k[2].startswith(below))]:
+                self._drop(key)
+
     def invalidate_project(self, project: str) -> None:
         with self._lock:
             self._gen += 1
