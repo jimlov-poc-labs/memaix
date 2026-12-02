@@ -155,7 +155,9 @@ def test_a_refused_probe_is_an_auth_error_after_one_request():
 def test_a_healthy_tick_probes_once_and_stores_the_result(rig):
     assert rig.monitor.tick("proj") == fh.OK
     row = _row(rig)
-    assert row["probe_ok"] == 1 and row["down_since"] is None and row["quota_used"] == 0
+    assert row["probe_ok"] == 1
+    assert row["down_since"] is None
+    assert row["quota_used"] == 0
     assert rig.nc.nodes[PROBE]["data"] == b"0" * 31 + b"1"
     assert rig.throttled == 3  # quota, write, read back: each behind the shared rate gate
     assert rig.sent == []
@@ -170,7 +172,8 @@ def test_the_next_ticks_cost_no_calls_until_the_probe_is_due(rig):
     assert rig.nc.calls == []
     rig.advance(fh.PROBE_INTERVAL_S)
     rig.monitor.tick("proj")
-    assert rig.nc.count("PUT") == 1 and rig.nc.count("DELETE") == 0
+    assert rig.nc.count("PUT") == 1
+    assert rig.nc.count("DELETE") == 0
 
 
 def test_a_probe_that_reads_back_something_else_is_a_problem(rig):
@@ -178,7 +181,9 @@ def test_a_probe_that_reads_back_something_else_is_a_problem(rig):
     rig.nc.get_body_for[PROBE] = b"not what was written"
     assert rig.monitor.tick("proj") == fh.PROBE_WRITE
     row = _row(rig)
-    assert row["probe_ok"] == 0 and row["kind"] == fh.PROBE_WRITE and row["down_since"] is not None
+    assert row["probe_ok"] == 0
+    assert row["kind"] == fh.PROBE_WRITE
+    assert row["down_since"] is not None
 
 
 def test_a_failing_probe_is_retried_every_minute_not_every_second(rig):
@@ -222,7 +227,8 @@ def test_a_refused_probe_pauses_the_project_with_one_request_and_alarms_at_once(
     assert rig.monitor.tick("proj") == fh.AUTH
     assert len(rig.nc.calls) == 1
     assert rig.manager.paused_reason("proj") == nc_sync.PAUSED_AUTH
-    assert [s for s, _b in rig.sent] and "auth" in rig.sent[0][1]
+    assert [s for s, _b in rig.sent]
+    assert "auth" in rig.sent[0][1]
     for _ in range(5):
         rig.advance(fh.PROBE_INTERVAL_S)
         assert rig.monitor.tick("proj") == fh.AUTH
@@ -271,7 +277,8 @@ def test_the_alarm_names_the_project_and_the_class_and_nothing_else(rig):
     rig.monitor.tick("proj")
     subject, body = rig.sent[0]
     text = subject + body
-    assert "proj" in text and fh.STORAGE in text
+    assert "proj" in text
+    assert fh.STORAGE in text
     for forbidden in ("nc.example.com", "memaix-proj", "remote.php", ".trash", "health.txt", "pw", "http"):
         assert forbidden not in text
 
@@ -291,7 +298,8 @@ def test_the_alarm_is_repeated_after_six_hours_and_a_recovery_is_announced(rig):
     rig.nc.status_for_put = None
     rig.advance(fh.TICK_S)
     assert rig.monitor.tick("proj") == fh.OK
-    assert len(rig.sent) == 3 and "recovered" in (rig.sent[2][0] + rig.sent[2][1]).lower()
+    assert len(rig.sent) == 3
+    assert "recovered" in (rig.sent[2][0] + rig.sent[2][1]).lower()
     rig.advance(fh.PROBE_INTERVAL_S)
     rig.monitor.tick("proj")
     assert len(rig.sent) == 3  # recovered is said once
@@ -317,7 +325,8 @@ def test_without_a_channel_nothing_is_marked_sent_and_nothing_crashes(rig):
     rig.send_result = True
     rig.advance(fh.ATTEMPT_SPACING_S + 1)
     rig.monitor.tick("proj")
-    assert len(rig.sent) == 1 and _row(rig)["alerted_at"] is not None
+    assert len(rig.sent) == 1
+    assert _row(rig)["alerted_at"] is not None
 
 
 def test_a_failing_channel_is_retried_later_not_every_minute(rig):
@@ -338,7 +347,8 @@ def test_a_failing_channel_is_retried_later_not_every_minute(rig):
     rig.send_error = None
     rig.advance(fh.ATTEMPT_SPACING_S)
     rig.monitor.tick("proj")
-    assert calls["n"] == 1 and len(rig.sent) == 1
+    assert calls["n"] == 1
+    assert len(rig.sent) == 1
 
 
 # ------------------------------------------------------------------ the report
@@ -351,9 +361,11 @@ def test_the_report_has_the_state_and_no_secret_and_makes_no_call(rig):
     write_breaker.DEFAULT.record_failure("proj", auth=True)
     out = rig.monitor.report("proj")
     assert rig.nc.calls == []
-    assert out["active"] is True and out["storage"] == "up"
+    assert out["active"] is True
+    assert out["storage"] == "up"
     assert out["quota"] == {"used": 100, "available": 900}
-    assert out["probe"]["ok"] is True and out["probe"]["age_s"] == 0
+    assert out["probe"]["ok"] is True
+    assert out["probe"]["age_s"] == 0
     assert out["write_breaker"]["open"] is True
     assert out["sync"]["paused_reason"] is None
     dumped = json.dumps(out)
@@ -365,7 +377,8 @@ def test_the_report_of_a_paused_project_says_why(rig):
     rig.manager.report_refusal("proj")
     rig.monitor.tick("proj")
     out = rig.monitor.report("proj")
-    assert out["storage"] == "down" and out["kind"] == fh.AUTH
+    assert out["storage"] == "down"
+    assert out["kind"] == fh.AUTH
     assert out["sync"]["paused_reason"] == "auth"
 
 
@@ -376,7 +389,8 @@ def test_the_table_is_created_idempotently_and_touches_nothing_else(tmp_path):
     with sqlite3.connect(db) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "file_store_health" in tables
-    assert "nc_tree" not in tables and "nc_sync_state" not in tables
+    assert "nc_tree" not in tables
+    assert "nc_sync_state" not in tables
 
 
 # ------------------------------------------------------------------ wired into the server: only active projects
@@ -460,7 +474,8 @@ def test_the_tool_needs_owner_and_asks_nothing_of_nextcloud(hub, monkeypatch):
     server._file_health_tick("proj")
     hub.nc.calls.clear()
     out = server.file_store_health("proj")
-    assert out["active"] is True and out["storage"] == "up"
+    assert out["active"] is True
+    assert out["storage"] == "up"
     assert hub.nc.calls == []
     monkeypatch.setenv("MEMAIX_USER", "bob")
     with pytest.raises(AccessDenied):
@@ -478,9 +493,10 @@ def test_the_tool_on_an_inactive_project_says_so_and_creates_nothing(hub):
 def test_the_tool_is_rate_limited(hub):
     hub.cfg.update(GATE_ON)
     hub.mark(**ACTIVE)
+    for _ in range(60):  # the per-user quota of a minute
+        server.file_store_health("proj")
     with pytest.raises(RuntimeError, match="rate_limited"):
-        for _ in range(500):
-            server.file_store_health("proj")
+        server.file_store_health("proj")
 
 
 def test_the_report_counts_the_last_day_of_failed_events(hub):

@@ -11,6 +11,7 @@ import requests
 from memaix_gateway import file_store, server, write_breaker
 from memaix_gateway.connectors.adapters import files_webdav as dav
 from memaix_gateway.write_breaker import BreakerOpen, WriteBreaker
+from tests.test_file_store_move_delete import live, world  # noqa: F401 - fixtures
 from tests.test_file_store_read_paths import ACTIVE, GATE_ON, env, on  # fixtures
 from tests.test_file_store_write_paths import _clean_hooks, _writes  # noqa: F401 - fixtures
 
@@ -103,6 +104,7 @@ def test_the_failure_table_is_bounded():
 
 def test_what_counts_as_a_failure():
     assert write_breaker.classify(dav.AuthRefused("x", 401)) == write_breaker.AUTH
+    assert write_breaker.classify(dav.AuthRefused("x", 403)) == write_breaker.FAILURE  # a folder or a lock can refuse: not a wrong login
     assert write_breaker.classify(dav.Unreachable("x")) == write_breaker.FAILURE
     assert write_breaker.classify(dav.TransportError("x")) == write_breaker.FAILURE
     assert write_breaker.classify(requests.ReadTimeout("t")) == write_breaker.FAILURE
@@ -198,3 +200,77 @@ def test_the_new_error_code_has_a_fixed_text():
     exc = file_store.FileStoreError("write_paused")
     assert exc.code == "write_paused"
     assert "paused" in exc.message
+
+
+# ------------------------------------------------------------------ a REAL refusal opens it, on every write path
+
+
+def _dav_methods(live):
+    return [m for m in live.nc.dav_methods() if m in ("MOVE", "PUT", "DELETE")]
+
+
+def test_a_refused_login_on_a_move_stops_the_next_move_and_delete(live):
+    live.nc.fail_move = 401
+    with pytest.raises(ValueError):
+        server.files_move("proj", "docs/a.md", "docs/c.md")
+    sent = _dav_methods(live)
+    assert sent == ["MOVE"]
+    with pytest.raises(ValueError, match="write_paused"):
+        server.files_move("proj", "docs/a.md", "docs/c.md")
+    with pytest.raises(ValueError, match="write_paused"):
+        server.files_delete("proj", "docs/a.md", "why")
+    assert _dav_methods(live) == sent
+
+
+def test_a_refused_login_on_a_delete_stops_the_next_one(live):
+    live.nc.fail_move = 401  # a delete is a move into the project's trash
+    with pytest.raises(ValueError):
+        server.files_delete("proj", "docs/a.md", "why")
+    sent = _dav_methods(live)
+    with pytest.raises(ValueError, match="write_paused"):
+        server.files_delete("proj", "docs/a.md", "why")
+    assert _dav_methods(live) == sent
+
+
+def test_a_refused_login_on_a_binary_write_stops_the_next_write(live, monkeypatch):
+    calls = []
+
+    def refused(*_a, **_k):
+        calls.append(1)
+        raise dav.AuthRefused("storage refused the request", 401)
+
+    monkeypatch.setattr(live.adapter, "write_binary", refused)
+    with pytest.raises(dav.AuthRefused):  # the legacy tool lets the adapter's error through
+        server.nc_files_write_binary("proj", "docs/b.bin", "aGk=")
+    with pytest.raises(ValueError, match="write_paused"):
+        server.nc_files_write_binary("proj", "docs/b.bin", "aGk=")
+    assert calls == [1]
+
+
+def test_a_refused_login_on_a_write_pauses_the_sync_and_nothing_is_tried_again(live):
+    from memaix_gateway.search import nc_sync
+
+    live.nc.fail_move = 401
+    with pytest.raises(ValueError):
+        server.files_move("proj", "docs/a.md", "docs/c.md")
+    sync = server._get_nc_sync()
+    assert sync.paused_reason("proj") == nc_sync.PAUSED_AUTH
+    sent = _dav_methods(live)
+    real = write_breaker.DEFAULT._clock
+    write_breaker.DEFAULT._clock = lambda: real() + write_breaker.AUTH_OPEN_S + 10  # long past the open time
+    try:
+        with pytest.raises(ValueError, match="write_paused"):
+            server.files_move("proj", "docs/a.md", "docs/c.md")
+    finally:
+        write_breaker.DEFAULT._clock = real
+    assert _dav_methods(live) == sent  # no trial while the project is paused for a refused login
+
+
+def test_a_broken_pause_check_fails_closed(on, monkeypatch):
+    def broken(_project):
+        raise RuntimeError("cannot tell")
+
+    monkeypatch.setattr(write_breaker.DEFAULT, "_is_auth_paused", broken)
+    with pytest.raises(ValueError, match="write_paused"):
+        server.files_write("proj", "docs/a.md", "x")
+    assert len(_writes(on)) == 0

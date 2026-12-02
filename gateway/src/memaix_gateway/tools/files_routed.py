@@ -205,6 +205,8 @@ def guarded(legacy: Callable, size_of: Callable[[tuple], int | None] | None = No
         acl.enforce(user, project, _ROLE)
         size = size_of(tail) if size_of is not None else None
         with nc_write_guard(acl, user, project, path, size=size) as target:
+            if active_cfg(acl, project) is not None and "_files" in kw:  # the legacy tool keeps only fixed texts: count what the adapter raises
+                kw = {**kw, "_files": wb.Tap(kw["_files"], project)}
             return legacy(acl, user, project, target, *tail, **kw)
 
     return call

@@ -18,3 +18,15 @@ def _reset_write_breaker():
     write_breaker.DEFAULT.reset()
     yield
     write_breaker.DEFAULT.reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_file_store_singletons():
+    """The sync manager and the health monitor are process-wide and remember refusals: no test may inherit another's."""
+    from memaix_gateway import server
+
+    server._nc_sync = None
+    server._file_health = None
+    yield
+    server._nc_sync = None
+    server._file_health = None

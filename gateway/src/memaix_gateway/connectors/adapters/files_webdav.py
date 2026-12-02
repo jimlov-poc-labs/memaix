@@ -587,6 +587,8 @@ class WebDavFilesAdapter:
     def _prepare_parents(self, rel: str, *, timeout=None) -> None:
         try:
             self._ensure_parents(rel, timeout=timeout)
+        except AuthRefused:
+            raise
         except Exception:  # noqa: BLE001 - requests errors embed the server URL
             raise AdapterError(_MSG_DEST_FOLDERS) from None
 
@@ -901,6 +903,8 @@ class WebDavFilesAdapter:
         if not parents_ready:
             try:
                 self._ensure_parents(dst_rel)
+            except AuthRefused:
+                raise  # a refused login is a different answer from a folder that cannot be made
             except Exception:  # noqa: BLE001 - requests errors embed the server URL
                 raise AdapterError(_MSG_DEST_FOLDERS) from None
         headers = {"Destination": destination, "Overwrite": "F"}
@@ -913,6 +917,8 @@ class WebDavFilesAdapter:
         code = resp.status_code
         if code in (201, 204):
             return
+        if code == 401:
+            raise self._fail_status(401)  # AuthRefused: the same answer as for every other request
         if code == 404:
             raise NotFound(_MSG_NOT_FOUND)
         if code == 412:

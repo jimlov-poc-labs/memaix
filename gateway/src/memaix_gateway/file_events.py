@@ -32,6 +32,11 @@ CAUSE_DENIED, CAUSE_UNCERTAIN, CAUSE_FAILED = "denied", "uncertain", "failed"
 CAUSES = frozenset({CAUSE_DENIED, CAUSE_UNCERTAIN, CAUSE_FAILED})
 
 
+def no_cause_counts() -> dict[str, int]:
+    """Every cause with a count of zero."""
+    return dict.fromkeys(sorted(CAUSES), 0)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
@@ -167,7 +172,7 @@ class FileEventStore:
         """How many failed events (ok=0) of one project in the last *window_s* seconds, by cause (every cause is present).
         A row without a cause (an old one) counts as failed."""
         since = _iso(_now() - timedelta(seconds=window_s))
-        counts = dict.fromkeys(sorted(CAUSES), 0)
+        counts = no_cause_counts()
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT COALESCE(cause, ?) AS c, COUNT(*) FROM file_events WHERE project=? AND ok=0 AND ts>=? GROUP BY c",

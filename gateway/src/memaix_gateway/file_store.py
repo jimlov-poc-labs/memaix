@@ -866,7 +866,7 @@ class NcStore(_Base):
                 real_a, real_b = self._spell(a), self._spell(b)
                 result = self._call(
                     nt.nc_files_move, self._acl, self._user, self._project, real_a, real_b, overwrite, check_references,
-                    protected, _files=self._files, _trash=trash, _client_id=client_id,
+                    protected, _files=wb.Tap(self._files, self._project), _trash=trash, _client_id=client_id,
                 )
             finally:  # in every outcome, an uncertain one included: both ends, and everything below a folder
                 self._drop(a, b, real_a, real_b)
@@ -887,7 +887,7 @@ class NcStore(_Base):
                 real = self._spell(path)
                 result = self._call(
                     nt.nc_files_delete, self._acl, self._user, self._project, real, reason, recursive, expected_count,
-                    protected, _files=self._files, _trash=trash, _client_id=client_id,
+                    protected, _files=wb.Tap(self._files, self._project), _trash=trash, _client_id=client_id,
                 )
             finally:
                 self._drop(path, real)
@@ -908,7 +908,7 @@ class NcStore(_Base):
                 given = None if to_path is None else self._spell(dest)
                 real = dest if given is None else given
                 result = self._call(
-                    nt.trash_restore, self._acl, self._user, self._project, trash_id, given, _files=self._files, _trash=trash,
+                    nt.trash_restore, self._acl, self._user, self._project, trash_id, given, _files=wb.Tap(self._files, self._project), _trash=trash,
                 )
             finally:
                 self._drop(dest, real)

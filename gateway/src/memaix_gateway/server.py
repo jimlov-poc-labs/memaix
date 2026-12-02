@@ -20,7 +20,7 @@ from typing import NoReturn
 
 from mcp.server.fastmcp import Context, FastMCP
 
-from . import config, vault_fs
+from . import config, vault_fs, write_breaker
 from .acl import AccessDenied, Acl, ServiceClient
 from .capabilities.catalog import register_defaults as _register_default_capabilities
 
@@ -756,6 +756,19 @@ def _get_file_health():
                 send=lazy_sender(config.load, lambda: _get_acl()),
             )
         return _file_health
+
+
+def _breaker_auth_paused(project: str) -> bool:
+    """The write breaker's question: is the sync of this (active) project paused for a refused login?"""
+    return bool(_get_nc_sync().paused_reason(project))
+
+
+def _breaker_refused(project: str) -> None:
+    """A refused login on a write: the same pause as one seen by the poller (saved, counted, alarmed by the health loop)."""
+    _get_nc_sync().report_refusal(project)
+
+
+write_breaker.set_hooks(_breaker_auth_paused, _breaker_refused)
 
 
 def _file_health_tick(project: str) -> str:
@@ -1670,10 +1683,13 @@ _HEALTH_ERRORS_WINDOW_S = 24 * 3600
 def _file_store_health_report(acl, user: str, project: str) -> dict:
     """The owner's report: nothing for a project that is not active (no table, no call), else what the probe and the sync
     have stored, plus the failed file events of the last day. Never a call to Nextcloud."""
+    acl.enforce(user, project, "owner")
     if not _nc_sync_project_active(acl, project):
         return {"active": False}
+    from .file_events import no_cause_counts
+
     out = _get_file_health().report(project)
-    counts = {"denied": 0, "uncertain": 0, "failed": 0}
+    counts = no_cause_counts()
     if _file_events_path().exists():  # opening the store would create the database
         counts = _get_file_events().cause_counts(project, _HEALTH_ERRORS_WINDOW_S)
     return {**out, "errors_24h": counts}
@@ -1684,7 +1700,7 @@ def file_store_health(project: str) -> dict:
     """Health of a project's Nextcloud file store (owner only, read-only, no secrets): whether the storage answers, the
     last write-and-read-back probe, free space, the file sync (paused? failing? how far behind), the write breaker and
     the failed file operations of the last day. `{active: false}` for a project that is not on the Nextcloud file store."""
-    return _tool_call("file_store_health", project, _file_store_health_report, need="owner")
+    return _tool_call("file_store_health", project, _file_store_health_report)
 
 
 @mcp.tool()

@@ -10,15 +10,25 @@ goes through; its result closes the breaker or opens it again. Reads are never s
 Only failures of the storage count (transport errors, a refused login). Answers about the request itself (exists,
 changed since read, not found, protected, ...) are neutral: one client's bad requests must not lock out the others.
 In process memory, per project, bounded: a restart starts closed (fail-open on restart is accepted, the first
-failures open it again within a few calls)."""
+failures open it again within a few calls).
+
+Two hooks tie it to the file sync (registered by server.py): while the sync is paused for a refused login
+(`is_auth_paused`, also true when the process has stopped all syncing) every write is refused and NO trial goes
+through (a trial would be one more wrong login every few minutes); a hook that fails counts as paused. A refused
+login (401) on a write calls `on_refused`, which pauses the sync through the same path as a refusal seen by the
+poller, so the pause is saved and the health alarm goes out. A 403 is not a wrong login (a folder or a lock can
+refuse): it counts like any other failure of the storage."""
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
 
 from .connectors.adapters import files_webdav as dav
+
+logger = logging.getLogger(__name__)
 
 THRESHOLD = 5
 OPEN_S = 30.0
@@ -35,7 +45,7 @@ class BreakerOpen(Exception):
 def classify(exc: BaseException) -> str:
     """How a failed write counts: AUTH (a refused login), FAILURE (the storage did not answer) or NEUTRAL."""
     if isinstance(exc, dav.AuthRefused):
-        return AUTH
+        return AUTH if exc.status == 401 else FAILURE
     if isinstance(exc, dav.TransportError):  # Unreachable is a TransportError
         return FAILURE
     if isinstance(exc, (dav.AdapterError, ValueError, dav.FileExists, dav.PreconditionFailed)):
@@ -51,13 +61,33 @@ def proves_the_storage_answers(exc: BaseException) -> bool:
 class WriteBreaker:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
+        self._is_auth_paused: Callable[[str], bool] | None = None
+        self._on_refused: Callable[[str], None] | None = None
         self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._open_until: dict[str, float] = {}
 
+    def set_hooks(
+        self, is_auth_paused: Callable[[str], bool] | None = None, on_refused: Callable[[str], None] | None = None
+    ) -> None:
+        self._is_auth_paused = is_auth_paused
+        self._on_refused = on_refused
+
+    def _refuse_while_auth_paused(self, project: str) -> None:
+        if self._is_auth_paused is None:
+            return
+        try:
+            paused = self._is_auth_paused(project)
+        except Exception:  # noqa: BLE001
+            raise BreakerOpen from None  # cannot tell: stay closed to writes
+        if paused:
+            raise BreakerOpen
+
     def check(self, project: str) -> None:
         """Raise BreakerOpen while the project is paused. When the open time is over exactly one caller gets
-        through (the trial); the others wait for its result."""
+        through (the trial); the others wait for its result. While the sync is paused for a refused login there is
+        no trial at all."""
+        self._refuse_while_auth_paused(project)
         with self._lock:
             until = self._open_until.get(project)
             if until is None:
@@ -93,10 +123,20 @@ class WriteBreaker:
         """Count the end of one write: None is a success, an exception counts as classify() says."""
         if exc is None or proves_the_storage_answers(exc):
             self.record_success(project)
-            return
+        else:
+            self.note_failure(project, exc)
+
+    def note_failure(self, project: str, exc: BaseException) -> None:
+        """Count an error of the storage (what classify() calls a failure or a refused login); anything else is not counted."""
         kind = classify(exc)
-        if kind != NEUTRAL:
-            self.record_failure(project, auth=kind == AUTH)
+        if kind == NEUTRAL:
+            return
+        self.record_failure(project, auth=kind == AUTH)
+        if kind == AUTH and self._on_refused is not None:
+            try:
+                self._on_refused(project)
+            except Exception:  # noqa: BLE001
+                logger.warning("write breaker: the refused login could not be passed on to the sync")
 
     def state(self, project: str) -> dict:
         with self._lock:
@@ -115,3 +155,33 @@ class WriteBreaker:
 
 
 DEFAULT = WriteBreaker()
+
+
+def set_hooks(is_auth_paused: Callable[[str], bool] | None = None, on_refused: Callable[[str], None] | None = None) -> None:
+    """Register the sync hooks on the process-wide breaker (server.py does this once)."""
+    DEFAULT.set_hooks(is_auth_paused, on_refused)
+
+
+class Tap:
+    """A files backend that counts what the adapter raises before a tool turns it into a plain ValueError (nc_trash and
+    the nc_* tools keep only fixed texts, so a refused login or a dead storage would otherwise go unseen).
+    Everything else is passed through untouched; a missing method is still a missing method (hasattr works)."""
+
+    def __init__(self, files: object, project: str) -> None:
+        self._files = files
+        self._project = project
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._files, name)
+        if not callable(attr):
+            return attr
+        project = self._project
+
+        def call(*args, **kwargs):
+            try:
+                return attr(*args, **kwargs)
+            except Exception as exc:
+                DEFAULT.note_failure(project, exc)
+                raise
+
+        return call
