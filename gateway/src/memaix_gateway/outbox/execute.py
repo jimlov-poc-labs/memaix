@@ -17,6 +17,7 @@ def _default_dispatch() -> dict[str, Callable]:
 
     return {
         "trash_purge": t_server._execute_trash_purge,
+        "file_store_switch": t_server._execute_file_store_switch,
         "email_send": t_email.email_send,
         "calendar_create": t_calendar.calendar_create,
         "calendar_update": t_calendar.calendar_update,
@@ -28,7 +29,7 @@ def _default_dispatch() -> dict[str, Callable]:
 
 # Tools whose executor needs to know WHO approved (not who queued): the approver and the action's expiry are
 # passed as _approved_by/_expires_at/_created_at from the claimed row (decided_by, expires_at, created_at).
-_APPROVER_AWARE = frozenset({"trash_purge"})
+_APPROVER_AWARE = frozenset({"trash_purge", "file_store_switch"})
 
 _LINK_KEYS = ("invite_url", "reset_url")
 

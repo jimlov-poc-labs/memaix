@@ -55,8 +55,14 @@ def _trash_purge(args: dict) -> str:
     return f"Rensa permanent ur soptunnan: {args.get('trash_id', '')}\nDetta tar bort objektet permanent"
 
 
+def _file_store_switch(args: dict) -> str:
+    """Generic text from the args alone; file_store_switch itself queues a richer preview built from the comparison."""
+    return f"Fillagret: {args.get('action', '')}"
+
+
 _RENDERERS = {
     "trash_purge": _trash_purge,
+    "file_store_switch": _file_store_switch,
     "email_send": _email_send,
     "calendar_create": _calendar,
     "calendar_update": _calendar,
