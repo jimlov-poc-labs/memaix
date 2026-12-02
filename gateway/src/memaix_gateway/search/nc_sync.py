@@ -50,6 +50,7 @@ DIRS_PER_PASS = 200
 FILES_PER_PASS = 20
 REINDEX_FILES_PER_CALL = 40
 PASS_SECONDS = 25.0
+REINDEX_PASS_SECONDS = 12.0  # a search_reindex call is a tool call: it answers well inside the client's timeout
 EMBED_PAUSE_S = 0.2  # at most 5 embedded files a second, so a first indexing never starves the gateway
 MAX_FILE_BYTES = vault_fs.MAX_WRITE_BYTES
 MAX_FILE_FAILURES = 3
@@ -302,6 +303,8 @@ class NcSyncer:
         path = _join(parent, name)
         is_dir = entry["type"] == "dir"
         if stored is not None and bool(stored[K_IS_DIR]) != is_dir:
+            if not stored[K_IS_DIR]:
+                self._unindex(path)
             self._remove(stored)
             stored = None
         quiet = parent in self._quiet
@@ -361,6 +364,8 @@ class NcSyncer:
             self._d.tree.set_status(self._project, path, nt.STATUS_OK, etag=entry["etag"])  # indexed_etag stays: listed again
             return
         status = self._file_status(path, entry)
+        if status != nt.STATUS_DIRTY:
+            self._unindex(path)  # now skipped (binary or too large): the old text must not stay searchable
         self._d.tree.put(self._project, self._row(path, entry, status))
         self._d.file_failures.pop((self._project, path), None)
         if not quiet:
@@ -426,7 +431,9 @@ class NcSyncer:
         except UnicodeDecodeError:
             self._settle_file(row, nt.STATUS_BINARY, row["etag"])
             return
-        except ValueError:  # a path the adapter refuses (reserved): this file only
+        except (dav.AuthRefused, dav.TransportError):
+            raise  # a refusal pauses the project, a transport error ends the pass and backs off: never one call per file
+        except (dav.AdapterError, ValueError):  # the server refused THIS file (500, locked, ...) or the path is reserved
             self._file_failed(row)
             return
         try:
@@ -441,7 +448,13 @@ class NcSyncer:
         if self._d.embedder is not None:
             self._d.sleep(EMBED_PAUSE_S)
 
+    def _unindex(self, path: str) -> None:
+        """No index entry for this file any more: what it held is replaced or no longer indexable."""
+        self._d.store.delete(self._project, SOURCE_FILE, _ref_of(path))
+
     def _settle_file(self, row: dict, status: str, etag: str) -> None:
+        if status != nt.STATUS_OK:
+            self._unindex(row["path"])
         self._d.tree.set_status(self._project, row["path"], status, etag=etag, indexed_etag=etag)
 
     def _file_failed(self, row: dict) -> None:
@@ -450,6 +463,7 @@ class NcSyncer:
         self._d.file_failures[key] = count
         logger.warning("nc sync: indexing of one file failed (%d of %d)", count, MAX_FILE_FAILURES)
         if count >= MAX_FILE_FAILURES:
+            self._unindex(row["path"])
             self._d.tree.set_status(self._project, row["path"], nt.STATUS_ERROR)
 
     def _emit(self, op: str, path: str, to_path: str | None, etag: str | None, size: int | None) -> None:
@@ -517,14 +531,14 @@ class SyncManager:
         finally:
             lock.release()
 
-    def _guarded(self, project: str, *, reindex: bool, file_limit: int | None = None) -> PassResult:
+    def _guarded(self, project: str, *, reindex: bool, file_limit: int | None = None, seconds: float = PASS_SECONDS) -> PassResult:
         """Run one pass; refusals pause, other failures back off. The result's state says which."""
         try:
             deps = _Deps(
                 _Throttled(self._files_for(project), self._gate), self._store, self._embedder_fn(), self._tree,
                 self._sink_for(project), self._sleep, self._file_failures,
             )
-            budget = _Budget(DIRS_PER_PASS, FILES_PER_PASS, self._clock() + PASS_SECONDS, self._clock)
+            budget = _Budget(DIRS_PER_PASS, FILES_PER_PASS, self._clock() + seconds, self._clock)
             result = NcSyncer(project, deps, budget).run(reindex=reindex, file_limit=file_limit)
         except dav.AuthRefused:
             self._on_refused(project)
@@ -559,11 +573,11 @@ class SyncManager:
             raise ValueError("the file sync is paused (the file store refused the login): fix the credentials and resume it first")
         lock = self._lock_for(project)
         if not lock.acquire(blocking=False):
-            return {"nextcloud": {"state": "busy"}, "partial": True, "next": CURSOR_CONTINUE}
+            return {"nextcloud": {"state": "busy"}, "partial": True, "next": cursor}  # the caller's own cursor: a reset that did not run is asked for again
         try:
             if cursor == "":
                 self._reset(project)
-            result = self._guarded(project, reindex=True, file_limit=REINDEX_FILES_PER_CALL)
+            result = self._guarded(project, reindex=True, file_limit=REINDEX_FILES_PER_CALL, seconds=REINDEX_PASS_SECONDS)
             if result.state in (STATE_PAUSED, STATE_FAILED):
                 raise ValueError("the file store did not answer: nothing was lost, try again later")
             if not result.partial:

@@ -265,15 +265,29 @@ def test_a_refusal_pauses_the_project_for_good_and_stops_at_the_first_call(rig):
     assert rig.nc.calls == []
 
 
-def test_a_refusal_in_the_middle_of_indexing_does_not_try_the_other_files(rig):
+def test_a_refusal_while_reading_files_stops_after_the_first_read(rig):
     for i in range(5):
-        rig.nc.put(f"f{i}.md", "x")
-    rig.manager.tick(P)  # lists the folder; indexes up to the first refusal below
-    rig.nc.put("g.md", "new")
-    rig.nc.status_for_all = 403
+        rig.nc.put(f"f{i}.md", f"text {i}")
+    rig.nc.status_for_get = 401  # the listing works, every file read is refused
+    assert rig.manager.tick(P) == "paused"
+    assert rig.nc.count("GET") == 1  # one refused read, never one per file
+    assert rig.tree.state(P)["paused_reason"] == "auth"
+    rig.nc.status_for_get = None
     rig.nc.calls.clear()
     assert rig.manager.tick(P) == "paused"
-    assert len(rig.nc.calls) == 1
+    assert rig.nc.calls == []
+
+
+def test_one_broken_file_does_not_stop_the_others(rig):
+    rig.nc.put("a.md", "aaa")
+    rig.nc.put("broken.md", "bbb")
+    rig.nc.put("c.md", "ccc")
+    rig.nc.fail_get_for = {"broken.md"}  # the server answers 500 for this file only
+    states = [rig.manager.tick(P) for _ in range(6)]
+    assert "failed" not in states
+    assert rig.refs() == ["a.md", "c.md"]
+    assert rig.tree.get(P, "broken.md")["status"] == nt.STATUS_ERROR
+    assert states[-1] == "idle"
 
 
 def test_three_refusals_stop_all_syncing_in_the_process(rig):
@@ -374,3 +388,47 @@ def test_a_refusal_is_its_own_adapter_error_class():
     with pytest.raises(dav.AuthRefused):
         ad.stat_info("/")
     assert issubclass(dav.AuthRefused, dav.AdapterError)
+
+
+# ------------------------------------------------------------------ a file that stops being indexable leaves the index
+
+
+def _indexed(rig, text: str = "findme old text"):
+    rig.nc.put("a.md", text)
+    rig.settle()
+    assert rig.refs() == ["a.md"]
+
+
+def test_a_file_that_becomes_too_large_leaves_the_index(rig):
+    _indexed(rig)
+    rig.nc.put("a.md", b"x" * (nc_sync.MAX_FILE_BYTES + 1))
+    rig.settle()
+    assert rig.refs() == []
+    assert rig.store.fts_search([P], ["file"], "findme", 5) == []
+
+
+def test_a_file_that_stops_being_text_leaves_the_index(rig):
+    _indexed(rig)
+    rig.nc.put("a.md", b"\xff\xfe\x00 not utf-8")
+    rig.settle()
+    assert rig.refs() == []
+
+
+def test_a_file_that_is_replaced_by_a_folder_leaves_the_index(rig):
+    _indexed(rig)
+    rig.nc.delete("a.md")
+    rig.nc.mkdir("a.md")
+    rig.nc.put("a.md/inner.md", "inside")
+    rig.settle()
+    assert rig.refs() == ["a.md/inner.md"]
+    assert rig.store.fts_search([P], ["file"], "findme", 5) == []
+
+
+def test_a_file_that_fails_three_times_leaves_the_index(rig):
+    _indexed(rig)
+    rig.nc.put("a.md", "changed but the server cannot hand it over")
+    rig.nc.fail_get_for = {"a.md"}
+    for _ in range(5):
+        rig.manager.tick(P)
+    assert rig.refs() == []
+    assert rig.tree.get(P, "a.md")["status"] == nt.STATUS_ERROR

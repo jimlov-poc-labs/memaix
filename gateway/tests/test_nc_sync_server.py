@@ -247,6 +247,18 @@ def test_reindex_of_a_paused_project_refuses_without_a_call(tree_env):
     assert tree_env.nc.calls == []
 
 
+def test_a_busy_project_gives_the_callers_own_cursor_back(tree_env):
+    _active(tree_env)
+    lock = server._get_nc_sync()._lock_for("proj")
+    with lock:
+        out = server.search_reindex("proj", "")
+    assert out["partial"] is True and out["next"] == ""  # the reset did not run: ask again from the start
+    assert tree_env.nc.calls == []
+    with lock:
+        again = server.search_reindex("proj", "continue")
+    assert again["next"] == "continue"
+
+
 def test_reindex_that_cannot_reach_the_store_keeps_the_index(tree_env):
     _active(tree_env)
     server.search_reindex("proj")

@@ -22,6 +22,7 @@ class FakeNcTree:
         self.calls: list[tuple[str, str]] = []
         self.status_for_all: int | None = None  # e.g. 401: every request is answered with this status
         self.fail_get_for: set[str] = set()
+        self.status_for_get: int | None = None  # GET only: PROPFIND still works
 
     # -- changing the tree (each change bumps the ETag of the node and every folder above it)
     def _bump(self, path: str) -> None:
@@ -107,6 +108,8 @@ class FakeNcTree:
         if method == "PROPFIND":
             return self._propfind(rel, kw.get("headers", {}).get("Depth", "0"))
         if method == "GET":
+            if self.status_for_get is not None:
+                return Resp(self.status_for_get)
             node = self.nodes.get(rel)
             if node is None or node["dir"] or rel in self.fail_get_for:
                 return Resp(404 if node is None else 500)
