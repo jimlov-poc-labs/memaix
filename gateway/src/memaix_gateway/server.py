@@ -735,6 +735,36 @@ def _nc_sync_projects() -> list[str]:
     return [p for p in names if _nc_sync_project_active(acl, p)]
 
 
+# --- Nextcloud health (PR 7): the probe, the alarm and the owner's report, only for an active project --------------
+
+_file_health = None
+_file_health_guard = threading.Lock()
+
+
+def _get_file_health():
+    """The process-wide health monitor. Building it creates file_store_health, so it is only asked for once a project is
+    active (the loop, the owner's report)."""
+    global _file_health
+    with _file_health_guard:
+        if _file_health is None:
+            from .file_store_health import HealthMonitor, HealthStore, lazy_sender
+            from .search.nc_sync import SYNC_USER
+
+            sync = _get_nc_sync()
+            _file_health = HealthMonitor(
+                sync=sync, files_for=lambda project: _get_nc_files(project, SYNC_USER), store=HealthStore(_get_search_store().db_path),
+                send=lazy_sender(config.load, lambda: _get_acl()),
+            )
+        return _file_health
+
+
+def _file_health_tick(project: str) -> str:
+    """One look at one project; refuses (and sends nothing, creates nothing) unless it is still active at this moment."""
+    if not _nc_sync_project_active(_get_acl(), project):
+        return "off"
+    return _get_file_health().tick(project)
+
+
 def _nc_sync_project_active(acl, project: str) -> bool:
     try:
         return t_files_routed.active_cfg(acl, project) is not None
@@ -1627,8 +1657,34 @@ def search_reindex(project: str, cursor: str = "") -> dict:
     sync = _get_nc_sync()
     if sync.paused_reason(project):  # refuse before anything is read or deleted: no call to Nextcloud
         raise ValueError("the file sync is paused (the file store refused the login): fix the credentials and resume it first")
+    if not cursor and sync.reindex_cooldown_left(project):  # before the vault part, which is the expensive one
+        from .search.nc_sync import REINDEX_COOLDOWN_MSG
+        raise ValueError(REINDEX_COOLDOWN_MSG)
     base = {"chunks": 0, "sources": 0} if cursor else reindex_project(_get_search_store(), _get_search_embedder(), acl, project, nc_active=True)
     return {**base, **sync.reindex(project, cursor)}
+
+
+_HEALTH_ERRORS_WINDOW_S = 24 * 3600
+
+
+def _file_store_health_report(acl, user: str, project: str) -> dict:
+    """The owner's report: nothing for a project that is not active (no table, no call), else what the probe and the sync
+    have stored, plus the failed file events of the last day. Never a call to Nextcloud."""
+    if not _nc_sync_project_active(acl, project):
+        return {"active": False}
+    out = _get_file_health().report(project)
+    counts = {"denied": 0, "uncertain": 0, "failed": 0}
+    if _file_events_path().exists():  # opening the store would create the database
+        counts = _get_file_events().cause_counts(project, _HEALTH_ERRORS_WINDOW_S)
+    return {**out, "errors_24h": counts}
+
+
+@mcp.tool()
+def file_store_health(project: str) -> dict:
+    """Health of a project's Nextcloud file store (owner only, read-only, no secrets): whether the storage answers, the
+    last write-and-read-back probe, free space, the file sync (paused? failing? how far behind), the write breaker and
+    the failed file operations of the last day. `{active: false}` for a project that is not on the Nextcloud file store."""
+    return _tool_call("file_store_health", project, _file_store_health_report, need="owner")
 
 
 @mcp.tool()

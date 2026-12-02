@@ -31,6 +31,7 @@ from typing import Protocol
 
 from . import config, vault_fs
 from . import file_store_cache as cache_mod
+from . import write_breaker as wb
 from .acl import AccessDenied, Acl
 from .connectors.adapters import files_webdav as dav
 from .tools import files as t_files
@@ -57,6 +58,7 @@ ROOT_OPS = frozenset({"list", "stat", "search"})  # ops that may address the pro
 OP_WRITE = "write"
 OP_MOVE, OP_DELETE, OP_RESTORE = "move", "delete", "restore"
 _PROTECTED, _NOT_TEXT, _INVALID_ARG = "protected", "not_text", "invalid_argument"  # error codes used in several places
+WRITE_PAUSED = "write_paused"  # the write breaker is open (write_breaker.py): fixed code, nothing was sent
 WRITE_OPS = frozenset({OP_WRITE, OP_MOVE, OP_DELETE, OP_RESTORE})
 
 # Fixed texts only: never a path, URL, account name or file content.
@@ -71,6 +73,7 @@ _MESSAGES = {
     "too_large": "too large",
     _NOT_TEXT: "not a UTF-8 text file: use nc_files_read_binary",
     "unavailable": "file storage unavailable",
+    WRITE_PAUSED: "writes are paused after repeated storage failures: nothing was sent, try again in a minute",
     "uncertain": "outcome unknown: check the file before retrying",
     "frozen": "this project's files are frozen for maintenance",
     "unsupported": "not supported by this file store",
@@ -581,6 +584,8 @@ def _map_dav_error(exc: Exception, *, write: bool = False) -> FileStoreError:
     response = getattr(exc, "response", None)
     if getattr(response, "status_code", None) == 404:
         return FileStoreError("not_found")
+    if isinstance(exc, dav.AuthRefused):
+        return FileStoreError("unavailable")  # a refused login is a definite no: nothing was written
     if write and not dav.never_sent(exc):
         return FileStoreError("uncertain")  # the request may have reached the server
     return FileStoreError("unavailable")
@@ -740,17 +745,30 @@ class NcStore(_Base):
             kwargs["create_only"] = True
         if if_match is not None:
             kwargs["if_match"] = if_match
+        self._breaker_check()
         try:
             self._files.write_file(path, text, **kwargs)
-        except dav.FileExists:
+        except dav.FileExists as exc:
+            wb.DEFAULT.settle(self._project, exc)
             raise FileStoreError("exists" if create_only else _PROTECTED) from None
-        except dav.PreconditionFailed:
+        except dav.PreconditionFailed as exc:
+            wb.DEFAULT.settle(self._project, exc)
             raise FileStoreError("stale") from None
         except Exception as exc:
+            wb.DEFAULT.settle(self._project, exc)
             raise _map_dav_error(exc, write=True) from None
+        else:
+            wb.DEFAULT.settle(self._project, None)
         finally:
             self._cache.invalidate(self._project, path)
         return WriteResult(path)
+
+    def _breaker_check(self) -> None:
+        """No write is sent while the write breaker of the project is open (fail closed, fixed error code)."""
+        try:
+            wb.DEFAULT.check(self._project)
+        except wb.BreakerOpen:
+            raise FileStoreError(WRITE_PAUSED) from None
 
     def search(self, query: str, rel: str = "") -> SearchResult:
         self._enforce()
@@ -821,12 +839,19 @@ class NcStore(_Base):
     def _call(self, fn, *args, **kwargs) -> dict:
         """One tools/nc_trash.py call. Its own errors are fixed texts and pass; anything else (a transport error that
         carries the server URL) becomes a fixed-text FileStoreError, 'uncertain' when the request may have reached it."""
+        self._breaker_check()
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
+        except nt.UncertainOutcome:
+            wb.DEFAULT.record_failure(self._project)  # the storage did not answer: counts like a failed write
+            raise
         except (ValueError, AccessDenied):
             raise
         except Exception as exc:
+            wb.DEFAULT.settle(self._project, exc)
             raise _map_dav_error(exc, write=True) from None
+        wb.DEFAULT.record_success(self._project)
+        return result
 
     def move(
         self, src: str, dst: str, *, overwrite: bool = False, check_references: bool = False, protected: bool = False,

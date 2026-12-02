@@ -68,6 +68,11 @@ _PROPS_BODY = (
     "<d:resourcetype/><d:getcontentlength/><d:getetag/><d:getlastmodified/><oc:fileid/></d:prop></d:propfind>"
 )
 
+_QUOTA_BODY = (
+    '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>'
+)
+_PROBE_TOKEN_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+
 # MKCOL on a folder another request is creating right now answers 423 Locked on
 # Nextcloud; retry briefly (the next MKCOL then reports 405 = exists).
 _MKCOL_ATTEMPTS = 5
@@ -94,6 +99,7 @@ class PreconditionFailed(Exception):
 # funnels its path through _safe_rel, which refuses it, so no tool (read, write,
 # search, share, move, delete, upload, report) can reach or write into it.
 TRASH_DIR = ".trash"
+PROBE_FILE = f"{TRASH_DIR}/_probe/health.txt"  # the only path the health probe ever writes
 
 # Hard caps: a runaway tree must fail closed, never be walked without limit.
 MAX_TREE_ENTRIES = 10_000
@@ -359,6 +365,10 @@ def _clean_modified(value: object) -> str | None:
 
 def _clean_fileid(value: object) -> str | None:
     return value if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 20 else None
+
+
+def _clean_quota(value: object) -> int | None:
+    return int(value) if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 18 else None
 
 
 def _prop_text(response, name: str) -> str | None:
@@ -786,6 +796,33 @@ class WebDavFilesAdapter:
                 continue
             children.append({"name": name, **row.info()})
         return own.info(), children
+
+    # -- health probe (PR 7): fixed path, fixed shape, no caller-supplied path ----------------------------------
+
+    def quota_info(self) -> dict:
+        """{"used", "available"} in bytes of the project's root (one Depth:0 PROPFIND); None for a value that is
+        missing, not a plain number or negative (Nextcloud answers a negative number for 'unknown/unlimited')."""
+        root = self._propfind_root("", "0", _QUOTA_BODY)
+        response = next((r for r in root if r.tag.endswith("response")), None)
+        if response is None:
+            raise AdapterError(_MSG_UNREADABLE_STORAGE)
+        return {"used": _clean_quota(_prop_text(response, "quota-used-bytes")), "available": _clean_quota(_prop_text(response, "quota-available-bytes"))}
+
+    def probe_put(self, token: str) -> None:
+        """Write *token* (32 lower-case hex characters, nothing else) to the one fixed probe file inside the
+        reserved .trash area, which is never listed, indexed or shown in a timeline. The same file is overwritten
+        every time: no delete (Nextcloud may keep a copy of each deleted file in its own recycle bin)."""
+        if not isinstance(token, str) or not _PROBE_TOKEN_RE.fullmatch(token):
+            raise ValueError("invalid probe token")
+        self._put(PROBE_FILE, token.encode("ascii"), PROBE_FILE, False)
+
+    def probe_get(self) -> str:
+        """What the probe file holds now (at most 64 bytes of ASCII); anything else is an error."""
+        data = self._get_bytes(PROBE_FILE, 64)
+        try:
+            return data.decode("ascii")
+        except UnicodeDecodeError:
+            raise AdapterError(_MSG_UNREADABLE_STORAGE) from None
 
     def _stat_rel(self, rel: str) -> dict | None:
         try:

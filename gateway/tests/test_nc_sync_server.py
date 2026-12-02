@@ -259,8 +259,9 @@ def test_a_busy_project_gives_the_callers_own_cursor_back(tree_env):
     assert again["next"] == "continue"
 
 
-def test_reindex_that_cannot_reach_the_store_keeps_the_index(tree_env):
+def test_reindex_that_cannot_reach_the_store_keeps_the_index(tree_env, monkeypatch):
     _active(tree_env)
+    monkeypatch.setattr(nc_sync, "REINDEX_COOLDOWN_S", 0.0)  # this test starts over twice on purpose
     server.search_reindex("proj")
     store = server._get_search_store()
     before = sorted(store.refs("proj", "file"))
@@ -315,3 +316,75 @@ def test_only_gateway_events_that_went_through_or_are_unclear_count_as_the_gatew
     assert events.has_recent_gateway("p", "failed.md", 120) is False
     assert events.has_recent_gateway("p", "unclear.md", 120) is True
     assert events.has_recent_gateway("p", "done.md", 120) is True
+
+
+# ------------------------------------------------------------------ cooldown of a reindex from the start (PR 7)
+
+
+def _finish_reindex(first):
+    out = first
+    while out["partial"]:
+        out = server.search_reindex("proj", "continue")
+    return out
+
+
+def test_a_second_reindex_from_the_start_is_refused_for_a_while_before_anything_runs(tree_env, monkeypatch):
+    _active(tree_env)
+    _finish_reindex(server.search_reindex("proj"))
+    calls_before = len(tree_env.nc.calls)
+    from memaix_gateway.search import index as index_mod
+
+    def boom(*_a, **_k):
+        raise AssertionError("the vault part must not run during the cooldown")
+
+    monkeypatch.setattr(index_mod, "reindex_project", boom)
+    server._rate_limiter._windows.clear()
+    with pytest.raises(ValueError, match="a few minutes"):
+        server.search_reindex("proj")
+    assert len(tree_env.nc.calls) == calls_before
+
+
+def test_continue_is_not_held_by_the_cooldown(tree_env, monkeypatch):
+    _active(tree_env)
+    for i in range(5):
+        tree_env.nc.put(f"n{i}.md", "x")
+    monkeypatch.setattr(nc_sync, "REINDEX_FILES_PER_CALL", 2)
+    first = server.search_reindex("proj")
+    assert first["partial"] is True
+    assert _finish_reindex(first)["partial"] is False
+
+
+def test_the_cooldown_ends(tree_env):
+    _active(tree_env)
+    _finish_reindex(server.search_reindex("proj"))
+    sync = server._get_nc_sync()
+    assert 0 < sync.reindex_cooldown_left("proj") <= nc_sync.REINDEX_COOLDOWN_S
+    real = sync._clock
+    sync._clock = lambda: real() + nc_sync.REINDEX_COOLDOWN_S + 1
+    server._rate_limiter._windows.clear()
+    assert sync.reindex_cooldown_left("proj") == 0
+    assert _finish_reindex(server.search_reindex("proj"))["partial"] is False
+
+
+def test_a_busy_project_does_not_use_up_the_cooldown(tree_env):
+    _active(tree_env)
+    sync = server._get_nc_sync()
+    with sync._lock_for("proj"):
+        assert server.search_reindex("proj", "")["next"] == ""
+    assert sync.reindex_cooldown_left("proj") == 0
+    _finish_reindex(server.search_reindex("proj"))
+
+
+def test_the_cooldown_is_per_project(tree_env):
+    _active(tree_env)
+    tree_env.mark("other", **ACTIVE)
+    _finish_reindex(server.search_reindex("proj"))
+    sync = server._get_nc_sync()
+    assert sync.reindex_cooldown_left("proj") > 0
+    assert sync.reindex_cooldown_left("other") == 0
+
+
+def test_a_project_off_the_file_store_has_no_cooldown(tree_env):
+    first = server.search_reindex("proj")
+    second = server.search_reindex("proj")
+    assert set(first) == set(second) == {"chunks", "sources"}

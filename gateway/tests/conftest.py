@@ -9,3 +9,12 @@ def _clear_free_window_cache():
     routes._free_cache.clear()
     yield
     routes._free_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_write_breaker():
+    from memaix_gateway import write_breaker
+
+    write_breaker.DEFAULT.reset()
+    yield
+    write_breaker.DEFAULT.reset()

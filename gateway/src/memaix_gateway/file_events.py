@@ -163,6 +163,21 @@ class FileEventStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def cause_counts(self, project: str, window_s: int) -> dict[str, int]:
+        """How many failed events (ok=0) of one project in the last *window_s* seconds, by cause (every cause is present).
+        A row without a cause (an old one) counts as failed."""
+        since = _iso(_now() - timedelta(seconds=window_s))
+        counts = dict.fromkeys(sorted(CAUSES), 0)
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT COALESCE(cause, ?) AS c, COUNT(*) FROM file_events WHERE project=? AND ok=0 AND ts>=? GROUP BY c",
+                (CAUSE_FAILED, project, since),
+            ).fetchall()
+        for cause, n in rows:
+            if cause in counts:
+                counts[cause] += n
+        return counts
+
     def has_recent_gateway(self, project: str, path: str, window_s: int) -> bool:
         """True when the gateway itself touched *path*, a folder above it or something below it within the last
         *window_s* seconds (the sync uses this to tell its own gateway's writes from changes made outside)."""

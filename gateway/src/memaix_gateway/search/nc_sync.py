@@ -61,6 +61,7 @@ GATEWAY_WINDOW_S = 120
 BACKOFF_BASE_S = 30.0
 BACKOFF_MAX_S = 600.0
 ALERT_AFTER_FAILURES = 6
+REINDEX_COOLDOWN_S = 300.0  # a reindex from the start (cursor "") at most this often per project
 AUTH_FAILURES_STOP_ALL = 3
 FILES_FAILING_STOP_PASS = 3  # different files failing the same way in one pass: stop the pass
 SMALL_ROOT_FILES = 5  # an empty answer for a root with more files than this is an error, not 'all deleted'
@@ -72,6 +73,9 @@ STATE_PAUSED, STATE_FAILED = "paused", "failed"
 K_FILEID, K_IS_DIR, K_MODIFIED, K_STATUS, K_INDEXED = "fileid", "is_dir", "modified", "status", "indexed_etag"
 
 EventSink = Callable[[str, str, str | None, str | None, int | None], None]  # op, path, to_path, etag, size
+
+
+REINDEX_COOLDOWN_MSG = "a reindex from the start was run a moment ago: wait a few minutes, or continue it with cursor='continue'"
 
 
 class SyncError(Exception):
@@ -115,6 +119,18 @@ class _Throttled:
     def read_text_conditional(self, path: str, max_bytes: int):
         self._gate.wait()
         return self._files.read_text_conditional(path, max_bytes, None)
+
+
+@dataclass(frozen=True)
+class SyncView:
+    """The sync's state of one project, as the health report reads it."""
+
+    paused_reason: str | None
+    stopped: bool
+    consecutive_failures: int
+    last_ok: str | None  # ISO time of the last pass that went through
+    backoff_s: int
+    oldest_dirty: str | None  # ISO time since when the oldest file has been waiting to be indexed
 
 
 @dataclass
@@ -546,6 +562,7 @@ class SyncManager:
         self._auth_failures = 0
         self._paused_here: set[str] = set()  # pauses that could not be saved: they hold in this process anyway
         self._file_failures: dict = {}
+        self._reindex_started: dict[str, float] = {}
 
     @property
     def tree(self) -> nt.NcTreeStore:
@@ -565,6 +582,30 @@ class SyncManager:
         if project in self._paused_here:
             return PAUSED_AUTH
         return self._tree.state(project)["paused_reason"]
+
+    def throttle(self) -> None:
+        """Wait for the process-wide rate gate: every other caller of Nextcloud (the health probe) goes through it."""
+        self._gate.wait()
+
+    def report_refusal(self, project: str) -> None:
+        """A caller outside the sync got 401/403: the same pause, and the same count towards stopping everything."""
+        self._on_refused(project)
+
+    def health_view(self, project: str) -> SyncView:
+        """What the sync knows, for the health report: reads only, never a call to Nextcloud."""
+        state = self._tree.state(project)
+        backoff = max(0.0, self._next_try.get(project, 0.0) - self._clock())
+        return SyncView(
+            self.paused_reason(project), self.stopped(), int(state["consecutive_failures"] or 0), state["last_ok"],
+            int(backoff), self._tree.oldest_dirty(project),
+        )
+
+    def reindex_cooldown_left(self, project: str) -> int:
+        """Seconds until search_reindex(cursor="") may start over for this project (0 = now)."""
+        started = self._reindex_started.get(project)
+        if started is None:
+            return 0
+        return max(0, int(started + REINDEX_COOLDOWN_S - self._clock() + 0.999))
 
     def tick(self, project: str) -> str:
         """One poll of one project: idle / partial / complete, or paused / backoff / busy / failed (no pass ran or it failed)."""
@@ -629,6 +670,9 @@ class SyncManager:
             return {"nextcloud": {"state": "busy"}, PASS_PARTIAL: True, "next": cursor}  # the caller's own cursor: a reset that did not run is asked for again
         try:
             if cursor == "":
+                if self.reindex_cooldown_left(project):
+                    raise ValueError(REINDEX_COOLDOWN_MSG)
+                self._reindex_started[project] = self._clock()
                 self._reset(project)
             result = self._guarded(project, reindex=True, file_limit=REINDEX_FILES_PER_CALL, seconds=REINDEX_PASS_SECONDS)
             if result.state in (STATE_PAUSED, STATE_FAILED):

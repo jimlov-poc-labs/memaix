@@ -22,6 +22,7 @@ from typing import Any
 
 from .. import file_store
 from .. import file_store_cache as cache_mod
+from .. import write_breaker as wb
 from ..acl import AccessDenied
 from ..file_events import CAUSE_DENIED, CAUSE_FAILED, CAUSE_UNCERTAIN
 from ..file_store import FileStoreError, NcStore, VaultStore
@@ -36,7 +37,7 @@ Limiter = Callable[[str, str], None]
 _PATH_SHOWN = 200
 _ROLE = "collaborator"
 LAYER_NEXTCLOUD = file_store.LAYER_NEXTCLOUD
-_WITH_PATH = frozenset({"unavailable", "uncertain"})
+_WITH_PATH = frozenset({"unavailable", "uncertain", file_store.WRITE_PAUSED})
 
 
 class WriteRefused(ValueError):
@@ -62,7 +63,7 @@ def tool_error(exc: FileStoreError, path: object = None) -> ValueError:
 
 _DENIED_CODES = frozenset({
     "reserved", "protected", "frozen", "policy_denied", "wrong_layer", "cross_store", "invalid_path", "invalid_argument",
-    "invalid_config", "legacy_trash", "not_found",
+    "invalid_config", "legacy_trash", "not_found", file_store.WRITE_PAUSED,
 })
 
 
@@ -180,10 +181,18 @@ def nc_write_guard(acl, user: str, project: str, path: object, *, size: int | No
         if r.layer != file_store.LAYER_NEXTCLOUD:
             raise FileStoreError("wrong_layer")
         file_store.check_policy(file_store.PolicyContext(project, user, file_store.OP_WRITE, r.rel, None, size, None, r.layer))
+        wb.DEFAULT.check(project)  # the write breaker: nothing is sent while the storage keeps failing
     except (FileStoreError, VaultPathError) as exc:
         raise WriteRefused(str(_as_tool_error(exc, path))) from None
+    except wb.BreakerOpen:
+        raise WriteRefused(str(tool_error(FileStoreError(file_store.WRITE_PAUSED), path))) from None
     try:
         yield r.rel
+    except Exception as exc:
+        wb.DEFAULT.settle(project, exc)
+        raise
+    else:
+        wb.DEFAULT.settle(project, None)
     finally:
         cache_mod.DEFAULT_CACHE.invalidate(project, r.rel)
 
