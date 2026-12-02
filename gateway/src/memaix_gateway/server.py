@@ -336,15 +336,15 @@ def _nc_backend_for(project: str, user: str):
 # Move, delete and restore (PR 5): a project that is not exactly gate-on and active gets the old function, called with
 # the very same arguments. Tools and undo executors use the same wrappers, so no path skips the router.
 _routed_files_move = t_files_routed.dispatch(
-    t_vault_trash.files_move, t_files_routed.move_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+    t_vault_trash.files_move, t_files_routed.move_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation, writes=True,
 )
 _routed_files_delete = t_files_routed.dispatch(
-    t_vault_trash.files_delete, t_files_routed.delete_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+    t_vault_trash.files_delete, t_files_routed.delete_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation, writes=True,
 )
-_routed_nc_move = t_files_routed.dispatch(t_nc_trash.nc_files_move, t_files_routed.nc_move_file, limiter=_rl_nc_mutation)
-_routed_nc_delete = t_files_routed.dispatch(t_nc_trash.nc_files_delete, t_files_routed.delete_file, limiter=_rl_nc_mutation)
+_routed_nc_move = t_files_routed.dispatch(t_nc_trash.nc_files_move, t_files_routed.nc_move_file, limiter=_rl_nc_mutation, writes=True)
+_routed_nc_delete = t_files_routed.dispatch(t_nc_trash.nc_files_delete, t_files_routed.delete_file, limiter=_rl_nc_mutation, writes=True)
 _routed_trash_restore = t_files_routed.dispatch(
-    t_vault_trash.trash_restore, t_files_routed.restore_entry, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+    t_vault_trash.trash_restore, t_files_routed.restore_entry, files_for=_nc_backend_for, limiter=_rl_nc_mutation, writes=True,
 )
 
 
@@ -2394,7 +2394,9 @@ def files_write(
     for a project on the Nextcloud file store, where a write of unclear outcome is reported
     as `uncertain` and never repeated: check the file before you write again.
     """
-    fn = t_files_routed.dispatch(t_files_routed.legacy_write_file, t_files_routed.write_file, files_for=_nc_backend_for)
+    fn = t_files_routed.dispatch(
+        t_files_routed.legacy_write_file, t_files_routed.write_file, files_for=_nc_backend_for, writes=True,
+    )
     return _tool_call("files_write", project, fn, path, content, protected, create_only, if_match)
 
 
@@ -3048,7 +3050,7 @@ def nc_files_write(
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
-    fn = t_files_routed.dispatch(t_files_routed.legacy_nc_write_file, t_files_routed.nc_write_file)
+    fn = t_files_routed.dispatch(t_files_routed.legacy_nc_write_file, t_files_routed.nc_write_file, writes=True)
     return _audited(
         user, project, "nc_files_write", fn, acl, user, project, path, content, create_only, protected, if_match,
         _files=backend,
