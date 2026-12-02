@@ -40,7 +40,7 @@ from starlette.responses import JSONResponse
 
 from ...acl import AccessDenied, Acl, ServiceClient
 from ...connectors.adapters.files_webdav import AdapterError, FileExists
-from ...file_events import EventFields
+from ...file_events import CAUSE_DENIED, CAUSE_FAILED, CAUSE_UNCERTAIN, EventFields
 from ...paths import validate_relative_path
 from ...tools.files_routed import WriteRefused, nc_write_guard
 
@@ -74,6 +74,12 @@ def _slot_semaphore() -> asyncio.Semaphore:
     if sem is None:
         sem = _slots[loop] = asyncio.Semaphore(MAX_CONCURRENT_UPLOADS)
     return sem
+
+
+# file event cause per refusal code (anything else: "failed"); an upstream error may have reached the server
+_DENY_CAUSES = {
+    "write_refused": CAUSE_DENIED, "bad_path": CAUSE_DENIED, "busy": CAUSE_DENIED, "upstream_error": CAUSE_UNCERTAIN,
+}
 
 
 class _Deny(Exception):
@@ -362,8 +368,10 @@ async def _put_checked(acl, sc: ServiceClient, project: str, backend, rel: str, 
         except (requests.RequestException, AdapterError) as exc:
             logger.warning("files upload upstream error: %s", type(exc).__name__)
             raise _Deny("upstream_error", 502, "upstream error") from exc
-    except _Deny:
-        _server()._record_file_event(sc.acts_as, project, TOOL_NAME, EventFields("create", rel, size), False, sc.client_id)
+    except _Deny as deny:
+        _server()._record_file_event(
+            sc.acts_as, project, TOOL_NAME, EventFields("create", rel, size), False, sc.client_id, _DENY_CAUSES.get(deny.code, CAUSE_FAILED),
+        )
         raise
 
 

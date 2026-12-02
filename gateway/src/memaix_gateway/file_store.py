@@ -23,6 +23,7 @@ carries them (PR 1 / PR 4).
 from __future__ import annotations
 
 import logging
+import threading
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -30,10 +31,12 @@ from typing import Protocol
 
 from . import config, vault_fs
 from . import file_store_cache as cache_mod
-from .acl import Acl
+from .acl import AccessDenied, Acl
 from .connectors.adapters import files_webdav as dav
 from .tools import files as t_files
 from .tools import nc_files as t_nc
+from .tools import nc_trash as nt
+from .tools import vault_trash as t_vault_trash
 from .tools.nc_trash import PROTECTED_OVERWRITE_MSG
 
 LAYER_NEXTCLOUD = "nextcloud"
@@ -52,8 +55,9 @@ MAX_READ_BYTES = 5 * 1024 * 1024
 READ_OPS = frozenset({"list", "stat", "read", "search"})
 ROOT_OPS = frozenset({"list", "stat", "search"})  # ops that may address the project root
 OP_WRITE = "write"
+OP_MOVE, OP_DELETE, OP_RESTORE = "move", "delete", "restore"
 _PROTECTED, _NOT_TEXT, _INVALID_ARG = "protected", "not_text", "invalid_argument"  # error codes used in several places
-WRITE_OPS = frozenset({OP_WRITE, "move", "delete", "restore"})
+WRITE_OPS = frozenset({OP_WRITE, OP_MOVE, OP_DELETE, OP_RESTORE})
 
 # Fixed texts only: never a path, URL, account name or file content.
 _MESSAGES = {
@@ -78,6 +82,10 @@ _MESSAGES = {
     "policy_denied": "the file policy refuses this write",
     "wrong_layer": "path belongs to the other file layer",
     "cross_store": "moved across stores is not supported",
+    "legacy_trash": (
+        "this entry is in the old vault trash, from before the project moved to Nextcloud: "
+        "it cannot be restored here; ask an admin"
+    ),
     "search_too_large": "too_large: narrow the path",
     "invalid_query": f"query must be 1-{dav.MAX_QUERY_CHARS} characters",
 }
@@ -237,8 +245,8 @@ def route(acl: Acl, project: str, path: object, *, op: str, memaix_cfg: dict | N
 
 def route_move(acl: Acl, project: str, src: object, dst: object, *, memaix_cfg: dict | None = None) -> tuple[Route, Route]:
     """Route both ends of a move; they must land in the same layer."""
-    a = route(acl, project, src, op="move", memaix_cfg=memaix_cfg)
-    b = route(acl, project, dst, op="move", memaix_cfg=memaix_cfg)
+    a = route(acl, project, src, op=OP_MOVE, memaix_cfg=memaix_cfg)
+    b = route(acl, project, dst, op=OP_MOVE, memaix_cfg=memaix_cfg)
     if a.layer != b.layer:
         raise FileStoreError("cross_store")
     return a, b
@@ -325,7 +333,7 @@ class FileStore(Protocol):
 class PolicyContext:
     project: str
     user: str
-    op: str  # "write" (move/delete join in PR 5)
+    op: str  # "write", "move" (rel = source, to_rel = target), "delete" or "restore" (rel = where it comes back)
     rel: str
     to_rel: str | None
     size: int | None  # UTF-8 bytes of what is written, None when not known beforehand
@@ -411,6 +419,9 @@ class _Base:
     def _policy(self, rel: str, size: int | None, create_only: bool) -> None:
         check_policy(PolicyContext(self._project, self._user, OP_WRITE, rel, None, size, True if create_only else None, self.layer))
 
+    def _policy_op(self, op: str, rel: str, to_rel: str | None = None) -> None:
+        check_policy(PolicyContext(self._project, self._user, op, rel, to_rel, None, None, self.layer))
+
 
 def _text_size(text: object) -> int:
     """UTF-8 size of a text to write, checked BEFORE any backend call; anything but text, or too much, is refused."""
@@ -428,6 +439,18 @@ def _text_size(text: object) -> int:
 def _no_etag(if_match: str | None) -> None:
     if if_match is not None:  # neither layer can honour it yet: refuse rather than ignore a precondition
         raise FileStoreError("unsupported")
+
+
+_PROJECT_LOCKS: dict[str, threading.Lock] = {}
+_PROJECT_LOCKS_GUARD = threading.Lock()
+
+
+def project_lock(project: str) -> threading.Lock:
+    """One in-process lock per project for the multi-step Nextcloud sequences we make ourselves (move with
+    overwrite, delete, restore; design 5.4). Taken only on the routed path. The gateway is one process, as for
+    vault_lock; a person editing in Nextcloud is covered by Overwrite: F and 412 instead."""
+    with _PROJECT_LOCKS_GUARD:
+        return _PROJECT_LOCKS.setdefault(project, threading.Lock())
 
 
 class VaultStore(_Base):
@@ -509,6 +532,29 @@ class VaultStore(_Base):
             raise FileStoreError("invalid_path") from None
         except OSError:
             raise FileStoreError("unavailable") from None
+
+
+    def move(self, src: str, dst: str, *, overwrite: bool = False, protected: bool = False, trash, client_id: str = "") -> dict:
+        """The vault move of the legacy tool, unchanged. In a project on the Nextcloud file store only state paths
+        reach it, and the legacy tool refuses those (their own tools manage them)."""
+        self._enforce()
+        a, b = self._route(src, OP_MOVE), self._route(dst, OP_MOVE)
+        self._policy_op(OP_MOVE, a, b)
+        return t_vault_trash.files_move(
+            self._acl, self._user, self._project, a, b, overwrite, protected, _trash=trash, _client_id=client_id,
+        )
+
+    def trash(
+        self, rel: str, reason: str, *, recursive: bool = False, expected_count: int | None = None, protected: bool = False,
+        trash, client_id: str = "",
+    ) -> dict:
+        self._enforce()
+        path = self._route(rel, OP_DELETE)
+        self._policy_op(OP_DELETE, path)
+        return t_vault_trash.files_delete(
+            self._acl, self._user, self._project, path, reason, recursive, expected_count, protected,
+            _trash=trash, _client_id=client_id,
+        )
 
 
 _OK, _SHADOWED, _UNUSABLE = "ok", "shadowed", "unusable"
@@ -732,3 +778,113 @@ class NcStore(_Base):
             if layer == LAYER_NEXTCLOUD:
                 out.append({**r, "path": "/".join(parts), "untrusted": True})
         return out
+
+
+    # -- move, delete (to .trash), restore ---------------------------------------------
+    # The sequences themselves (shares, pending record, MOVE with Overwrite: F, probe of an unclear outcome) are
+    # tools/nc_trash.py, unchanged. Here: the router, the policy hook, the project lock, the real spelling of names,
+    # fixed-text errors, and the cache. A MOVE or DELETE is never repeated: an unclear outcome stays 'uncertain'.
+
+    def _drop(self, *paths: str) -> None:
+        for p in dict.fromkeys(paths):
+            self._cache.invalidate_tree(self._project, p)
+
+    def _spell(self, rel: str) -> str:
+        """*rel* in the spelling the server has: a name with composed characters (å, é) may be stored decomposed
+        (NFD, macOS clients). Only such names cost a listing of their folder; an exact name wins, else the one
+        server name that is NFC-equal; otherwise the client's own spelling (the move then says 'not found')."""
+        real: list[str] = []
+        for part in rel.split("/"):
+            real.append(part if unicodedata.normalize("NFD", part) == part else self._server_name("/".join(real), part))
+        return "/".join(real)
+
+    def _server_name(self, parent: str, name: str) -> str:
+        try:
+            rows = self._raw_list(parent)
+        except dav.NotFound:
+            return name
+        except Exception as exc:
+            raise _map_dav_error(exc) from None
+        same: list[str] = []
+        for row in rows:
+            server_name = row.get("name")
+            try:
+                parts = clean_rel(server_name)
+            except FileStoreError:
+                continue
+            if len(parts) == 1 and parts[0] == name and isinstance(server_name, str):
+                same.append(server_name)
+        if name in same:
+            return name
+        return same[0] if len(same) == 1 else name
+
+    def _call(self, fn, *args, **kwargs) -> dict:
+        """One tools/nc_trash.py call. Its own errors are fixed texts and pass; anything else (a transport error that
+        carries the server URL) becomes a fixed-text FileStoreError, 'uncertain' when the request may have reached it."""
+        try:
+            return fn(*args, **kwargs)
+        except (ValueError, AccessDenied):
+            raise
+        except Exception as exc:
+            raise _map_dav_error(exc, write=True) from None
+
+    def move(
+        self, src: str, dst: str, *, overwrite: bool = False, check_references: bool = False, protected: bool = False,
+        trash, client_id: str = "",
+    ) -> dict:
+        self._enforce()
+        a, b = self._route(src, OP_MOVE), self._route(dst, OP_MOVE)
+        self._policy_op(OP_MOVE, a, b)
+        with project_lock(self._project):
+            real_a, real_b = a, b
+            try:
+                real_a, real_b = self._spell(a), self._spell(b)
+                result = self._call(
+                    nt.nc_files_move, self._acl, self._user, self._project, real_a, real_b, overwrite, check_references,
+                    protected, _files=self._files, _trash=trash, _client_id=client_id,
+                )
+            finally:  # in every outcome, an uncertain one included: both ends, and everything below a folder
+                self._drop(a, b, real_a, real_b)
+        if result.get("moved") is True:
+            result = {**result, "from": "/" + a, "to": "/" + b}  # NFC: what the search index and the undo use
+        return result
+
+    def trash(
+        self, rel: str, reason: str, *, recursive: bool = False, expected_count: int | None = None, protected: bool = False,
+        trash, client_id: str = "",
+    ) -> dict:
+        self._enforce()
+        path = self._route(rel, OP_DELETE)
+        self._policy_op(OP_DELETE, path)
+        with project_lock(self._project):
+            real = path
+            try:
+                real = self._spell(path)
+                result = self._call(
+                    nt.nc_files_delete, self._acl, self._user, self._project, real, reason, recursive, expected_count,
+                    protected, _files=self._files, _trash=trash, _client_id=client_id,
+                )
+            finally:
+                self._drop(path, real)
+        if result.get("deleted") is True:
+            result = {**result, "original_path": "/" + path}
+        return result
+
+    def restore(self, trash_id: str, to_path: str | None = None, *, trash) -> dict:
+        """Restore an entry of this project's Nextcloud trash. The ownership check (owner or the person who
+        deleted it) comes first; the destination is routed like any write."""
+        self._enforce()
+        rec = nt._owned_record(self._acl, self._user, self._project, trash_id, trash)
+        dest = self._route(rec["original_path"] if to_path is None else to_path, OP_RESTORE)
+        self._policy_op(OP_RESTORE, dest)
+        with project_lock(self._project):
+            real = dest
+            try:
+                given = None if to_path is None else self._spell(dest)
+                real = dest if given is None else given
+                result = self._call(
+                    nt.trash_restore, self._acl, self._user, self._project, trash_id, given, _files=self._files, _trash=trash,
+                )
+            finally:
+                self._drop(dest, real)
+        return result

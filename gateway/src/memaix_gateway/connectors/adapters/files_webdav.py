@@ -549,6 +549,8 @@ class WebDavFilesAdapter:
             return self._dav_retry("PUT", rel, data=data, headers=headers, timeout=WRITE_TIMEOUT)
 
         resp = attempt()
+        if resp.status_code in (404, 409) and if_match is not None:
+            raise PreconditionFailed(rel)  # no file there to match: never make folders for a guarded write
         if resp.status_code in (404, 409) and "/" in rel:
             self._prepare_parents(rel)
             resp = attempt()

@@ -735,6 +735,13 @@ def _trash_auto_purge_loop():
     )
 
 
+def _file_events_purge_loop():
+    """Retention of the file event log (400 days), once a day. Touches the database only if it exists."""
+    from .file_events import purge_loop
+
+    return purge_loop(_server._file_events_path)
+
+
 # (config-sektion, flagga, loop-fabrik) — ordningen avgör lindningsordningen.
 _BACKGROUND_LOOPS = (
     ("brief", "enabled", _brief_loop),
@@ -743,6 +750,7 @@ _BACKGROUND_LOOPS = (
     ("booking", "reminders_enabled", _reminders_loop),
     ("booking", "watch_enabled", _booking_watch_loop),
     ("trash", "auto_purge_enabled", _trash_auto_purge_loop),  # per project: acl.yaml trash_auto_purge (off unless true)
+    ("file_events", "purge_enabled", _file_events_purge_loop),  # only if the database exists
 )
 
 

@@ -317,8 +317,32 @@ def _rl_search(user: str, project: str) -> None:
         raise RuntimeError("rate_limited: search quota exceeded")
 
 
+_MUTATION_LIMIT_PER_MIN = 30  # a folder move or delete is one request per folder and per file (only the routed path)
+
+
+def _rl_nc_mutation(user: str, project: str) -> None:
+    """Lower, separate quota for routed Nextcloud move, delete and restore."""
+    if not _rate_limiter.check(f"files_mutation:{user}:{project}", limit=_MUTATION_LIMIT_PER_MIN, window_s=60):
+        raise RuntimeError("rate_limited: move/delete quota exceeded")
+
+
 def _nc_backend_for(project: str, user: str):
     return _get_nc_files(project, user)
+
+
+# Move, delete and restore (PR 5): a project that is not exactly gate-on and active gets the old function, called with
+# the very same arguments. Tools and undo executors use the same wrappers, so no path skips the router.
+_routed_files_move = t_files_routed.dispatch(
+    t_vault_trash.files_move, t_files_routed.move_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+)
+_routed_files_delete = t_files_routed.dispatch(
+    t_vault_trash.files_delete, t_files_routed.delete_file, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+)
+_routed_nc_move = t_files_routed.dispatch(t_nc_trash.nc_files_move, t_files_routed.nc_move_file, limiter=_rl_nc_mutation)
+_routed_nc_delete = t_files_routed.dispatch(t_nc_trash.nc_files_delete, t_files_routed.delete_file, limiter=_rl_nc_mutation)
+_routed_trash_restore = t_files_routed.dispatch(
+    t_vault_trash.trash_restore, t_files_routed.restore_entry, files_for=_nc_backend_for, limiter=_rl_nc_mutation,
+)
 
 
 def _audited(user: str, project: str, tool: str, fn, *args, idempotency_key: str | None = None, **kwargs):
@@ -356,20 +380,25 @@ def _audited(user: str, project: str, tool: str, fn, *args, idempotency_key: str
     except Exception as exc:
         _get_audit().log(user, project, tool, False, str(exc))
         if not isinstance(exc, AccessDenied):  # no row for a caller who may not write here at all
-            _maybe_record_file_event(user, project, tool, args[3:], kwargs, None, False)
+            _maybe_record_file_event(user, project, tool, args[3:], kwargs, None, False, exc)
         raise
+
+
+def _file_events_path() -> Path:
+    return Path(os.environ.get("MEMAIX_FILE_EVENTS_DB", str(_data_dir() / "memaix-file-events.db")))
 
 
 def _get_file_events():
     global _file_event_store
     if _file_event_store is None:
         from .file_events import FileEventStore
-        db_path = Path(os.environ.get("MEMAIX_FILE_EVENTS_DB", str(_data_dir() / "memaix-file-events.db")))
-        _file_event_store = FileEventStore.for_path(db_path)
+        _file_event_store = FileEventStore.for_path(_file_events_path())
     return _file_event_store
 
 
-def _record_file_event(user: str, project: str, tool: str, fields, ok: bool, client_id: str | None = None) -> None:
+def _record_file_event(
+    user: str, project: str, tool: str, fields, ok: bool, client_id: str | None = None, cause: str | None = None,
+) -> None:
     """Best-effort file event for a write to a project in nextcloud mode (gate exactly true AND the project active):
     any other project writes no row and opens no database, so nothing changes for them. Never raises."""
     try:
@@ -380,12 +409,15 @@ def _record_file_event(user: str, project: str, tool: str, fields, ok: bool, cli
         _get_file_events().record(FileEvent(
             project=project, user=user, tool=tool, op=fields.op, path=fields.path if isinstance(fields.path, str) else "", ok=ok,
             client_id=client_id if client_id is not None else _caller_client_id(), bytes=fields.bytes,
+            to_path=fields.to_path if isinstance(fields.to_path, str) else None, cause=cause,
         ))
     except Exception:
         logger.warning("file event recording failed for tool %r", tool)
 
 
-def _maybe_record_file_event(user: str, project: str, tool: str, tail: tuple, kwargs: dict, result, ok: bool) -> None:
+def _maybe_record_file_event(
+    user: str, project: str, tool: str, tail: tuple, kwargs: dict, result, ok: bool, exc: BaseException | None = None,
+) -> None:
     from .file_events import FILE_EVENT_HANDLERS
 
     handler = FILE_EVENT_HANDLERS.get(tool)
@@ -396,7 +428,7 @@ def _maybe_record_file_event(user: str, project: str, tool: str, tail: tuple, kw
     except Exception:
         logger.warning("file event fields failed for tool %r", tool)
         return
-    _record_file_event(user, project, tool, fields, ok)
+    _record_file_event(user, project, tool, fields, ok, cause=None if ok else t_files_routed.event_cause(exc))
 
 
 def _maybe_record_timeline(user: str, project: str, tool: str, tail: tuple, kwargs: dict, result) -> None:
@@ -534,13 +566,71 @@ def _reindex_deleted(project: str, result, source_type: str) -> None:
             index_delete(store, project, source_type, ref)
 
 
+def _routed_project(project: str) -> bool:
+    """True for a project in nextcloud mode (gate exactly true and the project active)."""
+    return t_files_routed.active_cfg(_get_acl(), project) is not None
+
+
+def _drop_refs_below(project: str, result, source_type: str, key: str) -> None:
+    """Remove the index refs of *source_type* at or below result[key] (a path)."""
+    from .search.index import index_delete
+
+    store = _get_search_store()
+    old = _ref_bare(result[key])
+    for ref in store.refs(project, source_type):
+        bare = _ref_bare(ref)
+        if bare == old or bare.startswith(old + "/"):
+            index_delete(store, project, source_type, ref)
+
+
+def _reindex_routed_move(user, project, result) -> None:
+    """A move in a project in nextcloud mode: its files are indexed as "file" (design decision 2); leftover "nc_file"
+    refs of the old place are dropped too. The paths in *result* are NFC, like the refs PR 4 writes."""
+    if not isinstance(result, dict) or not result.get("moved"):
+        return
+    layer = t_files_routed.routed_layer(_get_acl(), project, result.get("to"))
+    if layer is None or layer[0] != t_files_routed.LAYER_NEXTCLOUD:
+        return
+    _drop_refs_below(project, result, "nc_file", "from")
+    backend = _get_nc_files(project, user)
+    _reindex_moved(project, result, "file", lambda bare: backend.read_file("/" + bare))
+
+
+def _reindex_routed_delete(project: str, result) -> None:
+    if isinstance(result, dict) and result.get("deleted") is True:
+        _reindex_deleted(project, result, "file")
+        _reindex_deleted(project, result, "nc_file")
+
+
 def _reindex_nc_move(user, project, tail, kwargs, result) -> None:
+    if _routed_project(project):
+        _reindex_routed_move(user, project, result)
+        return
     backend = _get_nc_files(project, user)
     _reindex_moved(project, result, "nc_file", lambda bare: backend.read_file("/" + bare))
 
 
 def _reindex_nc_delete(user, project, tail, kwargs, result) -> None:
+    if _routed_project(project):
+        _reindex_routed_delete(project, result)
+        return
     _reindex_deleted(project, result, "nc_file")
+
+
+def _reindex_restored(user, project, tail, kwargs, result) -> None:
+    """A restore in a project in nextcloud mode puts a restored FILE back in the index (a folder comes back with the
+    next synchronisation, PR 6). No other project has a hook for trash_restore."""
+    if not _routed_project(project) or not isinstance(result, dict) or result.get("restored") is not True:
+        return
+    if result.get("kind") != "file":
+        return
+    layer = t_files_routed.routed_layer(_get_acl(), project, result.get("path"))
+    if layer is None or layer[0] != t_files_routed.LAYER_NEXTCLOUD:
+        return
+    from .search.index import index_upsert
+
+    text = _get_nc_files(project, user).read_file("/" + layer[1])
+    index_upsert(_get_search_store(), _get_search_embedder(), project, "file", layer[1], layer[1], text)
 
 
 def _read_vault_text(project: str, bare: str) -> str:
@@ -549,10 +639,16 @@ def _read_vault_text(project: str, bare: str) -> str:
 
 
 def _reindex_vault_move(user, project, tail, kwargs, result) -> None:
+    if _routed_project(project):
+        _reindex_routed_move(user, project, result)
+        return
     _reindex_moved(project, result, "file", lambda bare: _read_vault_text(project, bare))
 
 
 def _reindex_vault_delete(user, project, tail, kwargs, result) -> None:
+    if _routed_project(project):
+        _reindex_routed_delete(project, result)
+        return
     _reindex_deleted(project, result, "file")
 
 
@@ -562,6 +658,7 @@ SEARCH_REINDEX_HOOKS = {
     "nc_files_delete": _reindex_nc_delete,
     "files_move": _reindex_vault_move,
     "files_delete": _reindex_vault_delete,
+    "trash_restore": _reindex_restored,
 }
 
 
@@ -612,7 +709,7 @@ def _get_notify():
 def _undo_nc_files_move(acl, user, project, **args):
     """timeline_undo executor: the inverse move, through the same tool (so the
     role, protected-path and .trash checks apply), plus the search-index update."""
-    result = t_nc_trash.nc_files_move(
+    result = _routed_nc_move(
         acl, user, project, args["from_path"], args["to_path"], False, False, bool(args.get("protected")),
         _files=_get_nc_files(project, user), _trash=_get_trash(), _client_id=_caller_client_id(),
     )
@@ -623,7 +720,7 @@ def _undo_nc_files_move(acl, user, project, **args):
 def _undo_files_move(acl, user, project, **args):
     """timeline_undo executor for files_move: the inverse move through the same tool
     (role, protected-path, state and .trash checks apply), plus the search-index update."""
-    result = t_vault_trash.files_move(
+    result = _routed_files_move(
         acl, user, project, args["from_path"], args["to_path"], False, bool(args.get("protected")),
         _trash=_get_trash(), _client_id=_caller_client_id(),
     )
@@ -633,7 +730,7 @@ def _undo_files_move(acl, user, project, **args):
 
 def _undo_trash_restore(acl, user, project, **args):
     """The record says which layer the object is in; the Nextcloud backend is built only for a Nextcloud entry."""
-    return t_vault_trash.trash_restore(
+    return _routed_trash_restore(
         acl, user, project, args["trash_id"], None, _trash=_get_trash(), _nc_files=lambda: _get_nc_files(project, user),
     )
 
@@ -2074,7 +2171,7 @@ def files_move(
     symbolic links. Paths under decisions/ or agent/ and files named *-approved* or
     *-draft-N* need protected=true. `.trash` is reserved."""
     return _tool_call(
-        "files_move", project, t_vault_trash.files_move, from_path, to_path, overwrite, protected,
+        "files_move", project, _routed_files_move, from_path, to_path, overwrite, protected,
         _trash=_get_trash(), _client_id=_caller_client_id(),
     )
 
@@ -2093,7 +2190,7 @@ def files_delete(
     symbolic links. Paths under decisions/ or agent/ and files named *-approved* or
     *-draft-N* need protected=true."""
     return _tool_call(
-        "files_delete", project, t_vault_trash.files_delete, path, reason, recursive, expected_count, protected,
+        "files_delete", project, _routed_files_delete, path, reason, recursive, expected_count, protected,
         _trash=_get_trash(), _client_id=_caller_client_id(),
     )
 
@@ -2781,7 +2878,7 @@ def nc_files_move(
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
-        user, project, "nc_files_move", t_nc_trash.nc_files_move, acl, user, project, from_path, to_path, overwrite,
+        user, project, "nc_files_move", _routed_nc_move, acl, user, project, from_path, to_path, overwrite,
         check_references, protected, _files=backend, _trash=_get_trash(), _client_id=_caller_client_id(),
     )
 
@@ -2802,7 +2899,7 @@ def nc_files_delete(
     acl = _get_acl()
     backend = _get_nc_files(project, user)
     return _audited(
-        user, project, "nc_files_delete", t_nc_trash.nc_files_delete, acl, user, project, path, reason, recursive,
+        user, project, "nc_files_delete", _routed_nc_delete, acl, user, project, path, reason, recursive,
         expected_count, protected, _files=backend, _trash=_get_trash(), _client_id=_caller_client_id(),
     )
 
@@ -2833,7 +2930,7 @@ def trash_restore(project: str, trash_id: str, to_path: str | None = None) -> di
     _rl(user, project)
     acl = _get_acl()
     return _audited(
-        user, project, "trash_restore", t_vault_trash.trash_restore, acl, user, project, trash_id, to_path,
+        user, project, "trash_restore", _routed_trash_restore, acl, user, project, trash_id, to_path,
         _trash=_get_trash(), _nc_files=lambda: _get_nc_files(project, user),
     )
 

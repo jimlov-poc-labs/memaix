@@ -113,6 +113,11 @@ MOVE_TOO_LARGE_MSG = (
 )
 
 
+class UncertainOutcome(ValueError):
+    """A move, delete or restore whose outcome is unknown (the storage did not answer). Same text as a
+    plain ValueError; the class lets the file event log tell it from a refusal. Never repeated."""
+
+
 def _storage_error(exc: Exception) -> ValueError | None:
     """The fixed ValueError for an adapter error, or None for anything else."""
     if isinstance(exc, NotFound):
@@ -280,7 +285,7 @@ def _move_to_trash(files, trash, project: str, trash_id: str, rel: str, trash_pa
             return  # the move happened despite the error: carry on and activate the record
         shares = f"{revoked} share links were revoked; " if revoked else ""
         if state == UNKNOWN:
-            raise ValueError(
+            raise UncertainOutcome(
                 f"{shares}the move to the trash may or may not have happened (the state is uncertain); "
                 "a pending trash entry was kept (see trash_list); check the file before trying again, or ask an admin"
             ) from None
@@ -479,7 +484,7 @@ def _settle_failed_move(files, src: str, dst: str, exc: Exception, replaced: str
         raise ValueError(f"not found{note}") from None
     if state == NOT_MOVED:
         raise ValueError(f"{_fixed(exc, 'the move failed')}{note}") from None
-    raise ValueError(
+    raise UncertainOutcome(
         f"the move may or may not have happened (the state is uncertain); check the files before trying again{note}"
     ) from None
 
@@ -611,7 +616,7 @@ def _restore_failure(_files, rec: dict, dest: str, exc: Exception) -> tuple[Exce
     state = _probe_move(lambda: _files.stat_trash(rec["trash_path"]), lambda: _files.stat(dest), uncertain=_uncertain(exc))
     if state == UNKNOWN:
         # keep the claim: it turns "stale" after 5 minutes and can then be retried
-        return ValueError(
+        return UncertainOutcome(
             "the restore may or may not have happened (the state is uncertain); "
             "check the files before trying again, or ask an admin"
         ), True

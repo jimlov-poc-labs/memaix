@@ -443,6 +443,11 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   `*-draft-N*`) kräver `protected=true` för att skriva över. Blir utfallet oklart (timeout efter att anropet gått
   iväg) svarar verktyget `uncertain` och upprepar aldrig skrivningen: kontrollera filen med `files_stat` innan du
   skriver igen. Båda nya argumenten nekas för projekt som inte är aktiverade.
+  Flytt, radering och återställning: `files_move`/`nc_files_move`, `files_delete`/`nc_files_delete` och `trash_restore`
+  går då mot Nextcloud (radering = flytt till projektets `.trash` i 14 dagar, som förut). Båda ändar av en flytt måste ligga i
+  samma lager: flytt mellan Nextcloud och `memory/`/`backlog/`/`pm/` nekas. Ett projekt som fryses nekar flytt, radering och
+  återställning. Svarar lagringen inte (oklart utfall) upprepas aldrig flytten eller raderingen: kontrollera med `files_stat`
+  och `trash_list`. Gamla poster i valvets soptunna (från före aktiveringen) kan inte återställas; be en administratör.
 - **Publik länk:** `nc_files_write` skapar ingen länk. Anropa `nc_share_link(project, path, expire_days)`
   efteråt med samma sökväg. Alltid skrivskyddad, alltid utgångsdatum (standard 7 dagar, högst 90),
   bara projektägare. Alla med länken kan läsa innehållet, så skapa en bara när ägaren ber om det,

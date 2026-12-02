@@ -22,10 +22,13 @@ from typing import Any
 
 from .. import file_store
 from .. import file_store_cache as cache_mod
+from ..acl import AccessDenied
+from ..file_events import CAUSE_DENIED, CAUSE_FAILED, CAUSE_UNCERTAIN
 from ..file_store import FileStoreError, NcStore, VaultStore
 from ..vault_fs import VaultPathError
 from . import files as t_files
 from . import nc_files as t_nc
+from . import nc_trash as nt
 
 _log = logging.getLogger(__name__)
 FilesFor = Callable[[], Any]
@@ -40,12 +43,37 @@ class WriteRefused(ValueError):
     """nc_write_guard refused the write (router, frozen project or policy). The text is fixed: no path or content."""
 
 
+class ToolError(ValueError):
+    """The client-facing text of a FileStoreError (a ValueError, as the tools always raised). `code` is the
+    FileStoreError code, so the file event log can tell a refusal from an unclear outcome."""
+
+    def __init__(self, text: str, code: str) -> None:
+        super().__init__(text)
+        self.code = code
+
+
 def tool_error(exc: FileStoreError, path: object = None) -> ValueError:
     """The client-facing error for a refusal: a fixed text, plus the client's own path when the
     outcome is 'unavailable' or 'uncertain' (so it knows which file to look at)."""
     if exc.code in _WITH_PATH and isinstance(path, str):
-        return ValueError(f"{exc.code}: {path[:_PATH_SHOWN]!r}: {exc.message}")
-    return ValueError(exc.message)
+        return ToolError(f"{exc.code}: {path[:_PATH_SHOWN]!r}: {exc.message}", exc.code)
+    return ToolError(exc.message, exc.code)
+
+
+_DENIED_CODES = frozenset({
+    "reserved", "protected", "frozen", "policy_denied", "wrong_layer", "cross_store", "invalid_path", "invalid_argument",
+    "invalid_config", "legacy_trash", "not_found",
+})
+
+
+def event_cause(exc: BaseException | None) -> str:
+    """Why a file event has ok=0: 'uncertain' (the outcome is unknown, check before trying again), 'denied' (a rule
+    refused the call before anything was sent) or 'failed' (anything else)."""
+    if isinstance(exc, nt.UncertainOutcome) or getattr(exc, "code", None) == "uncertain":
+        return CAUSE_UNCERTAIN
+    if isinstance(exc, (WriteRefused, AccessDenied)) or getattr(exc, "code", None) in _DENIED_CODES:
+        return CAUSE_DENIED
+    return CAUSE_FAILED
 
 
 def _pick(acl, user: str, project: str, path: object, op: str, files: FilesFor, cfg: dict):
@@ -192,6 +220,96 @@ def search_files(
         raise _as_tool_error(exc, path) from None
 
 
+# ------------------------------------------------------------------ move, delete, restore (PR 5)
+
+
+def _nc_only(store, limiter: Limiter | None, user: str, project: str) -> None:
+    if store.layer == file_store.LAYER_NEXTCLOUD and limiter is not None:
+        limiter(user, project)  # a folder move or delete is one request per folder and per file
+
+
+def _move(
+    acl, user: str, project: str, from_path: str, to_path: str, overwrite: bool, check_references: bool, protected: bool,
+    *, files: FilesFor, cfg: dict, limiter: Limiter | None, trash, client_id: str,
+) -> dict:
+    """Both ends go through the router: they must land in the same layer, a frozen project refuses, and a path
+    the router refuses never reaches a store."""
+    try:
+        file_store.route_move(acl, project, from_path, to_path, memaix_cfg=cfg)
+        store, _ = _pick(acl, user, project, from_path, file_store.OP_MOVE, files, cfg)
+        _nc_only(store, limiter, user, project)
+        if isinstance(store, NcStore):
+            return store.move(
+                from_path, to_path, overwrite=overwrite, check_references=check_references, protected=protected,
+                trash=trash, client_id=client_id,
+            )
+        return store.move(from_path, to_path, overwrite=overwrite, protected=protected, trash=trash, client_id=client_id)
+    except (FileStoreError, VaultPathError) as exc:
+        raise _as_tool_error(exc, from_path) from None
+
+
+def move_file(
+    acl, user: str, project: str, from_path: str, to_path: str, overwrite: bool = False, protected: bool = False,
+    *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, _trash=None, _client_id: str = "", **_ignored,
+) -> dict:
+    """files_move on a project in nextcloud mode."""
+    return _move(
+        acl, user, project, from_path, to_path, overwrite, False, protected,
+        files=files, cfg=cfg, limiter=limiter, trash=_trash, client_id=_client_id,
+    )
+
+
+def nc_move_file(
+    acl, user: str, project: str, from_path: str, to_path: str, overwrite: bool = False, check_references: bool = False,
+    protected: bool = False, *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, _trash=None,
+    _client_id: str = "", **_ignored,
+) -> dict:
+    """nc_files_move on a project in nextcloud mode."""
+    return _move(
+        acl, user, project, from_path, to_path, overwrite, check_references, protected,
+        files=files, cfg=cfg, limiter=limiter, trash=_trash, client_id=_client_id,
+    )
+
+
+def delete_file(
+    acl, user: str, project: str, path: str, reason: str, recursive: bool = False, expected_count: int | None = None,
+    protected: bool = False, *, files: FilesFor, cfg: dict, limiter: Limiter | None = None, _trash=None,
+    _client_id: str = "", **_ignored,
+) -> dict:
+    """files_delete and nc_files_delete on a project in nextcloud mode: the object goes to the project's .trash."""
+    try:
+        store, _ = _pick(acl, user, project, path, file_store.OP_DELETE, files, cfg)
+        _nc_only(store, limiter, user, project)
+        return store.trash(
+            path, reason, recursive=recursive, expected_count=expected_count, protected=protected,
+            trash=_trash, client_id=_client_id,
+        )
+    except (FileStoreError, VaultPathError) as exc:
+        raise _as_tool_error(exc, path) from None
+
+
+def restore_entry(
+    acl, user: str, project: str, trash_id: str, to_path: str | None = None, *, files: FilesFor, cfg: dict,
+    limiter: Limiter | None = None, _trash=None, **_ignored,
+) -> dict:
+    """trash_restore on a project in nextcloud mode. An entry of the old vault trash (made before the project
+    moved to Nextcloud) is refused, after the same ownership check as any restore (decision 4)."""
+    if not isinstance(trash_id, str) or not nt._TRASH_ID_RE.fullmatch(trash_id):
+        raise ValueError(nt._MSG_NO_SUCH_ENTRY)
+    rec = _trash.get_active(project, trash_id)
+    if rec is None:
+        raise ValueError(nt._MSG_NO_SUCH_ENTRY)
+    try:
+        if rec["store"] != nt.STORE_NAME:
+            nt._owned_record(acl, user, project, trash_id, _trash, rec["store"])  # only the owner or the deleter learns what it is
+            raise FileStoreError("legacy_trash")
+        store = NcStore(acl, user, project, files(), memaix_cfg=lambda: cfg)
+        _nc_only(store, limiter, user, project)
+        return store.restore(trash_id, to_path, trash=_trash)
+    except (FileStoreError, VaultPathError) as exc:
+        raise _as_tool_error(exc, to_path) from None
+
+
 def _as_tool_error(exc: Exception, path: object) -> ValueError:
     if isinstance(exc, FileStoreError):
         return tool_error(exc, path)
@@ -270,7 +388,7 @@ def dispatch(legacy: Callable, routed: Callable, *, files_for: Callable[[str, st
             return legacy(acl, user, project, *tail, **kw)
         files = _backend_getter(project, user, kw, files_for)
         extra = {"limiter": limiter} if limiter is not None else {}
-        return routed(acl, user, project, *tail, files=files, cfg=cfg, **extra)
+        return routed(acl, user, project, *tail, files=files, cfg=cfg, **extra, **kw)
 
     return call
 

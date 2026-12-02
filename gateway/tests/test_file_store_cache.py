@@ -114,6 +114,30 @@ def test_invalidate_through_another_spelling(cache):
     assert cache.get_meta("p", KIND_STAT, "café/x") is None
 
 
+def test_invalidate_tree_drops_the_children_of_a_folder(cache):
+    for rel in ("a/b/c.md", "a/b/d/e.md", "a/b", "a", "ab/x", "other"):
+        _put(cache, "p", KIND_STAT, rel)
+        _put(cache, "p", KIND_LIST, rel)
+    cache.put_text("p", "a/b/c.md", '"e"', "t", cache.generation())
+    _put(cache, "q", KIND_STAT, "a/b/c.md")
+    cache.invalidate_tree("p", "a/b")
+    for gone in ("a/b/c.md", "a/b/d/e.md", "a/b", "a"):
+        assert cache.get_meta("p", KIND_STAT, gone) is None and cache.get_meta("p", KIND_LIST, gone) is None
+    assert cache.get_text("p", "a/b/c.md") is None
+    assert cache.get_meta("p", KIND_STAT, "ab/x") == ("v", 0)  # a sibling whose name starts the same is not a child
+    assert cache.get_meta("p", KIND_STAT, "other") == ("v", 0)
+    assert cache.get_meta("q", KIND_STAT, "a/b/c.md") == ("v", 0)
+
+
+def test_invalidate_tree_goes_through_another_spelling_and_bumps_the_generation(cache):
+    _put(cache, "p", KIND_STAT, "café/x")
+    gen = cache.generation()
+    cache.invalidate_tree("p", "/cafe\u0301/")
+    assert cache.get_meta("p", KIND_STAT, "café/x") is None
+    cache.put_meta("p", KIND_STAT, "café/y", "v", 10, gen)  # a read that began before: dropped
+    assert cache.get_meta("p", KIND_STAT, "café/y") is None
+
+
 def test_invalidate_project_leaves_other_projects(cache):
     _put(cache, "p", KIND_STAT, "a")
     _put(cache, "q", KIND_STAT, "a")
