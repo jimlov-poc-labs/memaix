@@ -27,6 +27,7 @@ Safety rules, in order:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import re
 import unicodedata
@@ -447,19 +448,29 @@ def _reverse_one(vault: Path, nc: _Paced, rel: str, shas: dict[str, str], apply:
     return row
 
 
-def reverse(vault: Path, backend, manifest: object, *, apply: bool = False, pace: Pace | None = None) -> dict:
+class TooManyFiles(ValueError):
+    """The Nextcloud tree holds more files than the caller allows to be read in one run (nothing was read)."""
+
+
+def reverse(
+    vault: Path, backend, manifest: object, *, apply: bool = False, pace: Pace | None = None, max_files: int | None = None,
+    hold_lock: bool = True,
+) -> dict:
     """Copy Nextcloud's current files back to the vault (the rollback after the first write). Dry run by default.
     Statuses: unchanged, would_restore/restored (the vault copy was still the manifest's), would_create/created (new in
     Nextcloud, nothing in the vault), conflict (the vault copy changed, or is gone, or a new file would land on
     another one: untouched), skipped (a name that belongs to vault state), too_large, verify_failed, error.
     `gone_in_nc` lists manifest files Nextcloud no longer has: their vault copies stay. `clean` is True only when an
     applied run left nothing but unchanged/restored/created/skipped. The Nextcloud listing must succeed (it raises
-    otherwise). Holds the vault lock throughout."""
+    otherwise), and with *max_files* more files than that raise TooManyFiles before any is read. Holds the vault lock
+    throughout, unless the caller already holds it (hold_lock=False: the lock is not re-entrant)."""
     shas = validate_manifest(manifest)
     vault = Path(vault).resolve()
     nc = _Paced(backend, pace)
     remote = sorted(e[_PATH] for e in _nc_entries(nc) if e["type"] == "file")
-    with vault_fs.vault_lock(vault):
+    if max_files is not None and len(remote) > max_files:
+        raise TooManyFiles("too many files to check in one run")
+    with vault_fs.vault_lock(vault) if hold_lock else contextlib.nullcontext():
         rows = [_reverse_one(vault, nc, rel, shas, apply) for rel in remote]
     clean = apply and all(r[_STATUS] in CLEAN_STATUSES for r in rows)
     return {

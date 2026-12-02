@@ -11,63 +11,11 @@ import pytest
 
 from memaix_gateway import files_migrate as fm
 from memaix_gateway.connectors.adapters import files_webdav as dav
+from tests.fake_migrate_backend import FakeBackend
 
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-class FakeBackend:
-    """Just the adapter methods files_migrate uses; counts every call so pacing and 'nothing written' can be asserted."""
-
-    def __init__(self) -> None:
-        self.files: dict[str, bytes] = {}
-        self.calls: list[tuple] = []
-        self.etag = '"root-1"'
-        self.fail_read: set[str] = set()
-        self.tree_error: Exception | None = None
-
-    def put(self, rel: str, data: bytes) -> None:
-        self.files[rel] = data
-
-    def walk_tree(self, path, *, max_entries=None, allow_root=False, max_folders=None):
-        self.calls.append(("walk", path))
-        if self.tree_error is not None:
-            raise self.tree_error
-        out, seen = [], set()
-        for rel in sorted(self.files):
-            parts = rel.split("/")
-            for i in range(1, len(parts)):
-                d = "/".join(parts[:i])
-                if d not in seen:
-                    seen.add(d)
-                    out.append({"path": d, "type": "dir", "size": None})
-            out.append({"path": rel, "type": "file", "size": len(self.files[rel])})
-        return out
-
-    def read_binary(self, path, max_bytes=None):
-        self.calls.append(("read", path))
-        rel = path.strip("/")
-        if rel in self.fail_read:
-            raise dav.AdapterError("storage request failed")
-        if rel not in self.files:
-            raise dav.NotFound("nf")
-        return self.files[rel]
-
-    def write_binary(self, path, data, *, create_only=False):
-        self.calls.append(("write", path))
-        rel = path.strip("/")
-        if create_only and rel in self.files:
-            raise dav.FileExists(rel)
-        self.files[rel] = bytes(data)
-        return "ok"
-
-    def stat_info(self, path):
-        self.calls.append(("stat", path))
-        return {"type": "dir", "size": None, "etag": self.etag, "modified": None}
-
-    def methods(self) -> list[str]:
-        return [c[0] for c in self.calls]
 
 
 @pytest.fixture()
@@ -397,6 +345,24 @@ def test_reverse_holds_the_vault_lock(vault, monkeypatch):
     monkeypatch.setattr(vault_fs, "write_bytes", spy)
     fm.reverse(vault, nc, manifest, apply=True)
     assert held == [True]
+
+
+def test_reverse_over_the_file_cap_reads_nothing(vault):
+    nc = _copied(vault)
+    manifest = _manifest(vault)
+    nc.calls.clear()
+    with pytest.raises(fm.TooManyFiles):
+        fm.reverse(vault, nc, manifest, max_files=1)
+    assert nc.methods() == ["walk"]
+
+
+def test_reverse_can_run_inside_a_lock_the_caller_holds(vault):
+    from memaix_gateway import vault_fs
+
+    nc = _copied(vault)
+    manifest = _manifest(vault)
+    with vault_fs.vault_lock(vault.resolve()):
+        assert fm.reverse(vault, nc, manifest, hold_lock=False)["counts"] == {"unchanged": 2}
 
 
 def test_reverse_paces_each_call(vault):

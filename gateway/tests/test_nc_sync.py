@@ -586,3 +586,80 @@ def test_a_failed_pass_logs_the_error_class_only(rig, caplog):
     assert all(r.exc_info is None for r in caplog.records)
     assert "TransportError" in caplog.text
     assert "nc.example.com" not in caplog.text
+
+
+# ------------------------------------------------------------------ PR 8: resume after an auth pause, index switch
+
+
+def _paused(rig) -> None:
+    _tree(rig.nc)
+    rig.settle()
+    rig.nc.status_for_all = 401
+    assert rig.manager.tick(P) == "paused"
+    rig.nc.status_for_all = None
+    rig.nc.calls.clear()
+
+
+def test_resume_clears_a_saved_pause_and_the_failure_count_and_syncing_goes_on(rig):
+    _paused(rig)
+    rig.tree.update_state(P, consecutive_failures=4)
+    rig.manager.resume(P)
+    assert rig.tree.state(P)["paused_reason"] is None
+    assert rig.tree.state(P)["consecutive_failures"] == 0
+    assert rig.manager.paused_reason(P) is None
+    assert rig.manager.tick(P) in ("idle", "complete", "partial")
+
+
+def test_resume_makes_no_call_to_nextcloud_itself(rig):
+    _paused(rig)
+    rig.manager.resume(P)
+    assert rig.nc.calls == []
+
+
+def test_resume_clears_a_pause_that_only_lived_in_memory(rig, monkeypatch):
+    _tree(rig.nc)
+    rig.settle()
+    real = rig.manager._tree.update_state
+
+    def failing(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rig.manager._tree, "update_state", failing)
+    rig.nc.status_for_all = 401
+    assert rig.manager.tick(P) == "paused"
+    monkeypatch.setattr(rig.manager._tree, "update_state", real)
+    assert rig.manager.paused_reason(P) == "auth"
+    rig.manager.resume(P)
+    assert rig.manager.paused_reason(P) is None
+
+
+def test_resume_is_refused_while_all_syncing_is_stopped(rig):
+    rig.nc.put("a.md", "x")
+    rig.nc.status_for_all = 401
+    for project in ("p1", "p2", "p3"):
+        rig.manager.tick(project)
+    assert rig.manager.stopped()
+    with pytest.raises(ValueError):
+        rig.manager.resume("p1")
+    assert rig.manager.paused_reason("p1") == "auth"
+
+
+def test_resume_that_cannot_be_saved_leaves_the_pause_in_place(rig, monkeypatch):
+    _paused(rig)
+
+    def failing(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rig.manager._tree, "update_state", failing)
+    with pytest.raises(OSError):
+        rig.manager.resume(P)
+    assert rig.manager.paused_reason(P) == "auth"
+
+
+def test_reset_project_index_drops_nextcloud_rows_marks_everything_stale_and_forgets_the_root_etag(rig):
+    _tree(rig.nc)
+    rig.settle()
+    rig.manager.reset_project_index(P)
+    assert rig.refs("nc_file") == []
+    assert rig.tree.state(P)["root_etag"] is None
+    assert len(rig.tree.dirty_files(P, 100)) == 3
