@@ -62,6 +62,9 @@ BACKOFF_BASE_S = 30.0
 BACKOFF_MAX_S = 600.0
 ALERT_AFTER_FAILURES = 6
 AUTH_FAILURES_STOP_ALL = 3
+FILES_FAILING_STOP_PASS = 3  # different files failing the same way in one pass: stop the pass
+SMALL_ROOT_FILES = 5  # an empty answer for a root with more files than this is an error, not 'all deleted'
+SMALL_FOLDER_CHILDREN = 20  # likewise for a folder with more children than this
 PAUSED_AUTH = "auth"
 CURSOR_CONTINUE = "continue"
 PASS_COMPLETE, PASS_PARTIAL, PASS_IDLE = "complete", "partial", "idle"
@@ -181,6 +184,9 @@ class NcSyncer:
         self._events_left = MAX_EVENTS_PER_PASS
         self._quiet: set[str] = set()  # new or moved folders: what is inside is not announced one by one
         self._rows = 0
+        self._refused_files: set[str] = set()
+        self._transport_files: set[str] = set()
+        self._dropped_events = 0
         self._ids_seen: set[str] = set()  # a file id listed twice in one pass is never taken for a move
 
     # -- the pass -----------------------------------------------------------------------------
@@ -204,6 +210,8 @@ class NcSyncer:
         return self._finish(PASS_COMPLETE if walked and not tree.dirty_files(project, 1) else PASS_PARTIAL)
 
     def _finish(self, state: str) -> PassResult:
+        if self._dropped_events and self._d.sink is not None:  # past the cap: one summary instead of silence
+            self._d.sink("summary", "", None, None, self._dropped_events)
         self._result.state = state
         self._result.pending_files = len(self._d.tree.dirty_files(self._project, 1000))
         self._result.pending_dirs = len(self._d.tree.pending_dirs(self._project, 1000))
@@ -265,6 +273,8 @@ class NcSyncer:
         if not own_etag:
             raise SyncError("a folder gave no ETag")
         stored = tree.children(project, path)
+        if not entries:
+            self._check_empty(path, stored)
         seen: set[str] = set()
         for entry in entries:
             name = self._valid_name(path, entry)
@@ -276,6 +286,14 @@ class NcSyncer:
             if name not in seen and row[K_STATUS] != nt.STATUS_GONE:
                 self._remove(row)
         tree.set_status(project, path, nt.STATUS_OK, etag=own_etag, indexed_etag=own_etag)
+
+    def _check_empty(self, path: str, stored: dict) -> None:
+        """A valid but empty listing of a folder the tree knows to be big is a storage that is not mounted, not a
+        user who deleted everything: nothing is removed, the pass fails and backs off."""
+        tree, project = self._d.tree, self._project
+        big = len(tree.file_paths(project)) > SMALL_ROOT_FILES if not path else len(stored) > SMALL_FOLDER_CHILDREN
+        if big:
+            raise SyncError("an empty listing of a folder that was not empty")
 
     def _valid_name(self, parent: str, entry: dict) -> str | None:
         """The NFC name of a listed child, or None (skipped: state names the router keeps for the vault are silent,
@@ -415,26 +433,14 @@ class NcSyncer:
             self._index_one(row)
 
     def _index_one(self, row: dict) -> None:
-        """Index one file. Only things about THIS file are caught here (not text, too large, gone, an indexing bug);
-        a refusal or any other storage error leaves the pass at once, so one tick never sends one failing call per file."""
-        tree, project, path = self._d.tree, self._project, row["path"]
+        """Index one file. A problem with THIS file (not text, too large, gone, refused, a bad answer, an indexing bug)
+        only fails this file; see _read_failed for what ends the pass instead."""
+        project, path = self._project, row["path"]
         try:
             data, etag = self._d.files.read_text_conditional(path, MAX_FILE_BYTES)
             text = (data or b"").decode("utf-8")
-        except dav.NotFound:
-            self._d.store.delete(project, SOURCE_FILE, _ref_of(path))
-            tree.delete_subtree(project, path)
-            return
-        except dav.FileTooLarge:
-            self._settle_file(row, nt.STATUS_LARGE, row["etag"])
-            return
-        except UnicodeDecodeError:
-            self._settle_file(row, nt.STATUS_BINARY, row["etag"])
-            return
-        except (dav.AuthRefused, dav.TransportError):
-            raise  # a refusal pauses the project, a transport error ends the pass and backs off: never one call per file
-        except (dav.AdapterError, ValueError):  # the server refused THIS file (500, locked, ...) or the path is reserved
-            self._file_failed(row)
+        except Exception as exc:  # noqa: BLE001
+            self._read_failed(row, exc)
             return
         try:
             ref = _ref_of(path)
@@ -448,6 +454,32 @@ class NcSyncer:
         if self._d.embedder is not None:
             self._d.sleep(EMBED_PAUSE_S)
 
+    def _read_failed(self, row: dict, exc: Exception) -> None:
+        """What a failed read means. File-level: gone, too large, not UTF-8, a 403 on this file (a scanner, a lock),
+        a transport error on this file, any other answer about it; each is counted and the queue goes on. The pass
+        ends (refusal -> pause, otherwise backoff) for a 401, for 403 on three different files, for transport errors
+        on three different files, for an unreachable storage, and for anything unexpected."""
+        project, path = self._project, row["path"]
+        if isinstance(exc, dav.NotFound):
+            self._d.store.delete(project, SOURCE_FILE, _ref_of(path))
+            self._d.tree.delete_subtree(project, path)
+        elif isinstance(exc, dav.FileTooLarge):
+            self._settle_file(row, nt.STATUS_LARGE, row["etag"])
+        elif isinstance(exc, UnicodeDecodeError):
+            self._settle_file(row, nt.STATUS_BINARY, row["etag"])
+        elif isinstance(exc, dav.AuthRefused):
+            if exc.status != 403:
+                raise exc
+            self._file_failed(row, track=self._refused_files)
+        elif isinstance(exc, dav.Unreachable):
+            raise exc
+        elif isinstance(exc, dav.TransportError):
+            self._file_failed(row, track=self._transport_files)
+        elif isinstance(exc, (dav.AdapterError, ValueError)):
+            self._file_failed(row)
+        else:
+            raise exc
+
     def _unindex(self, path: str) -> None:
         """No index entry for this file any more: what it held is replaced or no longer indexable."""
         self._d.store.delete(self._project, SOURCE_FILE, _ref_of(path))
@@ -457,7 +489,10 @@ class NcSyncer:
             self._unindex(row["path"])
         self._d.tree.set_status(self._project, row["path"], status, etag=etag, indexed_etag=etag)
 
-    def _file_failed(self, row: dict) -> None:
+    def _file_failed(self, row: dict, *, track: set[str] | None = None) -> None:
+        """One failure of one file: counted (three drop it), and the file goes to the back of the queue so it cannot
+        stall the others. *track* is the set of different files that failed this way in this pass: three of them
+        mean the problem is not the files (a 403 on three files = the account; transport errors = the storage)."""
         key = (self._project, row["path"])
         count = self._d.file_failures.get(key, 0) + 1
         self._d.file_failures[key] = count
@@ -465,9 +500,20 @@ class NcSyncer:
         if count >= MAX_FILE_FAILURES:
             self._unindex(row["path"])
             self._d.tree.set_status(self._project, row["path"], nt.STATUS_ERROR)
+        else:
+            self._d.tree.set_status(self._project, row["path"], nt.STATUS_DIRTY, first_seen_dirty=nt.now_iso())
+        if track is not None:
+            track.add(row["path"])
+            if len(track) >= FILES_FAILING_STOP_PASS:
+                if track is self._refused_files:
+                    raise dav.AuthRefused("storage refused the request", 403)
+                raise SyncError("transport errors on several files")
 
     def _emit(self, op: str, path: str, to_path: str | None, etag: str | None, size: int | None) -> None:
-        if not self._baseline or self._d.sink is None or self._events_left <= 0:
+        if not self._baseline or self._d.sink is None:
+            return
+        if self._events_left <= 0:
+            self._dropped_events += 1
             return
         self._events_left -= 1
         try:
@@ -498,6 +544,7 @@ class SyncManager:
         self._guard = threading.Lock()
         self._next_try: dict[str, float] = {}
         self._auth_failures = 0
+        self._paused_here: set[str] = set()  # pauses that could not be saved: they hold in this process anyway
         self._file_failures: dict = {}
 
     @property
@@ -514,6 +561,8 @@ class SyncManager:
 
     def paused_reason(self, project: str) -> str | None:
         if self.stopped():
+            return PAUSED_AUTH
+        if project in self._paused_here:
             return PAUSED_AUTH
         return self._tree.state(project)["paused_reason"]
 
@@ -543,24 +592,28 @@ class SyncManager:
         except dav.AuthRefused:
             self._on_refused(project)
             return PassResult(STATE_PAUSED)
-        except Exception:  # noqa: BLE001
-            self._on_failure(project)
+        except Exception as exc:  # noqa: BLE001
+            self._on_failure(project, exc)
             return PassResult(STATE_FAILED)
         self._next_try.pop(project, None)
         return result
 
     def _on_refused(self, project: str) -> None:
         self._auth_failures += 1
-        self._tree.update_state(project, paused_reason=PAUSED_AUTH)
+        try:
+            self._tree.update_state(project, paused_reason=PAUSED_AUTH)
+        except Exception:  # noqa: BLE001
+            self._paused_here.add(project)  # fail closed: the pause holds even if it cannot be written
         logger.error("nc sync: the file store refused the login; the project is paused until it is resumed by hand")
 
-    def _on_failure(self, project: str) -> None:
+    def _on_failure(self, project: str, exc: Exception) -> None:
+        """Back off. Only the class of the error is logged: its text and traceback can carry the server address."""
         failures = int(self._tree.state(project)["consecutive_failures"] or 0) + 1
         self._tree.update_state(project, consecutive_failures=failures)
         delay = min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2 ** (failures - 1))
         self._next_try[project] = self._clock() + delay
         log = logger.error if failures == ALERT_AFTER_FAILURES else logger.warning
-        log("nc sync: a pass failed (%d in a row); next try in %d s", failures, int(delay), exc_info=failures == 1)
+        log("nc sync: a pass failed (%d in a row, %s); next try in %d s", failures, type(exc).__name__, int(delay))
 
     # -- search_reindex -----------------------------------------------------------------------
 
@@ -573,7 +626,7 @@ class SyncManager:
             raise ValueError("the file sync is paused (the file store refused the login): fix the credentials and resume it first")
         lock = self._lock_for(project)
         if not lock.acquire(blocking=False):
-            return {"nextcloud": {"state": "busy"}, "partial": True, "next": cursor}  # the caller's own cursor: a reset that did not run is asked for again
+            return {"nextcloud": {"state": "busy"}, PASS_PARTIAL: True, "next": cursor}  # the caller's own cursor: a reset that did not run is asked for again
         try:
             if cursor == "":
                 self._reset(project)
@@ -582,7 +635,7 @@ class SyncManager:
                 raise ValueError("the file store did not answer: nothing was lost, try again later")
             if not result.partial:
                 self._drop_orphans(project)
-            return {"nextcloud": result.as_dict(), "partial": result.partial, "next": CURSOR_CONTINUE if result.partial else None}
+            return {"nextcloud": result.as_dict(), PASS_PARTIAL: result.partial, "next": CURSOR_CONTINUE if result.partial else None}
         finally:
             lock.release()
 

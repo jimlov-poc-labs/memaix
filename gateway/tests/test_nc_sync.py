@@ -140,7 +140,7 @@ def test_events_are_capped_per_pass(rig, monkeypatch):
     for i in range(10):
         rig.nc.put(f"f{i}.md", "x")
     rig.settle()
-    assert len(rig.events) == 3
+    assert len(rig.events) == 4  # three announced and one summary
     assert len(rig.refs()) == 11
 
 
@@ -432,3 +432,157 @@ def test_a_file_that_fails_three_times_leaves_the_index(rig):
         rig.manager.tick(P)
     assert rig.refs() == []
     assert rig.tree.get(P, "a.md")["status"] == nt.STATUS_ERROR
+
+
+# ------------------------------------------------------------------ Simon's review: one file must not stall the queue
+
+
+def _three(rig):
+    for name in ("a.md", "bad.md", "c.md"):
+        rig.nc.put(name, f"text of {name}")
+
+
+@pytest.mark.parametrize("status", [502, 503, 504, 429, 408])
+def test_a_file_with_transport_errors_is_dropped_after_three_tries_and_the_rest_is_indexed(rig, status):
+    _three(rig)
+    rig.nc.get_status_for = {"bad.md": status}
+    states = [rig.manager.tick(P) for _ in range(6)]
+    assert "failed" not in states
+    assert rig.refs() == ["a.md", "c.md"]
+    assert rig.tree.get(P, "bad.md")["status"] == nt.STATUS_ERROR
+    assert rig.tree.state(P)["paused_reason"] is None
+
+
+def test_a_timeout_in_the_middle_of_one_file_is_a_file_failure(rig):
+    _three(rig)
+    rig.nc.get_raise_for = {"bad.md": TimeoutError("read timed out")}
+    states = [rig.manager.tick(P) for _ in range(6)]
+    assert "failed" not in states
+    assert rig.refs() == ["a.md", "c.md"]
+    assert rig.tree.get(P, "bad.md")["status"] == nt.STATUS_ERROR
+
+
+def test_transport_errors_on_several_different_files_back_the_project_off(rig):
+    for name in ("a.md", "b.md", "c.md", "d.md"):
+        rig.nc.put(name, "x")
+    rig.nc.get_status_for = {"a.md": 503, "b.md": 503, "c.md": 503}
+    assert rig.manager.tick(P) == "failed"
+    assert rig.manager.tick(P) == "backoff"
+
+
+# ------------------------------------------------------------------ 401 and 403 are not the same
+
+
+def test_a_403_on_one_file_fails_that_file_only_and_does_not_count_as_a_login_failure(rig):
+    _three(rig)
+    rig.nc.get_status_for = {"bad.md": 403}  # the virus scanner refuses it
+    states = [rig.manager.tick(P) for _ in range(6)]
+    assert "paused" not in states and "failed" not in states
+    assert rig.refs() == ["a.md", "c.md"]
+    assert rig.tree.get(P, "bad.md")["status"] == nt.STATUS_ERROR
+    assert not rig.manager.stopped()
+    assert rig.tree.state(P)["paused_reason"] is None
+
+
+def test_a_403_on_three_different_files_in_one_pass_pauses_the_project(rig):
+    for name in ("a.md", "b.md", "c.md", "d.md"):
+        rig.nc.put(name, "x")
+    rig.nc.get_status_for = {"a.md": 403, "b.md": 403, "c.md": 403}
+    assert rig.manager.tick(P) == "paused"
+    assert rig.tree.state(P)["paused_reason"] == "auth"
+
+
+def test_a_403_on_the_root_pauses_the_project(rig):
+    rig.nc.put("a.md", "x")
+    rig.nc.status_for_all = 403
+    assert rig.manager.tick(P) == "paused"
+    assert len(rig.nc.calls) == 1
+
+
+def test_the_adapter_tells_401_from_403():
+    for code in (401, 403):
+        class H:
+            def request(self, method, url, _code=code, **kw):
+                return type("R", (), {"status_code": _code, "text": "", "headers": {}, "close": lambda self: None})()
+
+        with pytest.raises(dav.AuthRefused) as caught:
+            WebDavFilesAdapter(URL, "u", "p", _http=H()).stat_info("/")
+        assert caught.value.status == code
+
+
+# ------------------------------------------------------------------ a pause that cannot be written still holds
+
+
+def test_a_pause_that_cannot_be_saved_still_holds_in_memory(rig, monkeypatch):
+    rig.nc.put("a.md", "x")
+    rig.nc.status_for_all = 401
+
+    def broken(*a, **k):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(rig.manager.tree, "update_state", broken)
+    assert rig.manager.tick(P) == "paused"
+    rig.nc.status_for_all = None
+    rig.nc.calls.clear()
+    assert rig.manager.tick(P) == "paused"
+    assert rig.nc.calls == []
+
+
+# ------------------------------------------------------------------ an empty answer is not 'everything was deleted'
+
+
+def test_an_unmounted_storage_with_an_empty_root_deletes_nothing(rig):
+    for i in range(8):
+        rig.nc.put(f"f{i}.md", f"text {i}")
+    rig.settle()
+    rig.nc.put("g.md", "one more")  # the root ETag changes ...
+    rig.nc.hide_children_of = {""}  # ... and the storage answers with a valid but empty listing
+    assert rig.manager.tick(P) == "failed"
+    assert len(rig.refs()) == 8
+    assert rig.tree.get(P, "f0.md") is not None
+
+
+def test_an_empty_big_folder_deletes_nothing(rig):
+    for i in range(22):
+        rig.nc.put(f"d/f{i}.md", f"text {i}")
+    rig.settle()
+    rig.nc.put("d/new.md", "changed")
+    rig.nc.hide_children_of = {"d"}
+    assert rig.manager.tick(P) == "failed"
+    assert len(rig.refs()) == 22
+
+
+def test_a_small_folder_that_is_really_emptied_is_still_removed(rig):
+    for i in range(3):
+        rig.nc.put(f"d/f{i}.md", "x")
+    rig.nc.put("keep.md", "k")
+    rig.settle()
+    for i in range(3):
+        rig.nc.delete(f"d/f{i}.md")
+    rig.settle()
+    assert rig.refs() == ["keep.md"]
+
+
+# ------------------------------------------------------------------ events, log
+
+
+def test_the_event_cap_leaves_one_summary_with_the_number_dropped(rig, monkeypatch):
+    monkeypatch.setattr(nc_sync, "MAX_EVENTS_PER_PASS", 3)
+    rig.nc.put("seed.md", "s")
+    rig.settle()
+    for i in range(10):
+        rig.nc.put(f"f{i}.md", "x")
+    rig.settle()
+    assert len(rig.events) == 4
+    assert rig.events[-1] == ("summary", "", None, None, 7)
+
+
+def test_a_failed_pass_logs_the_error_class_only(rig, caplog):
+    rig.nc.put("a.md", "x")
+    rig.nc.status_for_all = 503
+    with caplog.at_level("WARNING"):
+        assert rig.manager.tick(P) == "failed"
+    assert caplog.records
+    assert all(r.exc_info is None for r in caplog.records)
+    assert "TransportError" in caplog.text
+    assert "nc.example.com" not in caplog.text

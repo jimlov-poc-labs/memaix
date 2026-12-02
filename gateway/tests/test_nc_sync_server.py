@@ -303,3 +303,15 @@ def test_a_move_over_an_indexed_target_drops_the_stale_row(live):
     server.files_move("proj", "docs/a.md", "top.md", overwrite=True)  # the source itself was never indexed
     assert store.refs("proj", "file") == []
     assert store.refs("proj", "nc_file") == []
+
+
+def test_only_gateway_events_that_went_through_or_are_unclear_count_as_the_gateways_own(tmp_path):
+    events = FileEventStore(tmp_path / "e.db")
+    events.record(FileEvent(project="p", user="u", tool="files_write", op="write", path="denied.md", ok=False, cause="denied"))
+    events.record(FileEvent(project="p", user="u", tool="files_write", op="write", path="failed.md", ok=False, cause="failed"))
+    events.record(FileEvent(project="p", user="u", tool="files_write", op="write", path="unclear.md", ok=False, cause="uncertain"))
+    events.record(FileEvent(project="p", user="u", tool="files_write", op="write", path="done.md", ok=True))
+    assert events.has_recent_gateway("p", "denied.md", 120) is False
+    assert events.has_recent_gateway("p", "failed.md", 120) is False
+    assert events.has_recent_gateway("p", "unclear.md", 120) is True
+    assert events.has_recent_gateway("p", "done.md", 120) is True

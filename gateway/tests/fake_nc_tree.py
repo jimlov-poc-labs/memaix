@@ -22,6 +22,9 @@ class FakeNcTree:
         self.calls: list[tuple[str, str]] = []
         self.status_for_all: int | None = None  # e.g. 401: every request is answered with this status
         self.fail_get_for: set[str] = set()
+        self.get_status_for: dict[str, int] = {}  # per file: answer a GET of that file with this status
+        self.get_raise_for: dict[str, BaseException] = {}  # per file: the connection fails while reading it
+        self.hide_children_of: set[str] = set()  # these folders list as valid but empty (a storage that is not mounted)
         self.status_for_get: int | None = None  # GET only: PROPFIND still works
 
     # -- changing the tree (each change bumps the ETag of the node and every folder above it)
@@ -90,7 +93,7 @@ class FakeNcTree:
         if rel not in self.nodes:
             return Resp(404)
         out = [self._entry(rel)]
-        if depth == "1":
+        if depth == "1" and rel not in self.hide_children_of:
             pre = rel + "/" if rel else ""
             kids = sorted(p for p in self.nodes if p and p.startswith(pre) and "/" not in p[len(pre):] and p != rel)
             out += [self._entry(k) for k in kids]
@@ -108,6 +111,10 @@ class FakeNcTree:
         if method == "PROPFIND":
             return self._propfind(rel, kw.get("headers", {}).get("Depth", "0"))
         if method == "GET":
+            if rel in self.get_raise_for:
+                raise self.get_raise_for[rel]
+            if rel in self.get_status_for:
+                return Resp(self.get_status_for[rel])
             if self.status_for_get is not None:
                 return Resp(self.status_for_get)
             node = self.nodes.get(rel)

@@ -120,7 +120,12 @@ class AdapterError(Exception):
 
 class AuthRefused(AdapterError):
     """The server answered 401/403. Callers that poll in the background stop at once: a repeated wrong login
-    trips Nextcloud's brute-force protection."""
+    trips Nextcloud's brute-force protection. *status* tells them apart: 401 is a refused login; 403 on one file
+    can be a virus scanner or a file lock, on a folder or the root it is a refusal of the account."""
+
+    def __init__(self, message: str, status: int = 401) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class TransportError(AdapterError):
@@ -404,7 +409,7 @@ class WebDavFilesAdapter:
         if code == 404:
             return NotFound(_MSG_NOT_FOUND)
         if code in (401, 403):
-            return AuthRefused("storage refused the request")
+            return AuthRefused("storage refused the request", code)
         if code == 423:
             return AdapterError("the file is locked, try again")
         if code == 507:
