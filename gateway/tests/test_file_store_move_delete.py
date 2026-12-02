@@ -600,3 +600,16 @@ def test_undo_cannot_reach_a_look_alike_or_a_frozen_project(live):
     with pytest.raises(ValueError, match="frozen"):
         server._undo_nc_files_move(live.acl, "alice", "proj", from_path="/docs/a.md", to_path="/docs/c.md", protected=False)
     assert live.nc.dav_methods() == []
+
+
+def test_the_timeline_says_nextcloud_not_the_vault_for_a_routed_move_and_delete(live):
+    server.files_move("proj", "docs/a.md", "docs/c.md")
+    server.files_delete("proj", "docs/c.md", "cleanup")
+    texts = [a["summary"] for a in server._get_timeline().list(["proj"])]
+    assert not any("i valvet" in t for t in texts)
+    assert any("till soptunnan" in t for t in texts)
+
+
+def test_the_timeline_keeps_saying_vault_for_a_vault_move(world):
+    server.files_move("proj", "docs/v.md", "docs/w.md")
+    assert any("i valvet" in a["summary"] for a in server._get_timeline().list(["proj"]))
