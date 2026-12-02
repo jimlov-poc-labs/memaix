@@ -448,9 +448,12 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   samma lager: flytt mellan Nextcloud och `memory/`/`backlog/`/`pm/` nekas. Ett projekt som fryses nekar flytt, radering och
   återställning. Svarar lagringen inte (oklart utfall) upprepas aldrig flytten eller raderingen: kontrollera med `files_stat`
   och `trash_list`. Gamla poster i valvets soptunna (från före aktiveringen) kan inte återställas; be en administratör.
-- **Skrivstopp och hälsa i ett aktiverat projekt:** upprepade fel från lagringen (fem i rad) eller ett nekat inlogg
-  stoppar skrivning, flytt och radering i projektet en stund med felkoden `write_paused` (inget skickas till Nextcloud;
-  läsning påverkas inte). Vänta en minut (efter nekat inlogg fem minuter) och försök igen; en ägare kan se läget med
+- **Skrivstopp och hälsa i ett aktiverat projekt:** fem lagringsfel i rad (inget svar, 5xx) stoppar skrivning, flytt,
+  radering, återställning, rensning och delningslänkar i projektet i en halv minut med felkoden `write_paused` (inget skickas
+  till Nextcloud; läsning påverkas inte); därefter släpps ett försök igenom och brytaren stänger sig själv när lagringen svarar.
+  Ett nekat inlogg (401) är annorlunda: projektet pausas och skrivning är stängd tills en administratör har hävt pausen
+  enligt körboken (kontrollera kontot först); försök inte igen, varje försök räknas av Nextclouds inloggningsskydd. Ett 403 på
+  en enskild fil (lås, virusskanning, rättighet) är bara det anropets eget fel och stoppar inget. En ägare kan se läget med
   `file_store_health(project)`. `search_reindex` från början (utan `cursor`) kan köras högst var femte minut per projekt;
   fortsätt en påbörjad körning med `cursor="continue"`.
 - **Publik länk:** `nc_files_write` skapar ingen länk. Anropa `nc_share_link(project, path, expire_days)`

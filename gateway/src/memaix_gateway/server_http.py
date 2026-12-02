@@ -761,13 +761,6 @@ def _file_store_health_loop():
     return sync_loop(_server._nc_sync_projects, _server._file_health_tick, interval_s=TICK_S)
 
 
-def _file_store_alert_sender():
-    """The alarm channel of the file store health (`memaix.file_store.alert_to` / `alert_project`), or None."""
-    from .file_store_health import sender_from_config
-
-    return sender_from_config(config.load, lambda: _server._get_acl())
-
-
 # (config-sektion, flagga, loop-fabrik) — ordningen avgör lindningsordningen.
 _BACKGROUND_LOOPS = (
     ("brief", "enabled", _brief_loop),

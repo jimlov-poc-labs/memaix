@@ -43,10 +43,12 @@ class BreakerOpen(Exception):
 
 
 def classify(exc: BaseException) -> str:
-    """How a failed write counts: AUTH (a refused login), FAILURE (the storage did not answer) or NEUTRAL."""
+    """How a failed write counts: AUTH (a wrong login, 401), FAILURE (a fault of the storage: no answer, a 5xx) or
+    NEUTRAL. Everything about the request itself is neutral: a 403 (a file lock, a virus scanner, an ACL on that one
+    path), exists, changed since read, not found, 409, 413, 423, protected."""
     if isinstance(exc, dav.AuthRefused):
-        return AUTH if exc.status == 401 else FAILURE
-    if isinstance(exc, dav.TransportError):  # Unreachable is a TransportError
+        return AUTH if exc.status == 401 else NEUTRAL
+    if isinstance(exc, (dav.TransportError, dav.ServerError)):  # Unreachable is a TransportError
         return FAILURE
     if isinstance(exc, (dav.AdapterError, ValueError, dav.FileExists, dav.PreconditionFailed)):
         return NEUTRAL
@@ -54,8 +56,9 @@ def classify(exc: BaseException) -> str:
 
 
 def proves_the_storage_answers(exc: BaseException) -> bool:
-    """A definite answer from the server about the request (exists, 412) shows the storage is up."""
-    return isinstance(exc, (dav.FileExists, dav.PreconditionFailed, dav.TargetExists))
+    """An answer from the server about the request itself (exists, 412, 403, 409, 423, ...) shows the storage is up.
+    A refusal made here before anything was sent (a ValueError) shows nothing."""
+    return classify(exc) == NEUTRAL and isinstance(exc, (dav.AdapterError, dav.FileExists, dav.PreconditionFailed))
 
 
 class WriteBreaker:
@@ -66,6 +69,7 @@ class WriteBreaker:
         self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._open_until: dict[str, float] = {}
+        self._trial: set[str] = set()  # projects whose one trial write is out
 
     def set_hooks(
         self, is_auth_paused: Callable[[str], bool] | None = None, on_refused: Callable[[str], None] | None = None
@@ -96,16 +100,27 @@ class WriteBreaker:
             if now < until:
                 raise BreakerOpen
             self._open_until[project] = now + OPEN_S  # the trial is out: everyone else waits for it
+            self._trial.add(project)
 
     def record_success(self, project: str) -> None:
         with self._lock:
             self._failures.pop(project, None)
             self._open_until.pop(project, None)
+            self._trial.discard(project)
+
+    def release_trial(self, project: str) -> None:
+        """The trial write ended without telling anything about the storage (refused here before it was sent): the
+        next caller may be the trial. A trial that failed has already opened the breaker again and is not given back."""
+        with self._lock:
+            if project in self._trial:
+                self._trial.discard(project)
+                self._open_until[project] = self._clock()
 
     def record_failure(self, project: str, *, auth: bool = False) -> None:
         with self._lock:
             if project not in self._failures and len(self._failures) >= MAX_PROJECTS:
                 self._evict()
+            self._trial.discard(project)
             count = self._failures.get(project, 0) + 1
             self._failures[project] = count
             if auth:
@@ -118,18 +133,25 @@ class WriteBreaker:
         victim = next((p for p in self._failures if p not in self._open_until), next(iter(self._failures)))
         self._failures.pop(victim, None)
         self._open_until.pop(victim, None)
+        self._trial.discard(victim)
 
     def settle(self, project: str, exc: BaseException | None) -> None:
-        """Count the end of one write: None is a success, an exception counts as classify() says."""
+        """Count the end of one write: None, or an answer about the request itself, is a success (it closes a breaker in
+        trial mode); a fault of the storage counts as classify() says; a refusal made here gives the trial back."""
         if exc is None or proves_the_storage_answers(exc):
             self.record_success(project)
+        elif classify(exc) == NEUTRAL:
+            self.release_trial(project)
         else:
             self.note_failure(project, exc)
 
     def note_failure(self, project: str, exc: BaseException) -> None:
-        """Count an error of the storage (what classify() calls a failure or a refused login); anything else is not counted."""
+        """Count a fault of the storage (what classify() calls a failure or a wrong login); anything else is not counted.
+        A wrong login of a project that is already paused is not counted again."""
         kind = classify(exc)
         if kind == NEUTRAL:
+            return
+        if kind == AUTH and self._already_paused(project):
             return
         self.record_failure(project, auth=kind == AUTH)
         if kind == AUTH and self._on_refused is not None:
@@ -137,6 +159,14 @@ class WriteBreaker:
                 self._on_refused(project)
             except Exception:  # noqa: BLE001
                 logger.warning("write breaker: the refused login could not be passed on to the sync")
+
+    def _already_paused(self, project: str) -> bool:
+        if self._is_auth_paused is None:
+            return False
+        try:
+            return bool(self._is_auth_paused(project))
+        except Exception:  # noqa: BLE001
+            return False
 
     def state(self, project: str) -> dict:
         with self._lock:
@@ -152,6 +182,7 @@ class WriteBreaker:
         with self._lock:
             self._failures.clear()
             self._open_until.clear()
+            self._trial.clear()
 
 
 DEFAULT = WriteBreaker()
@@ -183,5 +214,32 @@ class Tap:
             except Exception as exc:
                 DEFAULT.note_failure(project, exc)
                 raise
+
+        return call
+
+
+class Guarded:
+    """A files backend whose listed methods report their outcome to the breaker (purge_trash, create_share_link). The
+    caller has already asked the breaker (check) before building it, so nothing is sent while it is closed to writes."""
+
+    def __init__(self, files: object, project: str, methods: tuple[str, ...]) -> None:
+        self._files = files
+        self._project = project
+        self._methods = methods
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._files, name)
+        if name not in self._methods or not callable(attr):
+            return attr
+        project = self._project
+
+        def call(*args, **kwargs):
+            try:
+                result = attr(*args, **kwargs)
+            except Exception as exc:
+                DEFAULT.settle(project, exc)
+                raise
+            DEFAULT.settle(project, None)
+            return result
 
         return call

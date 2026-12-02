@@ -515,9 +515,9 @@ def test_the_report_counts_the_last_day_of_failed_events(hub):
 
 def test_no_alert_address_means_no_sender(monkeypatch):
     monkeypatch.setattr(server_http.config, "load", lambda: {"memaix": {}})
-    assert server_http._file_store_alert_sender() is None
+    assert fh.sender_from_config(server_http.config.load, lambda: None) is None
     monkeypatch.setattr(server_http.config, "load", lambda: {"memaix": {"file_store": {"alert_to": "x@example.com"}}})
-    assert server_http._file_store_alert_sender() is None  # no project to send from
+    assert fh.sender_from_config(server_http.config.load, lambda: None) is None  # no project to send from
 
 
 def test_the_sender_uses_the_email_channel_and_reports_whether_it_sent(monkeypatch):
@@ -527,7 +527,7 @@ def test_the_sender_uses_the_email_channel_and_reports_whether_it_sent(monkeypat
     monkeypatch.setattr(channels.EmailChannel, "send", lambda self, subject, markdown, text: sent.append((self._to, self._project, subject, text)))
     monkeypatch.setattr(server_http.config, "load", lambda: {"memaix": {"file_store": {"alert_to": "ops@example.com", "alert_project": "proj"}}})
     monkeypatch.setattr(server, "_get_acl", lambda: object())
-    send = server_http._file_store_alert_sender()
+    send = fh.sender_from_config(server_http.config.load, lambda: None)
     assert send is not None
     assert send("subject", "body") is True
     assert sent == [("ops@example.com", "proj", "subject", "body")]

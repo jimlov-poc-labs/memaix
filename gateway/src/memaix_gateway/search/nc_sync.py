@@ -640,11 +640,16 @@ class SyncManager:
         return result
 
     def _on_refused(self, project: str) -> None:
-        self._auth_failures += 1
-        try:
-            self._tree.update_state(project, paused_reason=PAUSED_AUTH)
-        except Exception:  # noqa: BLE001
-            self._paused_here.add(project)  # fail closed: the pause holds even if it cannot be written
+        """Pause the project. Counted once per pause: refusals of a project that is already paused (three requests
+        racing, a write and the probe seeing the same bad login) never count towards stopping all syncing."""
+        with self._guard:
+            if project in self._paused_here or self._tree.state(project)["paused_reason"]:
+                return
+            self._auth_failures += 1
+            try:
+                self._tree.update_state(project, paused_reason=PAUSED_AUTH)
+            except Exception:  # noqa: BLE001
+                self._paused_here.add(project)  # fail closed: the pause holds even if it cannot be written
         logger.error("nc sync: the file store refused the login; the project is paused until it is resumed by hand")
 
     def _on_failure(self, project: str, exc: Exception) -> None:
@@ -672,8 +677,8 @@ class SyncManager:
             if cursor == "":
                 if self.reindex_cooldown_left(project):
                     raise ValueError(REINDEX_COOLDOWN_MSG)
-                self._reindex_started[project] = self._clock()
                 self._reset(project)
+                self._reindex_started[project] = self._clock()  # only a reset that worked starts the cooldown
             result = self._guarded(project, reindex=True, file_limit=REINDEX_FILES_PER_CALL, seconds=REINDEX_PASS_SECONDS)
             if result.state in (STATE_PAUSED, STATE_FAILED):
                 raise ValueError("the file store did not answer: nothing was lost, try again later")

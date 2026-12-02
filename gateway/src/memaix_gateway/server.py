@@ -3043,6 +3043,10 @@ def nc_share_link(project: str, path: str, expire_days: int = 7, password: str |
     _rl(user, project)
     acl = _get_acl()
     backend = _get_nc_files(project, user)
+    try:
+        backend = _breaker_files(acl, project, backend, ("create_share_link",))
+    except write_breaker.BreakerOpen:
+        raise t_files_routed.write_paused_error() from None
     return _audited(
         user, project, "nc_share_link", t_nc_files.nc_share_link, acl, user, project, path, expire_days, password,
         _files=backend,
@@ -3142,11 +3146,22 @@ def trash_purge(project: str, trash_id: str) -> dict:
     )
 
 
+def _breaker_files(acl, project: str, files, methods: tuple[str, ...]):
+    """For a project on the Nextcloud file store: ask the write breaker first (BreakerOpen when it is closed to writes,
+    and no backend is handed out, so nothing is sent) and report the outcome of *methods* to it. Any other project gets
+    its backend untouched."""
+    if not _nc_sync_project_active(acl, project):
+        return files
+    write_breaker.DEFAULT.check(project)
+    return write_breaker.Guarded(files, project, methods)
+
+
 def _purge_backends(acl, project: str, user: str):
-    """(vault root, Nextcloud backend) factories for one project's purge; each is only called for an entry of that store."""
+    """(vault root, Nextcloud backend) factories for one project's purge; each is only called for an entry of that store.
+    The Nextcloud one is behind the write breaker, so an auth pause or a dead storage means no request at all."""
     return (
         lambda: Path(t_files._vault(acl, project)).resolve(),
-        lambda: _get_nc_files(project, user),
+        lambda: _breaker_files(acl, project, _get_nc_files(project, user), ("purge_trash",)),
     )
 
 

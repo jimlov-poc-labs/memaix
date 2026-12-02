@@ -134,6 +134,11 @@ class AuthRefused(AdapterError):
         self.status = status
 
 
+class ServerError(AdapterError):
+    """The storage answered with a 5xx that is not a transport error (500, 507, ...): a fault of the storage, which
+    the write breaker counts. 423 and 413 are not this: they are about the request."""
+
+
 class TransportError(AdapterError):
     """The storage did not answer (timeout, connection error, unusable URL). A
     request that ended like this may or may not have been carried out."""
@@ -423,9 +428,11 @@ class WebDavFilesAdapter:
         if code == 423:
             return AdapterError("the file is locked, try again")
         if code == 507:
-            return AdapterError("storage is full")
+            return ServerError("storage is full")
         if code in (408, 429, 502, 503, 504) or code >= 520:
             return TransportError(f"storage returned HTTP {code}")  # the outcome of a write may be uncertain
+        if code >= 500:
+            return ServerError(f"storage returned HTTP {code}")
         return AdapterError(f"storage returned HTTP {code}")
 
     def _expect(self, resp, ok: tuple[int, ...]) -> None:
@@ -933,7 +940,7 @@ class WebDavFilesAdapter:
             # A gateway, proxy or origin timeout can fire after the storage accepted the
             # MOVE and keeps working on it: that is an uncertain outcome, never a refusal.
             raise TransportError(f"storage returned HTTP {code}")
-        raise AdapterError(f"storage returned HTTP {code}")
+        raise self._fail_status(code)
 
     def move(self, from_path: str, to_path: str) -> None:
         """Rename/move a file or folder. Creates missing destination folders.
@@ -1000,13 +1007,15 @@ class WebDavFilesAdapter:
             return True
         if code == 404:
             return False
+        if code == 401:
+            raise self._fail_status(401)  # a refused login: AuthRefused, like every other request
         if 300 <= code < 400:
             raise Redirected("cannot delete: the storage redirected the request")  # a redirect is an answer: nothing was deleted
         if code in (408, 502, 503, 504) or code >= 520:
             raise TransportError(f"storage returned HTTP {code}")  # may have been carried out: uncertain
         if code == 423:
             raise AdapterError("cannot delete: the entry is locked, try again")
-        raise AdapterError(f"storage returned HTTP {code}")
+        raise self._fail_status(code)
 
     def _ocs_request(self, method: str, url: str, **kwargs):
         headers = {"OCS-APIRequest": "true", "Accept": "application/json"}

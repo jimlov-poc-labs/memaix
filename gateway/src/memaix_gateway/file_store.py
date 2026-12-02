@@ -846,6 +846,7 @@ class NcStore(_Base):
             wb.DEFAULT.record_failure(self._project)  # the storage did not answer: counts like a failed write
             raise
         except (ValueError, AccessDenied):
+            wb.DEFAULT.release_trial(self._project)  # a refusal made here: nothing is known about the storage
             raise
         except Exception as exc:
             wb.DEFAULT.settle(self._project, exc)

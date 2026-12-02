@@ -1120,7 +1120,7 @@ def test_code_channel_error_text_never_contains_the_url():
 class _FakeSMTP:
     sent: list = []
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, timeout=None):
         pass
 
     def __enter__(self):

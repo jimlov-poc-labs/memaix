@@ -61,6 +61,11 @@ def tool_error(exc: FileStoreError, path: object = None) -> ValueError:
     return ToolError(exc.message, exc.code)
 
 
+def write_paused_error(path: object = None) -> ValueError:
+    """The client-facing error of a write the breaker refused (fixed text, nothing was sent)."""
+    return tool_error(FileStoreError(file_store.WRITE_PAUSED), path)
+
+
 _DENIED_CODES = frozenset({
     "reserved", "protected", "frozen", "policy_denied", "wrong_layer", "cross_store", "invalid_path", "invalid_argument",
     "invalid_config", "legacy_trash", "not_found", file_store.WRITE_PAUSED,

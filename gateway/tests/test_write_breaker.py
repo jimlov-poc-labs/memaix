@@ -104,7 +104,7 @@ def test_the_failure_table_is_bounded():
 
 def test_what_counts_as_a_failure():
     assert write_breaker.classify(dav.AuthRefused("x", 401)) == write_breaker.AUTH
-    assert write_breaker.classify(dav.AuthRefused("x", 403)) == write_breaker.FAILURE  # a folder or a lock can refuse: not a wrong login
+    assert write_breaker.classify(dav.AuthRefused("x", 403)) == write_breaker.NEUTRAL  # a lock or a scanner can refuse one request
     assert write_breaker.classify(dav.Unreachable("x")) == write_breaker.FAILURE
     assert write_breaker.classify(dav.TransportError("x")) == write_breaker.FAILURE
     assert write_breaker.classify(requests.ReadTimeout("t")) == write_breaker.FAILURE

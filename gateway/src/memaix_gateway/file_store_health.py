@@ -234,25 +234,37 @@ class HealthMonitor:
 
     def _probe(self, project: str, now: int) -> str:
         """Quota, write, read back: three requests, each behind the rate gate. Anything that goes wrong is a class,
-        never the error text (it can carry the server address)."""
+        never the error text (it can carry the server address). A refusal of the root (401/403) or a 401 anywhere
+        pauses the project; a 403 on the probe file alone is a fault of the storage, not of the login."""
         found: dict = {}
         try:
             files = self._files_for(project)
             self._sync.throttle()
             found = files.quota_info()
-            token = self._token()
-            self._sync.throttle()
-            files.probe_put(token)
-            self._sync.throttle()
-            kind = OK if files.probe_get() == token else PROBE_WRITE
+            kind = self._probe_file(files)
         except dav.AuthRefused:
-            self._sync.report_refusal(project)  # pauses the project and counts towards stopping all syncing
+            self._sync.report_refusal(project)  # pauses the project and counts (once) towards stopping all syncing
             kind = AUTH
         except Exception as exc:  # noqa: BLE001
             kind = _kind_of(exc)
+        if kind != OK:
+            logger.warning("file store health: the probe failed (%s)", kind)
         quota = {"quota_used": found.get("used"), "quota_available": found.get("available")} if found else {}
         self._store.save(project, last_probe=now, probe_ok=1 if kind == OK else 0, probe_kind=None if kind == OK else kind, **quota)
         return kind
+
+    def _probe_file(self, files: Any) -> str:
+        token = self._token()
+        try:
+            self._sync.throttle()
+            files.probe_put(token)
+            self._sync.throttle()
+            back = files.probe_get()
+        except dav.AuthRefused as exc:
+            if exc.status == 401:
+                raise
+            raise dav.AdapterError("the probe file was refused") from None
+        return OK if back == token else PROBE_WRITE
 
     # -- state and alarm ---------------------------------------------------------------------------
 
