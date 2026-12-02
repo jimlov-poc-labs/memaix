@@ -456,6 +456,13 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   en enskild fil (lås, virusskanning, rättighet) är bara det anropets eget fel och stoppar inget. En ägare kan se läget med
   `file_store_health(project)`. `search_reindex` från början (utan `cursor`) kan köras högst var femte minut per projekt;
   fortsätt en påbörjad körning med `cursor="continue"`.
+- **Flytta ett projekt till Nextcloud (bara ägare):** `file_store_switch(project, action)`. `status` visar var projektet står,
+  `compare` läser både valvet och Nextcloud och är grön först när varje fil finns på båda sidor med samma sha256 och inga
+  namn krockar (rapporten innehåller aldrig filinnehåll), `freeze`/`unfreeze` stänger och öppnar skrivning, `resume_sync`
+  häver en paus efter nekad inloggning men bara efter en enda lyckad inloggning (en nekad stänger nya försök i en timme).
+  `activate` och `rollback` gör inget direkt: de köar en begäran som en person godkänner i webbens utkorg, aldrig via MCP,
+  `outbox_approve` eller en dialog. Be inte om det igen; säg åt personen att öppna utkorgen. Valvkopiorna raderas aldrig.
+  Körbok: docs/DESIGN-SINGLE-MASTER-FILE-STORE.md avsnitt 9.5.
 - **Publik länk:** `nc_files_write` skapar ingen länk. Anropa `nc_share_link(project, path, expire_days)`
   efteråt med samma sökväg. Alltid skrivskyddad, alltid utgångsdatum (standard 7 dagar, högst 90),
   bara projektägare. Alla med länken kan läsa innehållet, så skapa en bara när ägaren ber om det,

@@ -10,7 +10,6 @@ import inspect
 import json
 
 import pytest
-import yaml
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
