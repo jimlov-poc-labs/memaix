@@ -83,6 +83,11 @@ class FileExists(Exception):
     """put_stream refused to overwrite an existing file."""
 
 
+class PreconditionFailed(Exception):
+    """A PUT with If-Match was answered 412: the file changed since the caller read it (a definite answer,
+    nothing was written)."""
+
+
 # --- Trash (FEATURE-NEXTCLOUD-BACKEND.md "Flytt, radering och soptunna") ----
 # ".trash" at the root of the project's Nextcloud folder is reserved: only the
 # private trash_* adapter methods below may address it. Every public method
@@ -323,6 +328,12 @@ def clean_etag(value: object) -> str | None:
     return text
 
 
+def clean_if_match(value: object) -> str | None:
+    """An If-Match value: ONE clean ETag. A comma (a list) or a star (a wildcard) anywhere refuses it."""
+    text = clean_etag(value)
+    return None if text is None or "," in text or "*" in text else text
+
+
 def _clean_modified(value: object) -> str | None:
     """getlastmodified (RFC 1123) as an ISO-8601 UTC string; None when it does not parse."""
     if not isinstance(value, str) or len(value) > 64:
@@ -516,11 +527,23 @@ class WebDavFilesAdapter:
         for i in range(1, len(parts)):
             self._mkcol("/".join(parts[:i]), **extra)
 
-    def _put(self, rel: str, data: bytes, path: str, create_only: bool) -> str:
+    @staticmethod
+    def _put_headers(create_only: bool, if_match: str | None) -> dict:
+        """The precondition header of a PUT. create_only and if_match exclude each other, and an If-Match
+        that is not a clean ETag is refused: dropping it would turn a guarded write into an unconditional one."""
+        if if_match is None:
+            return {"If-None-Match": "*"} if create_only else {}
+        validated = clean_if_match(if_match)
+        if create_only or validated is None:
+            raise ValueError("if_match must be an ETag from files_stat or files_list, and cannot be combined with create_only")
+        return {"If-Match": validated}
+
+    def _put(self, rel: str, data: bytes, path: str, create_only: bool, if_match: str | None = None) -> str:
         """PUT first; only when the parent folder is missing (409/404) create the
         folders and retry once, so a write into an existing folder is one request.
-        Errors are fixed text: no server URL, account name or path."""
-        headers = {"If-None-Match": "*"} if create_only else {}
+        Errors are fixed text: no server URL, account name or path. With if_match a 412 raises
+        PreconditionFailed (the file changed since it was read)."""
+        headers = self._put_headers(create_only, if_match)
 
         def attempt():
             return self._dav_retry("PUT", rel, data=data, headers=headers, timeout=WRITE_TIMEOUT)
@@ -529,8 +552,11 @@ class WebDavFilesAdapter:
         if resp.status_code in (404, 409) and "/" in rel:
             self._prepare_parents(rel)
             resp = attempt()
-        if create_only and resp.status_code == 412:
-            raise FileExists(rel)
+        if resp.status_code == 412:
+            if create_only:
+                raise FileExists(rel)
+            if if_match is not None:
+                raise PreconditionFailed(rel)
         if resp.status_code in (404, 409):
             raise ValueError("cannot write: a parent folder is missing or a file is in the way")
         self._expect(resp, (200, 201, 204))
@@ -542,10 +568,11 @@ class WebDavFilesAdapter:
         except Exception:  # noqa: BLE001 - requests errors embed the server URL
             raise AdapterError(_MSG_DEST_FOLDERS) from None
 
-    def write_file(self, path: str, content: str, *, create_only: bool = False) -> str:
+    def write_file(self, path: str, content: str, *, create_only: bool = False, if_match: str | None = None) -> str:
         """Write text (at most MAX_TEXT_WRITE_BYTES, counted in UTF-8 bytes). Missing parent folders are
-        created. With create_only the PUT carries If-None-Match: * and an existing file raises FileExists."""
-        return self._put(_safe_rel(path), encode_text(content), path, create_only)
+        created. With create_only the PUT carries If-None-Match: * and an existing file raises FileExists.
+        With if_match it carries If-Match and a changed file raises PreconditionFailed."""
+        return self._put(_safe_rel(path), encode_text(content), path, create_only, if_match)
 
     def write_binary(self, path: str, data: bytes, *, create_only: bool = False) -> str:
         """Same as write_file but for raw bytes (e.g. a generated .odt or a PDF) —

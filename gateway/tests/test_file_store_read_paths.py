@@ -41,6 +41,8 @@ class SpyNc:
         self.etags: dict[str, str] = {}
         self.calls: list[tuple] = []
         self.fail: Exception | None = None
+        self.write_error: Exception | None = None
+        self.write_kwargs: list[dict] = []
         self.extra_rows: list[dict] = []
         self.extra_hits: list[dict] = []
 
@@ -86,10 +88,25 @@ class SpyNc:
             return None, etag
         return self.files[path].encode(), etag
 
-    def write_file(self, path, content, *, create_only=False):
+    def write_file(self, path, content, *, create_only=False, if_match=None):
         self._go("write", path)
+        self.write_kwargs.append({"create_only": create_only, "if_match": if_match})
+        if self.write_error is not None:
+            raise self.write_error
+        if create_only and path in self.files:
+            raise dav.FileExists(path)
+        if if_match is not None and self._etag(path) != if_match:
+            raise dav.PreconditionFailed(path)
         self.files[path] = content
         self.etags[path] = '"etag-2"'
+        return f"ok: {path}"
+
+    def write_binary(self, path, data, *, create_only=False):
+        self._go("write_binary", path)
+        self.write_kwargs.append({"create_only": create_only})
+        if create_only and path in self.files:
+            raise dav.FileExists(path)
+        self.files[path] = data.decode("latin-1")
         return f"ok: {path}"
 
     def search_files(self, query, path):

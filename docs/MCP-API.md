@@ -59,7 +59,7 @@ gatewayen implementerar (se `BUILD.md` för bygg-ordning). PM-modulens verktyg d
 | `files_read` | `project, path` | `{path, content, mime}` | collaborator |
 | `files_search` | `project, query, path="/"` | `[{path, matches}]` (träffar från Nextcloud har `untrusted: true`) | collaborator |
 | `files_stat` | `project, path="/"` | `{exists, path, type, size, etag?, modified?, cached?, age_s?}` | collaborator |
-| `files_write` | `project, path, content, protected=false` | `{path, bytes}` | collaborator (befintlig skyddad fil kräver `protected=true`) |
+| `files_write` | `project, path, content, protected=false, create_only=false, if_match=null` | `{path, bytes}` | collaborator (befintlig skyddad fil kräver `protected=true`) |
 | `files_move` | `project, from_path, to_path, overwrite=false, protected=false` | `{moved, from, to, kind, protected, replaced_trash_id}` | collaborator |
 | `files_delete` | `project, path, reason, recursive=false, expected_count=null, protected=false` | `{deleted, trash_id, ...}` eller `{deleted:false, count, sample, needs}` | collaborator |
 
