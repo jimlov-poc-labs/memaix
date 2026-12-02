@@ -204,7 +204,7 @@ class NcSyncer:
         self._walk()
         walked = not tree.pending_dirs(project, 1)
         if walked:
-            self._settle(root_etag)
+            self._settle()
         self._index_dirty(self._budget.files if file_limit is None else file_limit)
         tree.update_state(project, last_ok=nt.now_iso(), consecutive_failures=0)
         return self._finish(PASS_COMPLETE if walked and not tree.dirty_files(project, 1) else PASS_PARTIAL)
@@ -235,7 +235,7 @@ class NcSyncer:
         elif row["etag"] != root_etag:
             tree.set_status(project, "", nt.STATUS_OK, etag=root_etag)
 
-    def _settle(self, root_etag: str) -> None:
+    def _settle(self) -> None:
         """The whole diff is done: removals become final, and the root ETag is written (only now)."""
         tree, project = self._d.tree, self._project
         self._finalize_gone()
