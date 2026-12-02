@@ -50,9 +50,10 @@ def chunk_text(text: str, size: int = 800, overlap: int = 120) -> list[str]:
 
 def index_upsert(
     store, embedder, project: str, source_type: str, ref: str, title: str, text: str,
-    *, chunk_chars: int = 800, chunk_overlap: int = 120,
+    *, chunk_chars: int = 800, chunk_overlap: int = 120, updated_at: str | None = None,
 ) -> int:
-    """(Re)index one source document. Returns the number of chunks written."""
+    """(Re)index one source document. Returns the number of chunks written. *updated_at*: the document's own
+    modification time (ISO), default now."""
     pieces = chunk_text(text, chunk_chars, chunk_overlap)
     if not pieces:
         store.delete(project, source_type, ref)
@@ -62,7 +63,7 @@ def index_upsert(
         {"chunk_ix": i, "title": title, "text": piece, "vector": vec}
         for i, (piece, vec) in enumerate(zip(pieces, vectors))
     ]
-    store.replace_chunks(project, source_type, ref, chunks)
+    store.replace_chunks(project, source_type, ref, chunks, updated_at=updated_at)
     return len(chunks)
 
 
@@ -162,9 +163,12 @@ def _index_other_files(store, embedder, project: str, vault: Path) -> tuple[int,
     return chunks, sources
 
 
-def reindex_project(store, embedder, acl, project: str) -> dict:
+def reindex_project(store, embedder, acl, project: str, *, nc_active: bool = False) -> dict:
     """Walk a project's vault (memory/, backlog/*.md, other text files) and
-    (re)index everything. Returns {"chunks": total, "sources": count}."""
+    (re)index everything. Returns {"chunks": total, "sources": count}.
+
+    *nc_active*: the project's files live in Nextcloud (single master file store). Its vault copies are then NOT
+    indexed as 'file' (the Nextcloud sync does that under the same refs), so only memory and backlog are walked."""
     vault_str = acl.resource(project, "vault")
     if not vault_str:
         raise ValueError(f"project {project!r} has no vault configured")
@@ -172,7 +176,8 @@ def reindex_project(store, embedder, acl, project: str) -> dict:
     _purge_reserved_file_rows(store, project)
     total_chunks = 0
     sources = 0
-    for index_pass in (_index_memory_dir, _index_backlog_dir, _index_other_files):
+    passes = (_index_memory_dir, _index_backlog_dir) if nc_active else (_index_memory_dir, _index_backlog_dir, _index_other_files)
+    for index_pass in passes:
         chunks, n = index_pass(store, embedder, project, vault)
         total_chunks += chunks
         sources += n

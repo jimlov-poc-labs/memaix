@@ -742,6 +742,15 @@ def _file_events_purge_loop():
     return purge_loop(_server._file_events_path)
 
 
+def _file_store_sync_loop():
+    """Nextcloud ETag polling for projects on the Nextcloud file store (PR 6). Always installed, but each round re-reads
+    the gate and the project markers: with the gate off (or not exactly true) or no active project it sends nothing
+    and creates no table."""
+    from .search.nc_sync import sync_loop
+
+    return sync_loop(_server._nc_sync_projects, _server._nc_sync_tick)
+
+
 # (config-sektion, flagga, loop-fabrik) — ordningen avgör lindningsordningen.
 _BACKGROUND_LOOPS = (
     ("brief", "enabled", _brief_loop),
@@ -751,6 +760,7 @@ _BACKGROUND_LOOPS = (
     ("booking", "watch_enabled", _booking_watch_loop),
     ("trash", "auto_purge_enabled", _trash_auto_purge_loop),  # per project: acl.yaml trash_auto_purge (off unless true)
     ("file_events", "purge_enabled", _file_events_purge_loop),  # only if the database exists
+    ("file_store", "sync_enabled", _file_store_sync_loop),  # only projects with the gate exactly true and the project active
 )
 
 

@@ -225,7 +225,7 @@ Sökning spänner över flera projekt, så identitet/rate-limit/audit körs mot
 | Verktyg | Signatur | Beskrivning |
 |---------|----------|-------------|
 | `search_all` | `(query: str, projects: list[str]\|None=None, limit: int=8)` | Enhetlig sökning; returnerar rankade källhänvisningar (se §7). |
-| `search_reindex` | `(project: str)` | Bygg om indexet för ett projekt (owner). Returnerar antal indexerade chunkar. |
+| `search_reindex` | `(project: str, cursor: str = "")` | Bygg om indexet för ett projekt (owner). Returnerar antal indexerade chunkar. För ett projekt på Nextcloud-fillagret hämtas filerna från Nextcloud och körningen kan vara delvis: svaret har då `partial: true, next: "continue"`; anropa igen med `cursor="continue"` tills `partial` är false. |
 | `search_status` | `()` | Embedder aktiv? dimension? antal chunkar per projekt (bara projekt användaren ser). |
 
 Ingen `ask`/generate-tool — generering är klientens jobb. Beskriv i verktygets

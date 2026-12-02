@@ -563,8 +563,8 @@ def test_only_the_routed_read_tools_import_file_store():
 
     src = pathlib.Path(fs.__file__).parent
     pattern = re.compile(r"^\s*(from\s+\S*file_store\s+import|import\s+\S*file_store\b|from\s+\.+\s+import[^\n]*\bfile_store\b)", re.M)
-    offenders = [p.name for p in src.rglob("*.py") if p.name != "file_store.py" and pattern.search(p.read_text())]
-    assert offenders == ["files_routed.py"]
+    offenders = sorted(p.name for p in src.rglob("*.py") if p.name != "file_store.py" and pattern.search(p.read_text()))
+    assert offenders == ["files_routed.py", "nc_sync.py"]  # PR 6: the sync classifies server names like a listing does
 
 
 def test_vault_store_os_errors_map_to_fixed_text(vault, monkeypatch):

@@ -888,3 +888,9 @@ class NcStore(_Base):
             finally:
                 self._drop(dest, real)
         return result
+
+
+# For the Nextcloud sync (search/nc_sync.py): the same classification of a server name that NcStore listings use.
+classify_server_name = NcStore._classify
+CLASS_OK = _OK
+CLASS_UNUSABLE = _UNUSABLE

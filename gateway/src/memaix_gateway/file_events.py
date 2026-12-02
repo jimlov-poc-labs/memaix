@@ -24,8 +24,8 @@ RETENTION_DAYS = 400
 MAX_PATH_CHARS = 1024
 MAX_FIELD_CHARS = 200
 OP_WRITE = "write"
-OPS = frozenset({OP_WRITE, "create", "move", "delete", "restore", "purge"})
-SOURCES = frozenset({"gateway", "human"})
+OPS = frozenset({OP_WRITE, "create", "move", "delete", "restore", "purge", "summary"})  # summary: the sync dropped events past its cap (bytes = how many)
+SOURCES = frozenset({"gateway", "human", "external"})  # external: seen by the Nextcloud sync, made outside the gateway
 # Why an event has ok=0: the call was refused (denied), its outcome is unknown and must be checked by hand
 # (uncertain), or it failed for another reason (failed). None for ok=1.
 CAUSE_DENIED, CAUSE_UNCERTAIN, CAUSE_FAILED = "denied", "uncertain", "failed"
@@ -162,6 +162,27 @@ class FileEventStore:
                 (project, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def has_recent_gateway(self, project: str, path: str, window_s: int) -> bool:
+        """True when the gateway itself touched *path*, a folder above it or something below it within the last
+        *window_s* seconds (the sync uses this to tell its own gateway's writes from changes made outside)."""
+        since = _iso(_now() - timedelta(seconds=window_s))
+        bare = path.strip("/")
+        if not bare:
+            return False
+        shapes = (bare, "/" + bare)
+        with self._lock, closing(self._connect()) as conn:
+            for shape in shapes:
+                row = conn.execute(
+                    "SELECT 1 FROM file_events WHERE project=? AND source='gateway' AND (ok=1 OR cause='uncertain') AND ts>=? AND ("
+                    "path=? OR to_path=? OR (path<>'' AND substr(?,1,length(path)+1)=path||'/') "
+                    "OR (to_path<>'' AND substr(?,1,length(to_path)+1)=to_path||'/') "
+                    "OR substr(path,1,?)=? OR substr(to_path,1,?)=?) LIMIT 1",
+                    (project, since, shape, shape, shape, shape, len(shape) + 1, shape + "/", len(shape) + 1, shape + "/"),
+                ).fetchone()
+                if row is not None:
+                    return True
+        return False
 
     def purge(self, retention_days: int = RETENTION_DAYS) -> int:
         """Delete events older than the retention (400 days); the number of rows removed. Called when the store

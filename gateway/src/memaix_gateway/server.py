@@ -14,6 +14,7 @@ import logging
 import os
 import posixpath
 import sys
+import threading
 from pathlib import Path
 from typing import NoReturn
 
@@ -598,6 +599,8 @@ def _reindex_routed_move(user, project, result) -> None:
     if layer is None or layer[0] != t_files_routed.LAYER_NEXTCLOUD:
         return
     _drop_refs_below(project, result, "nc_file", "from")
+    for source_type in ("file", "nc_file"):  # an overwritten target must not keep a row that points at replaced content
+        _drop_refs_below(project, result, source_type, "to")
     backend = _get_nc_files(project, user)
     _reindex_moved(project, result, "file", lambda bare: backend.read_file("/" + bare))
 
@@ -684,13 +687,84 @@ SEARCH_INDEX_HANDLERS = {
 }
 
 
+def _index_db_path() -> Path:
+    return Path(os.environ.get("MEMAIX_INDEX_DB", str(_data_dir() / "memaix-index.db")))
+
+
 def _get_search_store():
     global _search_store
     if _search_store is None:
         from .search.store import EmbeddingStore
-        db_path = Path(os.environ.get("MEMAIX_INDEX_DB", str(_data_dir() / "memaix-index.db")))
-        _search_store = EmbeddingStore.for_path(db_path)
+        _search_store = EmbeddingStore.for_path(_index_db_path())
     return _search_store
+
+
+# --- Nextcloud sync (PR 6): only ever built for a project the gate and its marker say is active -------------------
+
+_nc_sync = None
+_nc_sync_guard = threading.Lock()
+
+
+def _get_nc_sync():
+    """The process-wide sync manager. Building it creates nc_tree / nc_sync_state, so it is only asked for once a
+    project is active (the loop) or an owner reindexes an active project."""
+    global _nc_sync
+    with _nc_sync_guard:
+        if _nc_sync is None:
+            from .search.nc_sync import SYNC_USER, SyncManager
+            from .search.nc_tree import NcTreeStore
+
+            store = _get_search_store()
+            _nc_sync = SyncManager(
+                lambda project: _get_nc_files(project, SYNC_USER), store, _get_search_embedder,
+                NcTreeStore(store.db_path), _nc_sync_sink,
+            )
+        return _nc_sync
+
+
+def _nc_sync_projects() -> list[str]:
+    """The projects to poll: gate exactly true and the project active, re-read from the config every call. Anything
+    odd (a gate that is not a real boolean, a broken marker) means 'not this project': fail closed, nothing is sent."""
+    try:
+        acl = _get_acl()
+        if not t_files_routed.gate_is_on():
+            return []
+        names = sorted(acl.projects)
+    except Exception:  # noqa: BLE001
+        return []
+    return [p for p in names if _nc_sync_project_active(acl, p)]
+
+
+def _nc_sync_project_active(acl, project: str) -> bool:
+    try:
+        return t_files_routed.active_cfg(acl, project) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _nc_sync_tick(project: str) -> str:
+    """One poll of one project; refuses (and sends nothing) unless the project is still active at this moment."""
+    if not _nc_sync_project_active(_get_acl(), project):
+        return "off"
+    return _get_nc_sync().tick(project)
+
+
+def _nc_sync_sink(project: str):
+    """Where changes made outside the gateway are noted (file_events, source external, no content). A change the
+    gateway itself just made (a file_events row for the same path in the last two minutes) is not 'external'."""
+    from .file_events import FileEvent
+    from .search.nc_sync import GATEWAY_WINDOW_S
+
+    def sink(op: str, path: str, to_path: str | None, etag: str | None, size: int | None) -> None:
+        events = _get_file_events()
+        if events.has_recent_gateway(project, path, GATEWAY_WINDOW_S):
+            return
+        events.record(FileEvent(
+            project=project, user="nextcloud", tool="nc_sync", op=op, path=path, ok=True, to_path=to_path, bytes=size,
+            etag=etag, source="external",
+        ))
+
+    return sink
 
 
 def _get_search_embedder():
@@ -1535,14 +1609,26 @@ def search_all(query: str, projects: list[str] | None = None, limit: int = 8) ->
 
 
 @mcp.tool()
-def search_reindex(project: str) -> dict:
-    """Rebuild the search index for a project from its current vault content (owner only)."""
+def search_reindex(project: str, cursor: str = "") -> dict:
+    """Rebuild the search index for a project from its current vault content (owner only). For a project on the
+    Nextcloud file store the files come from Nextcloud and the run may be partial: it then answers
+    {"partial": true, "next": "continue"}; call again with cursor="continue" until partial is false."""
     user = _user()
     _rl(user, project)
     acl = _get_acl()
     acl.enforce(user, project, "owner")
+    if cursor not in ("", "continue"):
+        raise ValueError("cursor must be empty or 'continue'")
     from .search.index import reindex_project
-    return reindex_project(_get_search_store(), _get_search_embedder(), acl, project)
+    if not _routed_project(project):
+        if cursor:
+            raise ValueError("cursor only applies to a project on the Nextcloud file store")
+        return reindex_project(_get_search_store(), _get_search_embedder(), acl, project)
+    sync = _get_nc_sync()
+    if sync.paused_reason(project):  # refuse before anything is read or deleted: no call to Nextcloud
+        raise ValueError("the file sync is paused (the file store refused the login): fix the credentials and resume it first")
+    base = {"chunks": 0, "sources": 0} if cursor else reindex_project(_get_search_store(), _get_search_embedder(), acl, project, nc_active=True)
+    return {**base, **sync.reindex(project, cursor)}
 
 
 @mcp.tool()

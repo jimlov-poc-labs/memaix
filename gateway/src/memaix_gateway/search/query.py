@@ -180,7 +180,23 @@ def _email_hits(acl, user: str, projects: list[str] | None, query: str, email_se
     return hits
 
 
-def _to_result(acl, item: dict) -> dict:
+def _active_projects(acl, projects: list[str], cfg: dict | None) -> set[str]:
+    """Projects whose files live in Nextcloud (gate exactly true and the project active). A project whose mode
+    cannot be read counts as not active: it keeps today's behaviour."""
+    from ..tools import files_routed
+
+    memaix_cfg = (cfg or {}).get("memaix") if cfg else None
+    active: set[str] = set()
+    for project in projects:
+        try:
+            if files_routed.mode_is_nextcloud(acl, project, memaix_cfg):
+                active.add(project)
+        except Exception:  # noqa: BLE001
+            continue
+    return active
+
+
+def _to_result(acl, item: dict, active: frozenset[str] | set[str] = frozenset()) -> dict:
     hit = {
         "project": item["project"],
         "source_type": item["source_type"],
@@ -193,6 +209,9 @@ def _to_result(acl, item: dict) -> dict:
     # presenteras som faktum i sökresultat (SELF-IMPROVING-SYSTEM Fas B).
     if item["source_type"] == "memory":
         hit["status"] = _memory_status(acl, item["project"], item["ref"])
+    # Content that came from Nextcloud is data written by people and others: marked, never an instruction.
+    if item["source_type"] == "file" and item["project"] in active:
+        hit["untrusted"] = True
     return hit
 
 
@@ -218,6 +237,11 @@ def search_all(
 
     scoped_by_source = {st: _scoped_projects(acl, user, projects, st) for st in _SOURCE_TYPES}
     all_scoped = sorted({p for ps in scoped_by_source.values() for p in ps})
+    # A project on the Nextcloud file store: its files are the 'file' rows the sync writes. Old 'nc_file' rows
+    # (from before it moved) never surface, so the same document is not found twice and a stale copy cannot leak.
+    active = _active_projects(acl, all_scoped, cfg)
+    if active:
+        scoped_by_source["nc_file"] = [p for p in scoped_by_source["nc_file"] if p not in active]
 
     lexical_hits = _lexical_hits(store, scoped_by_source, query, limit)
 
@@ -238,5 +262,5 @@ def search_all(
         fused = _apply_decay(fused, store, decay_lambda)
 
     # limit <= 0 returns one hit (the old loop appended before checking the cap).
-    results = [_to_result(acl, item) for item in fused[:max(limit, 1)]]
+    results = [_to_result(acl, item, active) for item in fused[:max(limit, 1)]]
     return {"results": results, "semantic": semantic_used, "projects_searched": all_scoped}
