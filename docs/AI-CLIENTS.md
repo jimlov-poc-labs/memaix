@@ -464,19 +464,27 @@ Nextcloud-appen med underkategorierna i sig (till exempel `production`, `review`
 sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <projekt>/production/fil.md`.
 
 - **Text:** `nc_files_write(project, path, content, create_only)`. Saknade mappar skapas.
-  Textvägarna (`nc_files_write`, `files_write`, routade eller inte) nekar namn som kräver binärt innehåll:
-  png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, epub samt arkivändelserna docm, xlsm, pptm, dotm, xlsb, odt,
-  ods, odp, zip och jar, med meningen `Files of type .docx cannot be written as text; use nc_files_write_binary
-  (base64).` Annars kunde en docx med makron skrivas byte för byte som UTF-8-text förbi alla innehållskontroller.
-  `md`, `txt` och `csv` får inte innehålla NUL; övriga textändelser (html, json, yaml, py ...) är oförändrade.
-  Kontrollen sitter i en gemensam funktion (`check_text_write`) som anropas av `nc_files_write`, `t_files.write_file`
-  (hela valvsidan, även `files_write` i valvläge) och `NcStore.write_text`; valvets egna tillståndsskrivningar
-  (memory/, backlog/ ...) använder inga av de nekade ändelserna och påverkas inte. Migrering och rapportgenerering
-  är oförändrade.
-- **Flytta och byta namn:** `files_move`/`nc_files_move` nekar att byta en fils ändelse till en annan tillåten typ
+  Text får bara skrivas med godkända ändelser: **md, txt, csv, tsv, json, yaml, yml, xml, rst och log**
+  (en enda konstant, `ALLOWED_TEXT_EXTENSIONS`). Allt annat nekas på alla textvägar (`nc_files_write`,
+  `files_write` routad eller inte, `NcStore.write_text`, `t_files.write_file`), till exempel
+  `Files of type .html cannot be written as text. Allowed text types: md, txt, csv, tsv, json, yaml, yml, xml, rst, log.`
+  och för namn utan ändelse `The file name has no extension. Allowed text types: ...`. Namn som slutar på
+  mellanslag eller punkt, namn utan namn före ändelsen (`.md`) och ogiltig sökväg nekas också. Binära ändelser
+  (png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, epub samt docm, xlsm, pptm, dotm, xlsb, odt, ods, odp, zip, jar)
+  behåller sin egen mening, `Files of type .docx cannot be written as text; use nc_files_write_binary (base64).`
+  Text får inte innehålla NUL. Kontrollen sitter i en gemensam funktion (`check_text_write`). Valvets egna
+  tillståndsskrivningar (`memory_write`, `memory_append`, `backlog_*`, `pm_*`, onboarding och profilen
+  `shared/om-*.md`, `_system`, git) går genom andra funktioner och passerar inte kontrollen; däremot är `files_write`
+  mot memory/, backlog/ och pm/ en användarskrivning och följer listan. Läsning, radering, återställning och ångra
+  påverkas inte: befintliga filer med andra ändelser förblir läsbara. Migrering, rapportgenerering,
+  `nc_files_write_binary` och webbuppladdningen är oförändrade (egen lista).
+- **Flytta och byta namn:** `files_move`/`nc_files_move` nekar att byta en fils ändelse till en annan filtyp
   (`Renaming a file to a different type is not allowed; upload it again with the correct type.`), till exempel
-  pdf till docx eller txt till epub. Samma typ, text till text (csv/txt/md), jpg till jpeg och mål utanför listan
-  är oförändrade. Mappar berörs inte.
+  pdf till docx, py till md eller pdf till json. En fil av godkänd typ (text- eller uppladdningstyp) får bara få en godkänd
+  ändelse: `Renaming to .html is not allowed; allowed types: png, jpg, ... log.` En BEFINTLIG fil med icke-godkänd ändelse
+  (py, html, utan ändelse ...) kan fortfarande flyttas och döpas om, men bara till samma ändelse
+  (`A .py file can only be renamed to the same type (.py).`). Oförändrat namn (flytt till annan mapp, ångra) går alltid.
+  Mappar berörs inte.
   `create_only=true` vägrar skriva över en befintlig fil. Att skriva över en BEFINTLIG fil under `decisions/`
   eller `agent/`, eller en fil som heter `*-approved*` eller `*-draft-N*`, kräver `protected=true` (gäller även
   `nc_files_write_binary` och `files_write`); nya filer där skapas utan flaggan. Fråga användaren först.

@@ -46,7 +46,7 @@ def rig(tmp_path):
     return acl, vault
 
 
-@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".gitkeep", "d/.gitkeep", ".gitlab-ci.yml"])
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".gitkeep.md", "d/.gitkeep.txt", ".gitlab-ci.yml"])
 def test_files_write_allows_legit_dot_git_lookalikes(rig, path):
     acl, vault = rig
     files.write_file(acl, "alice", "p", path, "x")
