@@ -34,6 +34,7 @@ from memaix_gateway.connectors.adapters.files_webdav import AdapterError, FileEx
 from memaix_gateway.safety.audit import AuditLog
 from memaix_gateway.web import routes as web_routes_mod
 from memaix_gateway.web.api import files_upload as up
+from memaix_gateway.web.api import upload_content as uc
 
 ISS = "https://mcp.example.test"
 AUD = "https://mcp.example.test"
@@ -215,7 +216,7 @@ def test_verifier_without_audience_denies(rig):
 
 def test_plain_user_token_without_service_client_403(rig):
     r = put(rig, token=mint(sub="alice"))
-    assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+    assert r.status_code == 403 and r.json()["error"] == "forbidden"
     assert rig.backend.puts == []
     assert audit_rows(rig)[-1][3] == 0
 
@@ -285,7 +286,7 @@ def test_body_longer_than_declared_413(rig):
 
 def test_body_shorter_than_declared_400(rig):
     r = ok_put(rig, body=PNG, headers={"Content-Length": str(len(PNG) + 50)})
-    assert r.status_code == 400 and r.json() == {"error": "bad_length"}
+    assert r.status_code == 400 and r.json()["error"] == "bad_length"
     assert rig.backend.puts == []
 
 
@@ -302,7 +303,7 @@ def test_bad_content_length_400(rig):
 
 def test_empty_file_400(rig):
     r = ok_put(rig, body=b"")
-    assert r.status_code == 400 and r.json() == {"error": "empty_file"}
+    assert r.status_code == 400 and r.json()["error"] == "empty_file"
 
 
 # ------------------------------------------------------------------ path and content
@@ -324,13 +325,13 @@ def test_webp_needs_both_riff_and_webp(rig):
 @pytest.mark.parametrize("name", ["a.exe", "a", "a.png.exe", "a.exe.png", "a.tar.pdf", ".png", "a.svg", "a.png.", "a.html"])
 def test_bad_extension_400(rig, name):
     r = ok_put(rig, f"proj/{name}", PNG)
-    assert r.status_code == 400 and r.json() == {"error": "bad_path"}
+    assert r.status_code == 400 and r.json()["error"] == "bad_path"
     assert rig.backend.puts == []
 
 
 def test_traversal_percent_encoded_400(rig):
     r = ok_put(rig, "proj/%2e%2e/x.png")
-    assert r.status_code == 400 and r.json() == {"error": "bad_path"}
+    assert r.status_code == 400 and r.json()["error"] == "bad_path"
 
 
 def test_traversal_in_the_middle_400(rig):
@@ -339,7 +340,7 @@ def test_traversal_in_the_middle_400(rig):
 
 def test_absolute_path_400(rig):
     r = ok_put(rig, "proj//etc/x.png")
-    assert r.status_code == 400 and r.json() == {"error": "bad_path"}
+    assert r.status_code == 400 and r.json()["error"] == "bad_path"
 
 
 def test_backslash_nul_and_hidden_400(rig):
@@ -359,7 +360,7 @@ def test_only_path_directory_is_not_a_file(rig):
 def test_existing_file_409(rig):
     rig.backend.exists = True
     r = ok_put(rig)
-    assert r.status_code == 409 and r.json() == {"error": "exists"}
+    assert r.status_code == 409 and r.json()["error"] == "exists"
     assert audit_rows(rig)[-1][3] == 0
 
 
@@ -491,7 +492,7 @@ def test_put_stream_other_error_raises_and_bad_path_rejected():
 
 def test_admin_acts_as_denied_even_with_tools_and_projects(rig):
     r = put(rig, token=mint(sub="svc-admin"))
-    assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+    assert r.status_code == 403 and r.json()["error"] == "forbidden"
     assert rig.backend.puts == [] and rig.used == []
     assert "admin" in audit_rows(rig)[-1][4] and audit_rows(rig)[-1][3] == 0
 
@@ -546,7 +547,7 @@ def test_slow_body_times_out_408_and_is_audited(rig, monkeypatch):
             )
 
     r = asyncio.run(run())
-    assert r.status_code == 408 and r.json() == {"error": "timeout"}
+    assert r.status_code == 408 and r.json()["error"] == "timeout"
     assert rig.backend.puts == []
     assert audit_rows(rig)[-1][3:] == (0, "denied: timeout")
 
@@ -655,7 +656,7 @@ def test_full_slots_503_before_body_is_read(rig, monkeypatch):
     monkeypatch.setattr(up, "_spool_body", forbidden)
     monkeypatch.setattr(up, "_slot_semaphore", lambda: _Locked())
     r = ok_put(rig)
-    assert r.status_code == 503 and r.headers["Retry-After"] == "5" and r.json() == {"error": "busy"}
+    assert r.status_code == 503 and r.headers["Retry-After"] == "5" and r.json()["error"] == "busy"
     assert called == [] and spy.spools == [] and rig.backend.puts == []
     assert audit_rows(rig)[-1][3:] == (0, "denied: busy")
 
@@ -743,7 +744,7 @@ def test_text_files_accepted(rig, name, body):
 )
 def test_text_files_rejected(rig, name, body):
     r = ok_put(rig, f"proj/{name}", body)
-    assert r.status_code == 415 and r.json() == {"error": "bad_content"}
+    assert r.status_code == 415 and r.json()["error"] == "bad_content"
     assert rig.backend.puts == []
 
 
@@ -768,14 +769,14 @@ def test_text_over_cap_413(rig):
 @pytest.mark.parametrize("name", ["x.docx.exe", "x.exe.docx", "x.docm", "x.xlsm", "x.doc", "x.csv.exe", "x.exe.txt", "x.zip"])
 def test_office_bad_extensions_400(rig, name):
     r = ok_put(rig, f"proj/{name}", office("docx"))
-    assert r.status_code == 400 and r.json() == {"error": "bad_path"}
+    assert r.status_code == 400 and r.json()["error"] == "bad_path"
     assert rig.backend.puts == []
 
 
 def _expect_bad_content(rig, name, body):
     r = ok_put(rig, f"proj/{name}", body)
     assert r.status_code == 415
-    assert r.json() == {"error": "bad_content"}
+    assert r.json()["error"] == "bad_content"
     assert rig.backend.puts == []
 
 
@@ -787,7 +788,7 @@ def test_office_with_png_content_rejected(rig, kind):
 @pytest.mark.parametrize("kind", ["docx", "xlsx", "pptx"])
 def test_office_empty_file_400(rig, kind):
     r = ok_put(rig, f"proj/a.{kind}", b"")
-    assert r.status_code == 400 and r.json() == {"error": "empty_file"}
+    assert r.status_code == 400 and r.json()["error"] == "empty_file"
 
 
 def test_office_wrong_family_rejected(rig):
@@ -908,9 +909,9 @@ def test_old_types_still_need_their_own_magic(rig, name):
 
 
 def test_magic_matches_unknown_extension_is_false():
-    assert up.magic_matches("exe", b"MZ" + b"\x00" * 20) is False
-    assert up.magic_matches("docx", b"%PDF-1.7") is False
-    assert up.magic_matches("docx", b"PK\x03\x04rest") is True
+    assert uc.magic_matches("exe", b"MZ" + b"\x00" * 20) is False
+    assert uc.magic_matches("docx", b"%PDF-1.7") is False
+    assert uc.magic_matches("docx", b"PK\x03\x04rest") is True
 
 
 # ------------------------------------------------------------------ review round: hardening
@@ -1028,3 +1029,95 @@ def test_slow_archive_check_times_out_408(rig, monkeypatch):
     r = ok_put(rig, "proj/a.docx", office("docx"))
     assert r.status_code == 408
     assert rig.backend.puts == []
+
+
+# ------------------------------------------------------------------ md, epub and human messages
+
+_ALLOWED_LIST = "png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, csv, txt, md, epub"
+_EPUB_MIME = b"application/epub+zip"
+
+
+def make_epub(extra: dict[str, bytes] | None = None, *, compress_mimetype=False, container=True) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        kind = zipfile.ZIP_DEFLATED if compress_mimetype else zipfile.ZIP_STORED
+        zf.writestr(zipfile.ZipInfo("mimetype"), _EPUB_MIME, compress_type=kind)
+        if container:
+            zf.writestr("META-INF/container.xml", b"<container/>")
+        zf.writestr("OEBPS/content.opf", b"<package/>")
+        for name, data in (extra or {}).items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_md_and_epub_accepted(rig):
+    assert ok_put(rig, "proj/notes/a.md", b"\xef\xbb\xbf# Title \xc3\xa5\n").status_code == 201
+    book = make_epub({"OEBPS/style.css": b"p{}", "OEBPS/cover.png": PNG})
+    assert ok_put(rig, "proj/books/a.EPUB", book).status_code == 201
+    assert rig.backend.puts[-1][1] == book
+
+
+def test_md_rejected_like_txt(rig):
+    r = ok_put(rig, "proj/a.md", b"# t\n\x00")
+    assert r.status_code == 415
+    assert r.json() == {
+        "error": "bad_content",
+        "message": "The .md file contains a NUL character. Remove it or save the file as plain UTF-8 text.",
+    }
+
+
+@pytest.mark.parametrize(
+    "body,fragment",
+    [
+        (make_epub(compress_mimetype=True), "the first entry must be an uncompressed 'mimetype' file"),
+        (make_epub(container=False), "META-INF/container.xml is missing"),
+        (make_epub({"OEBPS/app.js": b"x"}), "executable or script file (.js)"),
+        (make_epub({"OEBPS/x.bin": b"x"}), "executable or script file (.bin)"),
+        (make_epub({"OEBPS/../../x.xhtml": b"x"}), "unsafe name"),
+        (PNG, "does not look like a .epub"),
+    ],
+)
+def test_bad_epub_rejected_with_reason(rig, body, fragment):
+    r = ok_put(rig, "proj/a.epub", body)
+    assert r.status_code == 415
+    assert r.json()["error"] == "bad_content"
+    assert fragment in r.json()["message"]
+    assert rig.backend.puts == []
+
+
+def test_epub_mimetype_must_be_exact(rig):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(zipfile.ZipInfo("mimetype"), b"application/epub+zip\n", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", b"<c/>")
+    assert ok_put(rig, "proj/a.epub", buf.getvalue()).status_code == 415
+
+
+def test_web_refusals_carry_the_error_code_and_a_message(rig):
+    bad_ext = ok_put(rig, "proj/a.exe", PNG)
+    assert bad_ext.status_code == 400
+    assert bad_ext.json() == {"error": "bad_path", "message": f"File type .exe is not allowed. Allowed types: {_ALLOWED_LIST}."}
+    two = ok_put(rig, "proj/x.docx.exe", PNG)
+    assert two.json()["message"].startswith("The file name has more than one extension (x.docx.exe)")
+    magic = ok_put(rig, "proj/a.png", PDF)
+    assert magic.status_code == 415
+    assert magic.json() == {
+        "error": "bad_content",
+        "message": "The content does not look like a .png (the file header does not match).",
+    }
+    empty = ok_put(rig, "proj/a.png", b"")
+    assert empty.json() == {"error": "empty_file", "message": "The file is empty."}
+    big = ok_put(rig, "proj/a.txt", b"a" * (up.MAX_UPLOAD_BYTES + 1))
+    assert big.status_code == 413
+    assert big.json() == {"error": "too_large", "message": "The file is too large (max 10 MiB for the web upload)."}
+
+
+def test_text_invalid_utf8_message_has_position(rig):
+    r = ok_put(rig, "proj/a.csv", b"a,b\n" + b"x" * 10 + b"\xff")
+    assert r.json()["message"] == "The .csv file is not valid UTF-8 (invalid byte at position 15). Re-save it as UTF-8."
+
+
+def test_errors_without_a_human_message_keep_their_old_shape(rig):
+    r = put(rig, "proj/a.png", PNG)  # no token
+    assert r.status_code == 401
+    assert r.json() == {"error": "not_authenticated"}

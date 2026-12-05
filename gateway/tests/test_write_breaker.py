@@ -172,7 +172,7 @@ def test_the_binary_write_path_has_the_same_stop(on):
     write_breaker.DEFAULT.record_failure("proj", auth=True)
     before = len(on.backend.calls)
     with pytest.raises(ValueError, match="write_paused"):
-        server.nc_files_write_binary("proj", "docs/b.bin", "aGk=")
+        server.nc_files_write_binary("proj", "docs/b.txt", "aGk=")
     assert len(on.backend.calls) == before
 
 
@@ -241,9 +241,9 @@ def test_a_refused_login_on_a_binary_write_stops_the_next_write(live, monkeypatc
 
     monkeypatch.setattr(live.adapter, "write_binary", refused)
     with pytest.raises(dav.AuthRefused):  # the legacy tool lets the adapter's error through
-        server.nc_files_write_binary("proj", "docs/b.bin", "aGk=")
+        server.nc_files_write_binary("proj", "docs/b.txt", "aGk=")
     with pytest.raises(ValueError, match="write_paused"):
-        server.nc_files_write_binary("proj", "docs/b.bin", "aGk=")
+        server.nc_files_write_binary("proj", "docs/b.txt", "aGk=")
     assert calls == [1]
 
 

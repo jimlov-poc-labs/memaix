@@ -3062,8 +3062,11 @@ def nc_files_write(
 def nc_files_write_binary(
     project: str, path: str, content_base64: str, create_only: bool = True, protected: bool = False,
 ) -> dict:
-    """Write a binary file (e.g. PDF) given as base64 to the project's Nextcloud
-    files (max 5 MB here). Standard base64 with = padding (whitespace ignored). Never
+    """Write a binary file given as base64 to the project's Nextcloud files (max 5 MiB here).
+    Allowed types, one extension per name: png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, csv,
+    txt, md, epub. Content is checked like the web upload (header, no macros/OLE/executables in
+    Office and EPUB files, strict UTF-8 for text); a refusal explains what and why.
+    Standard base64 with = padding (whitespace ignored). Never
     overwrites unless create_only=false (nc_files_write defaults to false). Overwriting
     a protected file (decisions/, agent/, *-approved*, *-draft-N*) also needs protected=true.
     Returns size and sha256; verify with nc_files_read_binary."""

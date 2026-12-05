@@ -22,6 +22,7 @@ from ..connectors.adapters.files_webdav import (
     clean_path,
     encode_text,
 )
+from ..web.api.upload_content import ContentRejected, extension_of, validate_bytes
 from .nc_trash import PROTECTED_OVERWRITE_MSG, is_protected
 
 # Binary payloads travel as base64 inside the MCP call, so they are capped far
@@ -89,22 +90,21 @@ def nc_files_write(
         raise _exists_error(path, create_only) from None
 
 
-def nc_files_write_binary(
-    acl: Acl, user_id: str, project: str, path: str, content_base64: str, create_only: bool = True,
-    protected: bool = False, *, _files,
-) -> dict:
-    """Write a binary file (PDF etc.) given as base64. Never overwrites unless
-    create_only=False is passed explicitly. Returns size and sha256 so the
-    caller can verify with nc_files_read_binary."""
-    acl.enforce(user_id, project, "collaborator")
-    must_create = _must_create(path, create_only, protected)
+def _check_binary_name(path: str) -> None:
+    """The extension rule of the web upload on the name as sent AND as the path
+    is cleaned for writing, so a spelling trick cannot pass one and use the other."""
+    extension_of(path)
+    extension_of(clean_path(path))
+
+
+def _decode_base64(content_base64: object) -> bytes:
     if not isinstance(content_base64, str):
         raise ValueError("content_base64 must be a string")
     if len(content_base64) > (MAX_MCP_BINARY_BYTES * 4) // 3 + len(content_base64) // 60 + 16:
-        raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web upload")
+        raise ContentRejected("too_large_mcp")
     compact = "".join(content_base64.split())  # line-wrapped base64 is fine
     if not compact:
-        raise ValueError("content_base64 is empty")
+        raise ContentRejected("empty")
     try:
         data = base64.b64decode(compact, validate=True)
     except ValueError:  # binascii.Error is a ValueError
@@ -112,7 +112,25 @@ def nc_files_write_binary(
             "content_base64 must be standard base64 (RFC 4648 alphabet, with = padding; whitespace is ignored)"
         ) from None
     if len(data) > MAX_MCP_BINARY_BYTES:
-        raise ValueError(f"file too large for MCP (max {MAX_MCP_BINARY_BYTES} bytes); use the web upload")
+        raise ContentRejected("too_large_mcp")
+    return data
+
+
+def nc_files_write_binary(
+    acl: Acl, user_id: str, project: str, path: str, content_base64: str, create_only: bool = True,
+    protected: bool = False, *, _files,
+) -> dict:
+    """Write a binary file given as base64. Allowed types (one extension only): png, jpg, jpeg, webp,
+    gif, pdf, docx, xlsx, pptx, csv, txt, md, epub, max 5 MiB. The decoded bytes get the same checks as the
+    web upload before anything reaches Nextcloud: header, Office/EPUB package contents (no macros,
+    OLE objects or executables), strict UTF-8 for text. A refusal is a ValueError whose message says what
+    was stopped and why. Never overwrites unless create_only=False is passed explicitly. Returns size
+    and sha256 so the caller can verify with nc_files_read_binary."""
+    acl.enforce(user_id, project, "collaborator")
+    must_create = _must_create(path, create_only, protected)
+    _check_binary_name(path)
+    data = _decode_base64(content_base64)
+    validate_bytes(clean_path(path), data)  # fail closed: anything doubtful is refused before the write
     try:
         _files.write_binary(path, data, create_only=must_create)
     except FileExists:

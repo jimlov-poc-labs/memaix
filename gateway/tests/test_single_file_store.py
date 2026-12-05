@@ -123,11 +123,11 @@ def test_binary_roundtrip_with_sha(acl):
 
 def test_binary_never_overwrites_by_default(acl):
     ad, dav = _adapter()
-    b64 = base64.b64encode(b"A").decode()
+    b64 = base64.b64encode(b"%PDF-1.7 A").decode()
     t_nc.nc_files_write_binary(acl, "alice", "p", "/d.pdf", b64, _files=ad)
     with pytest.raises(ValueError, match="already exists"):
-        t_nc.nc_files_write_binary(acl, "alice", "p", "/d.pdf", base64.b64encode(b"B").decode(), _files=ad)
-    assert dav.files["d.pdf"] == b"A"
+        t_nc.nc_files_write_binary(acl, "alice", "p", "/d.pdf", base64.b64encode(b"%PDF-1.7 B").decode(), _files=ad)
+    assert dav.files["d.pdf"] == b"%PDF-1.7 A"
 
 
 def test_text_create_only_error_is_clear(acl):
@@ -147,8 +147,9 @@ def test_binary_rejects_invalid_base64(acl, bad):
 def test_binary_size_cap(acl):
     ad, dav = _adapter()
     big = base64.b64encode(b"\0" * (t_nc.MAX_MCP_BINARY_BYTES + 1)).decode()
-    with pytest.raises(ValueError, match="too large"):
-        t_nc.nc_files_write_binary(acl, "alice", "p", "/big.bin", big, _files=ad)
+    with pytest.raises(ValueError) as caught:
+        t_nc.nc_files_write_binary(acl, "alice", "p", "/big.pdf", big, _files=ad)
+    assert str(caught.value) == "File too large for MCP (max 5 MiB); use the web upload (max 10 MiB)."
     assert dav.files == {}
 
 
@@ -377,8 +378,9 @@ def test_read_binary_cap_refuses_before_download():
 def test_binary_accepts_wrapped_base64_and_rejects_empty(acl):
     ad, dav = _adapter()
     wrapped = base64.encodebytes(b"hello world" * 10).decode()  # contains newlines
-    out = t_nc.nc_files_write_binary(acl, "alice", "p", "/w.bin", wrapped, _files=ad)
+    out = t_nc.nc_files_write_binary(acl, "alice", "p", "/w.txt", wrapped, _files=ad)
     assert out["size"] == 110
     for empty in ("", "  \n"):
-        with pytest.raises(ValueError, match="empty"):
-            t_nc.nc_files_write_binary(acl, "alice", "p", "/e.bin", empty, _files=ad)
+        with pytest.raises(ValueError) as caught:
+            t_nc.nc_files_write_binary(acl, "alice", "p", "/e.txt", empty, _files=ad)
+        assert str(caught.value) == "The file is empty."

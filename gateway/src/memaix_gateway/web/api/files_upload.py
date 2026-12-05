@@ -44,11 +44,13 @@ from ...file_events import CAUSE_DENIED, CAUSE_FAILED, CAUSE_UNCERTAIN, EventFie
 from ...paths import validate_relative_path
 from ...tools.files_routed import WriteRefused, nc_write_guard
 from .upload_content import (
-    OFFICE_EXTENSIONS,
     TEXT_EXTENSIONS,
+    ZIP_EXTENSIONS,
     ContentRejected,
     Utf8TextCheck,
-    check_office_archive,
+    check_magic,
+    check_zip_archive,
+    extension_of,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,19 +59,19 @@ TOOL_NAME = "nc_files_upload"  # pseudo-tool: only a value in service_clients.<i
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 RATE_LIMIT = 10  # uploads per window per client
 RATE_WINDOW_S = 60
-ALLOWED_EXTENSIONS = frozenset({"png", "jpg", "jpeg", "webp", "gif", "pdf", "docx", "xlsx", "pptx", "csv", "txt"})
 MAX_PATH_CHARS = 1024
 CHECK_TIMEOUT_S = 10  # archive check; the worker thread cannot be killed, see _check_office_timed
 BODY_TIMEOUT_S = 120  # total time allowed for streaming the body in (slow-body guard)
 MAX_CONCURRENT_UPLOADS = 4  # simultaneous uploads to Nextcloud (each holds a pool thread)
 _BAD_PATH = "bad path"
 _HEAD_BYTES = 16
-_ZIP_LOCAL_HEADER = b"PK\x03\x04"
 _SPOOL_MEMORY = 1024 * 1024
 
 
-def _err(code: str, status: int, headers: dict | None = None) -> JSONResponse:
-    return JSONResponse({"error": code}, status_code=status, headers={"Cache-Control": "no-store", **(headers or {})})
+def _err(code: str, status: int, headers: dict | None = None, message: str | None = None) -> JSONResponse:
+    """Error body: the stable ``error`` code, plus (additively) a fixed human ``message`` when there is one."""
+    body = {"error": code} if message is None else {"error": code, "message": message}
+    return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store", **(headers or {})})
 
 
 # One semaphore per running event loop, created on first use (an asyncio
@@ -91,9 +93,22 @@ _DENY_CAUSES = {
 }
 
 
+def _refusal(code: str, status: int, reason: str, audit: str = "") -> "_Deny":
+    """A _Deny carrying the fixed human message of *reason* (see upload_content.MESSAGES)."""
+    return _Deny(code, status, audit, message=ContentRejected(reason).message)
+
+
+def _content_deny(exc: ContentRejected, audit: str = "content does not match extension") -> "_Deny":
+    return _Deny("bad_content", 415, audit, message=exc.message)
+
+
 class _Deny(Exception):
-    def __init__(self, code: str, status: int, audit: str = "", *, log_audit: bool = True, headers: dict | None = None):
+    def __init__(
+        self, code: str, status: int, audit: str = "", *, log_audit: bool = True, headers: dict | None = None,
+        message: str | None = None,
+    ):
         super().__init__(code)
+        self.message = message
         self.code = code
         self.status = status
         self.audit = audit or code
@@ -125,37 +140,6 @@ def normalise_path(raw) -> str:
     if any(s in ("..", ".") for s in unquote(rel).split("/")):
         raise ValueError(_BAD_PATH)
     return rel
-
-
-def extension_of(rel: str) -> str:
-    """The one allowed extension of the file name, lower-case. Raises
-    ValueError for no extension, a second extension (x.png.exe, x.exe.png) or
-    one outside the allowlist."""
-    name = rel.rsplit("/", 1)[-1]
-    if name.count(".") != 1 or name.endswith("."):
-        raise ValueError("bad extension")
-    stem, ext = name.rsplit(".", 1)
-    ext = ext.lower()
-    if not stem or ext not in ALLOWED_EXTENSIONS:
-        raise ValueError("bad extension")
-    return ext
-
-
-def magic_matches(ext: str, head: bytes) -> bool:
-    if ext == "png":
-        return head.startswith(b"\x89PNG\r\n\x1a\n")
-    if ext in ("jpg", "jpeg"):
-        return head.startswith(b"\xff\xd8\xff")
-    if ext == "gif":
-        return head.startswith((b"GIF87a", b"GIF89a"))
-    if ext == "webp":
-        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
-    if ext == "pdf":
-        return head.startswith(b"%PDF-")
-    if ext in OFFICE_EXTENSIONS:
-        return head.startswith(_ZIP_LOCAL_HEADER)  # the archive itself is checked in _check_office
-    # csv/txt have no magic; their bytes are checked while streaming. Anything else: no.
-    return ext in TEXT_EXTENSIONS
 
 
 def _bearer(request: Request) -> str | None:
@@ -261,9 +245,9 @@ def _declared_length(request: Request) -> int:
         raise _Deny("bad_length", 400)
     length = int(raw)
     if length == 0:
-        raise _Deny("empty_file", 400)
+        raise _refusal("empty_file", 400, "empty")
     if length > MAX_UPLOAD_BYTES:
-        raise _Deny("too_large", 413)
+        raise _refusal("too_large", 413, "too_large_web")
     return length
 
 
@@ -278,19 +262,25 @@ class _BodyState:
         self.digest = hashlib.sha256()
         self.head = b""
         self.total = 0
-        self.text = Utf8TextCheck() if ext in TEXT_EXTENSIONS else None
+        self.text = Utf8TextCheck(ext) if ext in TEXT_EXTENSIONS else None
 
     def feed(self, chunk: bytes) -> None:
         self.total += len(chunk)
         if self.total > self.declared or self.total > MAX_UPLOAD_BYTES:
-            raise _Deny("too_large", 413, "body longer than declared")
+            raise _refusal("too_large", 413, "too_large_web", "body longer than declared")
         if len(self.head) < _HEAD_BYTES:
             self.head += chunk[: _HEAD_BYTES - len(self.head)]
-            if len(self.head) >= _HEAD_BYTES and not magic_matches(self.ext, self.head):
-                raise _Deny("bad_content", 415, "content does not match extension")
+            if len(self.head) >= _HEAD_BYTES:
+                self._check_magic()
         self._check_text(chunk)
         self.digest.update(chunk)
         self.spool.write(chunk)
+
+    def _check_magic(self) -> None:
+        try:
+            check_magic(self.ext, self.head)
+        except ContentRejected as exc:
+            raise _content_deny(exc) from exc
 
     def _check_text(self, chunk: bytes) -> None:
         if self.text is None:
@@ -298,15 +288,14 @@ class _BodyState:
         try:
             self.text.feed(chunk)
         except ContentRejected as exc:
-            raise _Deny("bad_content", 415, "content does not match extension") from exc
+            raise _content_deny(exc) from exc
 
     def finish(self) -> None:
         if self.total == 0:
-            raise _Deny("empty_file", 400)
+            raise _refusal("empty_file", 400, "empty")
         if self.total != self.declared:
             raise _Deny("bad_length", 400, "body shorter than declared")
-        if not magic_matches(self.ext, self.head):
-            raise _Deny("bad_content", 415, "content does not match extension")
+        self._check_magic()
         self._finish_text()
 
     def _finish_text(self) -> None:
@@ -315,17 +304,17 @@ class _BodyState:
         try:
             self.text.finish()
         except ContentRejected as exc:
-            raise _Deny("bad_content", 415, "content does not match extension") from exc
+            raise _content_deny(exc) from exc
 
 
 def _check_office(spool, ext: str) -> None:
-    """ZIP-level content check for docx/xlsx/pptx (central directory only)."""
-    if ext not in OFFICE_EXTENSIONS:
+    """ZIP-level content check for docx/xlsx/pptx/epub (central directory only)."""
+    if ext not in ZIP_EXTENSIONS:
         return
     try:
-        check_office_archive(spool, ext)
+        check_zip_archive(spool, ext)
     except ContentRejected as exc:
-        raise _Deny("bad_content", 415, "archive content does not match extension") from exc
+        raise _content_deny(exc, "archive content does not match extension") from exc
 
 
 async def _check_office_timed(spool, ext: str) -> None:
@@ -382,15 +371,17 @@ async def api_files_upload(request: Request) -> JSONResponse:
         try:
             rel = normalise_path(raw_path)
             ext = extension_of(rel)
+        except ContentRejected as exc:
+            raise _Deny("bad_path", 400, "rejected path or extension", message=exc.message) from exc
         except ValueError as exc:
-            raise _Deny("bad_path", 400, "rejected path or extension") from exc
+            raise _refusal("bad_path", 400, "bad_path", "rejected path or extension") from exc
         return await _store(request, sc, project, rel, ext, declared)
     except _Deny as deny:
         if user != "-" and deny.log_audit:  # unauthenticated/throttled noise stays out of the audit log
             _audit(user, project, False, deny.audit)
         else:
             logger.info("files upload refused: %s", deny.code)
-        return _err(deny.code, deny.status, deny.headers)
+        return _err(deny.code, deny.status, deny.headers, deny.message)
     # Fail closed with a bare code; detail goes only to the server log.
     except Exception:  # noqa: BLE001
         logger.exception("files upload failed unexpectedly")
