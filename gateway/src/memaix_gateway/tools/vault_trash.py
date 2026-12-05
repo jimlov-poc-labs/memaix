@@ -746,6 +746,8 @@ def _restore_dest(vault: Path, root: Path, rec: dict, to_path: str | None) -> tu
         dest = _clean_parts(to_path)
         if nt.is_protected("/".join(dest)):
             raise ValueError("cannot restore into a protected path")
+        if rec.get("kind") != "dir":  # a file keeps its type, as in files_move (fail closed: anything but a folder)
+            check_rename(rec["original_path"], "/".join(dest))
     _guard(vault, root, dest)
     return dest
 

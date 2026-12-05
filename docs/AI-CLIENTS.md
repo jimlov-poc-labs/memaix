@@ -484,6 +484,11 @@ sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <pr
   ändelse: `Renaming to .html is not allowed; allowed types: png, jpg, ... log.` En BEFINTLIG fil med icke-godkänd ändelse
   (py, html, utan ändelse ...) kan fortfarande flyttas och döpas om, men bara till samma ändelse
   (`A .py file can only be renamed to the same type (.py).`). Oförändrat namn (flytt till annan mapp, ångra) går alltid.
+  Samma regler gäller `trash_restore` med `to_path` (för filer; återställning till originalsökvägen går alltid).
+  Namn med kolon (`x.exe:.md`) eller utan namn före ändelsen (`.md`) nekas vid namnbyte.
+  Att skriva över en BEFINTLIG fil med icke-godkänd ändelse (t.ex. en gammal `.py` eller `.html`) nekas också
+  och undantas medvetet inte: vägen är att radera den och skriva en ny fil med godkänd ändelse. Gamla
+  ångra-poster för ett namnbyte från icke-godkänd till godkänd ändelse nekas nu vid ångra (smalt kantfall).
   Mappar berörs inte.
   `create_only=true` vägrar skriva över en befintlig fil. Att skriva över en BEFINTLIG fil under `decisions/`
   eller `agent/`, eller en fil som heter `*-approved*` eller `*-draft-N*`, kräver `protected=true` (gäller även

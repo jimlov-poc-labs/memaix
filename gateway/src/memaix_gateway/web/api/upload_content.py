@@ -84,6 +84,7 @@ MESSAGES = {
     "text_binary_type": "Files of type .{ext} cannot be written as text; use nc_files_write_binary (base64).",
     "text_ext_not_allowed": "Files of type .{ext} cannot be written as text. Allowed text types: {text_allowed}.",
     "text_ext_none": "The file name has no extension. Allowed text types: {text_allowed}.",
+    "name_colon": "The file name must not contain ':'.",
     "rename_type": "Renaming a file to a different type is not allowed; upload it again with the correct type.",
     "rename_target": "Renaming to .{ext} is not allowed; allowed types: {rename_allowed}.",
     "rename_target_none": "Renaming to a name without an extension is not allowed; allowed types: {rename_allowed}.",
@@ -477,6 +478,14 @@ def _check_rename_target(new: str) -> None:
         raise ContentRejected("rename_target", ext=_safe(new, 12)) if new else ContentRejected("rename_target_none")
 
 
+def _refuse_odd_new_name(name: str, ext: str) -> None:
+    """A colon (an NTFS stream name such as x.exe:.md) or nothing before the extension (.md) is no file name."""
+    if ":" in name:
+        raise ContentRejected("name_colon")
+    if ext and not _fold(name).rsplit(".", 1)[0]:
+        raise ContentRejected("name_empty", ext=_safe(ext, 12))
+
+
 def check_rename(src: str, dst: str) -> None:
     """Rules for renaming a FILE (folders are not checked). A file never changes into a different type (pdf to docx,
     txt to epub, py to md ...): the new name would claim content nobody checked. An approved file (upload or text
@@ -488,6 +497,7 @@ def check_rename(src: str, dst: str) -> None:
         return
     _refuse_trailing(new_name)
     old, new = _tail_extension(old_name), _tail_extension(new_name)
+    _refuse_odd_new_name(new_name, new)
     if new in _APPROVED_EXTENSIONS and _type_family(new) != _type_family(old):
         raise ContentRejected("rename_type")
     if old in _APPROVED_EXTENSIONS:

@@ -169,7 +169,7 @@ def test_nul_in_any_allowed_text_type_is_refused(world, mode, tool, ext):
 @pytest.mark.parametrize("name", ["memory/page.html", "memory/Makefile", "backlog/x.py", "pm/run.sh"])
 def test_files_write_on_state_folders_is_a_user_write_and_follows_the_allowlist(world, mode, name):
     before = _stored(world)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="written as text|no extension"):
         server.files_write("proj", name, "x")
     assert _stored(world) == before
 
@@ -289,3 +289,92 @@ def test_undo_of_a_move_of_an_unapproved_file_is_not_blocked(world, mode, tool):
     _seed(world, "x.py", _where(mode, tool))
     getattr(server, tool)("proj", "docs/x.py", "docs/sub/x.py")
     getattr(server, tool)("proj", "docs/sub/x.py", "docs/x.py")
+
+
+# ------------------------------------------------------------------ restore, state-folder messages, odd rename names
+
+def _trashed(world, tool: str, name: str = "docs/orig.md") -> str:
+    """Write a text file with *tool*, delete it with the matching delete tool, return the trash id."""
+    deleter = server.files_delete if tool == "files_write" else server.nc_files_delete
+    _text_tools()[tool]("proj", name, "restore me")
+    return deleter("proj", name, "cleanup")["trash_id"]
+
+
+@pytest.mark.parametrize("tool", ["files_write", "nc_files_write"])
+@pytest.mark.parametrize(
+    "dest,message",
+    [
+        ("docs/evil.html", _rename_target("html")),
+        ("docs/evil.exe", _rename_target("exe")),
+        ("docs/evil.sh", _rename_target("sh")),
+        ("docs/evil", NONE_TARGET),
+        ("docs/evil.pdf", RENAME_MSG),
+        ("docs/evil.docx", RENAME_MSG),
+        ("docs/.md", "The file name is missing before the extension (.md). Give the file a name."),
+        ("docs/x.md.", "The file name ends with a space or a dot. Remove it and try again."),
+    ],
+)
+def test_restore_to_another_path_follows_the_rename_rules(world, mode, tool, dest, message):
+    trash_id = _trashed(world, tool)
+    before = _stored(world)
+    with pytest.raises(ValueError) as caught:
+        server.trash_restore("proj", trash_id, dest)
+    assert str(caught.value) == message
+    assert _stored(world) == before
+
+
+@pytest.mark.parametrize("tool", ["files_write", "nc_files_write"])
+@pytest.mark.parametrize("dest", [None, "docs/other.md", "docs/sub/orig.md", "docs/o.json"])
+def test_restore_to_the_original_or_an_approved_path_still_works(world, mode, tool, dest):
+    trash_id = _trashed(world, tool)
+    assert server.trash_restore("proj", trash_id, dest)["restored"] is True
+
+
+@pytest.mark.parametrize("tool", ["files_write", "nc_files_write"])
+def test_restore_of_an_old_unapproved_file_keeps_its_extension_only(world, mode, tool):
+    in_vault = tool == "files_write" and mode == "legacy"
+    _seed(world, "old.py", in_vault)
+    deleter = server.files_delete if in_vault else server.nc_files_delete
+    trash_id = deleter("proj", "docs/old.py", "cleanup")["trash_id"]
+    with pytest.raises(ValueError) as caught:
+        server.trash_restore("proj", trash_id, "docs/new.html")
+    assert str(caught.value) == LEGACY_PY
+    assert server.trash_restore("proj", trash_id)["restored"] is True
+
+
+@pytest.mark.parametrize("name", ["memory/page.html", "memory/Makefile", "backlog/x.py", "pm/run.sh"])
+def test_files_write_on_state_folders_gives_the_informative_message(world, mode, name):
+    with pytest.raises(ValueError) as caught:
+        server.files_write("proj", name, "x")
+    ext = name.rsplit(".", 1)[-1]
+    expected = _no_ext_message() if "." not in name else f"Files of type .{ext} cannot be written as text. Allowed text types: {TEXT_ALLOWED_LIST}."
+    assert str(caught.value) == expected
+
+
+@pytest.mark.parametrize("tool", ["nc_files_move", "files_move"])
+@pytest.mark.parametrize(
+    "src,dst,message",
+    [
+        ("a.md", ".md", "The file name is missing before the extension (.md). Give the file a name."),
+        ("a.py", ".py", "The file name is missing before the extension (.py). Give the file a name."),
+        ("a.md", "x.exe:.md", "The file name must not contain ':'."),
+        ("a.py", "x.py:y.py", "The file name must not contain ':'."),
+    ],
+)
+def test_rename_refuses_an_empty_name_and_a_colon(world, mode, tool, src, dst, message):
+    _seed(world, src, _where(mode, tool))
+    before = _stored(world)
+    with pytest.raises(ValueError) as caught:
+        getattr(server, tool)("proj", f"docs/{src}", f"docs/{dst}")
+    assert str(caught.value) == message
+    assert _stored(world) == before
+
+
+def test_project_create_still_writes_gitkeep_and_gitignore_directly(tmp_path):
+    from memaix_gateway.access_admin import AccessAdmin
+
+    vault = tmp_path / "newvault"
+    AccessAdmin._build_vault(vault)
+    assert (vault / "memory" / ".gitkeep").is_file()
+    assert (vault / "backlog" / ".gitkeep").is_file()
+    assert (vault / ".gitignore").read_text() == ".memaix.db*\n"
