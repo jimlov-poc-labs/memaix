@@ -43,6 +43,13 @@ from ...connectors.adapters.files_webdav import AdapterError, FileExists
 from ...file_events import CAUSE_DENIED, CAUSE_FAILED, CAUSE_UNCERTAIN, EventFields
 from ...paths import validate_relative_path
 from ...tools.files_routed import WriteRefused, nc_write_guard
+from .upload_content import (
+    OFFICE_EXTENSIONS,
+    TEXT_EXTENSIONS,
+    ContentRejected,
+    Utf8TextCheck,
+    check_office_archive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +57,13 @@ TOOL_NAME = "nc_files_upload"  # pseudo-tool: only a value in service_clients.<i
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 RATE_LIMIT = 10  # uploads per window per client
 RATE_WINDOW_S = 60
-ALLOWED_EXTENSIONS = frozenset({"png", "jpg", "jpeg", "webp", "gif", "pdf"})
+ALLOWED_EXTENSIONS = frozenset({"png", "jpg", "jpeg", "webp", "gif", "pdf", "docx", "xlsx", "pptx", "csv", "txt"})
 MAX_PATH_CHARS = 1024
 BODY_TIMEOUT_S = 120  # total time allowed for streaming the body in (slow-body guard)
 MAX_CONCURRENT_UPLOADS = 4  # simultaneous uploads to Nextcloud (each holds a pool thread)
 _BAD_PATH = "bad path"
 _HEAD_BYTES = 16
+_ZIP_LOCAL_HEADER = b"PK\x03\x04"
 _SPOOL_MEMORY = 1024 * 1024
 
 
@@ -143,7 +151,10 @@ def magic_matches(ext: str, head: bytes) -> bool:
         return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
     if ext == "pdf":
         return head.startswith(b"%PDF-")
-    return False
+    if ext in OFFICE_EXTENSIONS:
+        return head.startswith(_ZIP_LOCAL_HEADER)  # the archive itself is checked in _check_office
+    # csv/txt have no magic; their bytes are checked while streaming. Anything else: no.
+    return ext in TEXT_EXTENSIONS
 
 
 def _bearer(request: Request) -> str | None:
@@ -266,6 +277,7 @@ class _BodyState:
         self.digest = hashlib.sha256()
         self.head = b""
         self.total = 0
+        self.text = Utf8TextCheck() if ext in TEXT_EXTENSIONS else None
 
     def feed(self, chunk: bytes) -> None:
         self.total += len(chunk)
@@ -275,8 +287,17 @@ class _BodyState:
             self.head += chunk[: _HEAD_BYTES - len(self.head)]
             if len(self.head) >= _HEAD_BYTES and not magic_matches(self.ext, self.head):
                 raise _Deny("bad_content", 415, "content does not match extension")
+        self._check_text(chunk)
         self.digest.update(chunk)
         self.spool.write(chunk)
+
+    def _check_text(self, chunk: bytes) -> None:
+        if self.text is None:
+            return
+        try:
+            self.text.feed(chunk)
+        except ContentRejected as exc:
+            raise _Deny("bad_content", 415, "content does not match extension") from exc
 
     def finish(self) -> None:
         if self.total == 0:
@@ -285,6 +306,25 @@ class _BodyState:
             raise _Deny("bad_length", 400, "body shorter than declared")
         if not magic_matches(self.ext, self.head):
             raise _Deny("bad_content", 415, "content does not match extension")
+        self._finish_text()
+
+    def _finish_text(self) -> None:
+        if self.text is None:
+            return
+        try:
+            self.text.finish()
+        except ContentRejected as exc:
+            raise _Deny("bad_content", 415, "content does not match extension") from exc
+
+
+def _check_office(spool, ext: str) -> None:
+    """ZIP-level content check for docx/xlsx/pptx (central directory only)."""
+    if ext not in OFFICE_EXTENSIONS:
+        return
+    try:
+        check_office_archive(spool, ext)
+    except ContentRejected as exc:
+        raise _Deny("bad_content", 415, "archive content does not match extension") from exc
 
 
 async def _spool_body(request: Request, declared: int, ext: str):
@@ -298,6 +338,7 @@ async def _spool_body(request: Request, declared: int, ext: str):
                 if chunk:
                     state.feed(chunk)
         state.finish()
+        await run_in_threadpool(_check_office, state.spool, ext)
     except TimeoutError as exc:
         state.spool.close()
         raise _Deny("timeout", 408, "denied: timeout") from exc

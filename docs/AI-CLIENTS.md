@@ -324,7 +324,7 @@ Token URL `https://mcp.din-domän.se/oauth2/token`, Basic auth och body-paramete
 
 ## Filuppladdning från skript (`nc_files_upload`)
 
-För binära filer (bilder, pdf) som ett skript på din dator ska lägga i ett projekts Nextcloud-filarea.
+För filer (bilder, pdf, Office-dokument, csv/txt) som ett skript på din dator ska lägga i ett projekts Nextcloud-filarea.
 Filen strömmas från disk till gatewayen och passerar aldrig en AI-modells kontext, vilket ett MCP-verktyg
 med base64 i argumentet inte kan garantera. Vägen är `PUT /api/files/{projekt}/{sökväg}` med filen som
 rå request-kropp. Den använder samma Hydra-JWT som MCP, men ligger utanför MCP-dispatchen och gör
@@ -343,10 +343,22 @@ sina egna kontroller i den här ordningen (varje steg nekar vid saknad eller tra
 6. `Content-Length` måste finnas och vara 1 byte till 10 MB (411/400/413, före all läsning av kroppen).
    Byteantalet räknas dessutom under strömning och avbryts vid fler byte än deklarerat.
 7. Sökvägen är relativ, utan `..`, backslash eller dolda segment. `./a.png` och `a.png` är samma fil.
-   Filnamnet har exakt en punkt och en ändelse: png, jpg, jpeg, webp, gif eller pdf (versaler går bra).
+   Filnamnet har exakt en punkt och en ändelse: png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, csv eller txt
+   (versaler går bra). Andra ändelser, till exempel docm, xlsm, doc och zip, nekas.
    `x.png.exe` och `x.exe.png` nekas, och det gör även `min.bild.v2.png` (använd bindestreck:
    `min-bild-v2.png`).
-8. De första byten måste stämma med ändelsen (PNG, JPEG, GIF, WEBP, PDF-signatur) annars 415.
+8. Innehållet måste stämma med ändelsen, annars 415 (`bad_content`):
+   - Bilder och pdf: första byten ska ha rätt signatur (PNG, JPEG, GIF, WEBP, PDF).
+   - `docx`, `xlsx`, `pptx` är ZIP-arkiv. Gatewayn kontrollerar ZIP-signaturen och läser sedan bara
+     arkivets centralkatalog; inget packas upp. Arkivet måste innehålla `[Content_Types].xml` och
+     huvuddelen för typen (`word/document.xml`, `xl/workbook.xml` respektive `ppt/presentation.xml`).
+     Nekas gör: makron (`vbaProject.bin`), ActiveX-mappar, körbara filer eller skript i arkivet
+     (exe, dll, bat, cmd, com, scr, js, vbs, ps1, msi, jar, sh), fler än 2000 poster, dubbla postnamn,
+     krypterade poster, andra komprimeringsmetoder än lagrad/deflate, poster med `..`, absolut sökväg,
+     backslash eller enhetsbokstav, mer än 200 MiB okomprimerat och kompressionskvot över 100
+     (zip-bomb-skydd). Trasigt eller ofullständigt arkiv nekas.
+   - `csv` och `txt` måste vara strikt UTF-8 (BOM går bra) och får inte innehålla NUL-tecken. Ingen
+     annan teckenkodning godtas. Gatewayn tolkar inte csv-innehållet.
 9. Filen skrivs till projektets egna Nextcloud-konto, aldrig över en befintlig fil (409). Saknade
    undermappar skapas.
 
@@ -357,6 +369,13 @@ Rensa persondata i bilden innan den laddas upp.
 
 Svaret (201) är JSON med `project`, `path`, `size` och `sha256`; jämför mot din lokala `shasum -a 256`.
 Både lyckade och nekade försök hamnar i audit-loggen (verktyg `nc_files_upload`, utan filinnehåll).
+
+Maxstorlek är 10 MB för alla typer. Office-filer virusskannas inte och läses inte utöver kontrollerna ovan;
+csv-celler som börjar med `=`, `+`, `-` eller `@` ändras inte (formelinjektion hanteras av programmet som
+öppnar filen). Webbgränssnittets nedladdning (`/app/api/files/download`) levererar alltid filen som bilaga
+(`Content-Disposition: attachment`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`),
+aldrig inline i webbläsaren. Verktyget `nc_files_write_binary` (MCP, 5 MiB, base64) omfattas inte av
+innehållskontrollerna ovan.
 
 **Skapa klienten (en gång, av driftansvarig):**
 

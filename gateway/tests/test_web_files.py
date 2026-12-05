@@ -262,3 +262,15 @@ def test_page_is_served_and_nav_present(rig):
     assert page.status_code == 200
     assert 'id="files-list"' in page.text and 'href="/app/files"' in page.text
     assert "/app/static/files.js" in page.text
+
+
+@pytest.mark.parametrize("name", ["a.docx", "a.xlsx", "a.pptx", "a.csv", "a.txt", "a.png", "a.pdf", "a.jpg"])
+def test_download_of_uploadable_types_is_never_inline(rig, name):
+    client, _, backend = rig
+    resp = client.get(f"/app/api/files/download?project=proj&path=/Docs/{name}")
+    assert resp.status_code == 200
+    assert backend.read[-1] == f"/Docs/{name}"
+    assert resp.headers["content-type"] == "application/octet-stream"
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["content-disposition"].startswith(f'attachment; filename="{name}"')
+    assert resp.headers["cache-control"] == "no-store"

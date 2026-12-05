@@ -11,8 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
+import os
 import threading
 import time
+import warnings
+import zipfile
 from types import SimpleNamespace
 
 import jwt
@@ -667,3 +671,242 @@ def test_slots_filled_during_streaming_503_and_spool_closed(rig, monkeypatch):
     r = ok_put(rig)
     assert r.status_code == 503 and rig.backend.puts == []
     assert spy.all_closed()
+
+
+# ------------------------------------------------------------------ office / csv / txt
+
+_MAIN_PART = {"docx": "word/document.xml", "xlsx": "xl/workbook.xml", "pptx": "ppt/presentation.xml"}
+_BOMB_RATIO_BYTES = 4 * 1024 * 1024
+
+
+def make_zip(entries: dict[str, bytes], compression: int = zipfile.ZIP_DEFLATED) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def office(kind: str, extra: dict[str, bytes] | None = None, drop: tuple[str, ...] = ()) -> bytes:
+    entries = {"[Content_Types].xml": b"<Types/>", _MAIN_PART[kind]: b"<doc>hello</doc>"}
+    entries.update(extra or {})
+    for name in drop:
+        entries.pop(name, None)
+    return make_zip(entries)
+
+
+def set_encrypted_flag(blob: bytes) -> bytes:
+    out = bytearray(blob)
+    pos = out.find(b"PK\x01\x02")
+    while pos != -1:
+        out[pos + 8] |= 0x01
+        pos = out.find(b"PK\x01\x02", pos + 1)
+    return bytes(out)
+
+
+@pytest.mark.parametrize("kind", ["docx", "xlsx", "pptx"])
+def test_office_files_accepted(rig, kind):
+    body = office(kind)
+    r = ok_put(rig, f"proj/doc/a.{kind.upper()}", body)
+    assert r.status_code == 201
+    assert rig.backend.puts == [(f"doc/a.{kind.upper()}", body, len(body))]
+    assert r.json()["sha256"] == hashlib.sha256(body).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "name,body",
+    [
+        ("a.csv", b"a,b\n1,2\n"),
+        ("a.txt", b"hello \xc3\xa5\xc3\xa4\xc3\xb6\n"),
+        ("a.txt", b"\xef\xbb\xbfwith bom"),
+        ("a.csv", b"x"),
+        ("a.TXT", b"A" * (2 * 1024 * 1024)),
+    ],
+)
+def test_text_files_accepted(rig, name, body):
+    assert ok_put(rig, f"proj/{name}", body).status_code == 201
+    assert rig.backend.puts[-1][1] == body
+
+
+@pytest.mark.parametrize(
+    "name,body",
+    [
+        ("a.csv", b"a,b\n\x00,2\n"),
+        ("a.txt", b"\x00"),
+        ("a.txt", b"fine\n" * 5000 + b"bad\x00tail"),
+        ("a.txt", b"\xff\xfeU\x00T\x00F\x001\x006\x00"),
+        ("a.csv", b"caf\xe9\n"),
+        ("a.txt", b"x" * 100 + b"\xc3"),  # truncated multibyte sequence at the very end
+        ("a.txt", b"\xed\xa0\x80"),  # lone surrogate
+    ],
+)
+def test_text_files_rejected(rig, name, body):
+    r = ok_put(rig, f"proj/{name}", body)
+    assert r.status_code == 415 and r.json() == {"error": "bad_content"}
+    assert rig.backend.puts == []
+
+
+def test_multibyte_char_split_across_chunks_is_accepted(rig):
+    body = ("å" * 40000).encode()
+
+    def gen():
+        yield body[:1]  # splits the first two-byte character
+        yield body[1:]
+
+    r = rig.client.put(
+        "/api/files/proj/a.txt", content=gen(), headers={"Authorization": f"Bearer {mint()}", "Content-Length": str(len(body))}
+    )
+    assert r.status_code == 201
+
+
+def test_text_over_cap_413(rig):
+    r = ok_put(rig, "proj/a.txt", b"a" * (up.MAX_UPLOAD_BYTES + 1))
+    assert r.status_code == 413 and rig.backend.puts == []
+
+
+@pytest.mark.parametrize("name", ["x.docx.exe", "x.exe.docx", "x.docm", "x.xlsm", "x.doc", "x.csv.exe", "x.exe.txt", "x.zip"])
+def test_office_bad_extensions_400(rig, name):
+    r = ok_put(rig, f"proj/{name}", office("docx"))
+    assert r.status_code == 400 and r.json() == {"error": "bad_path"}
+    assert rig.backend.puts == []
+
+
+def _expect_bad_content(rig, name, body):
+    r = ok_put(rig, f"proj/{name}", body)
+    assert r.status_code == 415
+    assert r.json() == {"error": "bad_content"}
+    assert rig.backend.puts == []
+
+
+@pytest.mark.parametrize("kind", ["docx", "xlsx", "pptx"])
+def test_office_with_png_content_rejected(rig, kind):
+    _expect_bad_content(rig, f"a.{kind}", PNG)
+
+
+@pytest.mark.parametrize("kind", ["docx", "xlsx", "pptx"])
+def test_office_empty_file_400(rig, kind):
+    r = ok_put(rig, f"proj/a.{kind}", b"")
+    assert r.status_code == 400 and r.json() == {"error": "empty_file"}
+
+
+def test_office_wrong_family_rejected(rig):
+    _expect_bad_content(rig, "a.docx", office("xlsx"))
+    _expect_bad_content(rig, "a.xlsx", office("pptx"))
+    _expect_bad_content(rig, "a.pptx", office("docx"))
+
+
+def test_office_missing_content_types_rejected(rig):
+    _expect_bad_content(rig, "a.docx", office("docx", drop=("[Content_Types].xml",)))
+
+
+def test_plain_zip_without_office_parts_rejected(rig):
+    _expect_bad_content(rig, "a.docx", make_zip({"hello.txt": b"hi"}))
+
+
+def test_truncated_and_garbage_zip_rejected(rig):
+    good = office("docx")
+    _expect_bad_content(rig, "a.docx", good[: len(good) // 2])
+    _expect_bad_content(rig, "b.docx", good[:-10])
+    _expect_bad_content(rig, "c.docx", b"PK\x03\x04" + b"\x00" * 200)
+    _expect_bad_content(rig, "d.docx", b"PK\x05\x06" + b"\x00" * 18)  # empty archive
+
+
+def test_macro_and_active_content_rejected(rig):
+    for bad in (
+        "word/vbaProject.bin",
+        "word/VBAPROJECT.BIN",
+        "word/activeX/activeX1.xml",
+        "word/embeddings/x.exe",
+        "word/embeddings/x.DLL",
+        "word/a.bat",
+        "word/a.js",
+        "word/a.vbs",
+        "word/evil.exe/inner.xml",
+    ):
+        _expect_bad_content(rig, "a.docx", office("docx", extra={bad: b"x"}))
+
+
+def test_traversal_and_absolute_entries_rejected(rig):
+    for bad in ("../evil.xml", "word/../../evil.xml", "/etc/passwd", "word\\..\\evil.xml", "C:/evil.xml"):
+        _expect_bad_content(rig, "a.docx", office("docx", extra={bad: b"x"}))
+
+
+def test_duplicate_entry_names_rejected(rig):
+    buf = io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warns about the duplicate on purpose
+        with zipfile.ZipFile(buf, "w") as zf:
+            for data in (b"<a/>", b"<b/>"):
+                zf.writestr("[Content_Types].xml", data)
+            zf.writestr("word/document.xml", b"<d/>")
+    _expect_bad_content(rig, "a.docx", buf.getvalue())
+
+
+def test_encrypted_entries_rejected(rig):
+    _expect_bad_content(rig, "a.docx", set_encrypted_flag(office("docx")))
+
+
+def test_too_many_entries_rejected(rig):
+    many = {f"word/media/{i}.xml": b"x" for i in range(2001)}
+    _expect_bad_content(rig, "a.docx", office("docx", extra=many))
+
+
+def test_entry_count_at_limit_accepted(rig):
+    many = {f"word/media/{i}.xml": b"x" for i in range(1990)}
+    assert ok_put(rig, "proj/a.docx", office("docx", extra=many)).status_code == 201
+
+
+def test_zip_bomb_by_ratio_rejected(rig):
+    body = office("docx", extra={"word/media/zeros.xml": b"\x00" * _BOMB_RATIO_BYTES})
+    assert len(body) < 100 * 1024  # small on the wire, huge when unpacked
+    _expect_bad_content(rig, "a.docx", body)
+
+
+def test_zip_bomb_by_total_size_rejected(rig, monkeypatch):
+    monkeypatch.setattr("memaix_gateway.web.api.upload_content.MAX_UNCOMPRESSED_BYTES", 1024 * 1024)
+    noise = os.urandom(300 * 1024)
+    extra = {f"word/media/{i}.xml": noise for i in range(5)}  # incompressible: ratio ~1, total 1.5 MiB
+    _expect_bad_content(rig, "a.docx", office("docx", extra=extra))
+
+
+def test_stored_incompressible_office_accepted(rig):
+    body = office("xlsx", extra={"xl/media/big.xml": os.urandom(512 * 1024)})
+    assert ok_put(rig, "proj/a.xlsx", body).status_code == 201
+
+
+def test_unsupported_compression_method_rejected(rig):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_BZIP2) as zf:
+        zf.writestr("[Content_Types].xml", b"<Types/>")
+        zf.writestr("word/document.xml", b"<d/>")
+    _expect_bad_content(rig, "a.docx", buf.getvalue())
+
+
+def test_validation_error_never_reaches_backend_and_is_audited(rig):
+    ok_put(rig, "proj/a.docx", make_zip({"x": b"y"}))
+    assert rig.backend.puts == []
+    assert audit_rows(rig)[-1][3] == 0
+
+
+def test_unexpected_error_in_zip_check_fails_closed(rig, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("kaboom")
+
+    body = office("docx")
+    monkeypatch.setattr("memaix_gateway.web.api.upload_content.zipfile.ZipFile", boom)
+    r = ok_put(rig, "proj/a.docx", body)
+    assert r.status_code in (415, 500)
+    assert rig.backend.puts == []
+
+
+@pytest.mark.parametrize("name", ["a.png", "a.jpg", "a.jpeg", "a.webp", "a.gif", "a.pdf"])
+def test_old_types_still_need_their_own_magic(rig, name):
+    other = {"a.png": JPG, "a.jpg": PNG, "a.jpeg": PNG, "a.webp": PNG, "a.gif": PNG, "a.pdf": PNG}[name]
+    assert ok_put(rig, f"proj/{name}", other).status_code == 415
+    assert rig.backend.puts == []
+
+
+def test_magic_matches_unknown_extension_is_false():
+    assert up.magic_matches("exe", b"MZ" + b"\x00" * 20) is False
+    assert up.magic_matches("docx", b"%PDF-1.7") is False
+    assert up.magic_matches("docx", b"PK\x03\x04rest") is True
