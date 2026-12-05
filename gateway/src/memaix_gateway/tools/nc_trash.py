@@ -563,6 +563,8 @@ def _restore_target(rec: dict, to_path: str | None) -> str:
     dest = clean_path(to_path)
     if is_protected(dest):
         raise ValueError("cannot restore into a protected path")
+    if rec.get("kind") != "dir":  # a file keeps its type, as in nc_files_move (fail closed: anything but a folder)
+        check_rename(rec["original_path"], dest)
     return dest
 
 

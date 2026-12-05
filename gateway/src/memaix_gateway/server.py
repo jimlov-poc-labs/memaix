@@ -2385,9 +2385,10 @@ def files_write(
     project: str, path: str, content: str, protected: bool = False, create_only: bool = False, if_match: str | None = None,
 ) -> str:
     """Write a file to a project vault.
-    Text only: names of binary types (png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, epub,
-    docm, xlsm, pptm, dotm, xlsb, odt, ods, odp, zip, jar) are refused, use nc_files_write_binary;
-    md, txt and csv must not contain NUL.
+    Text only, and only these types: md, txt, csv, tsv, json, yaml, yml, xml, rst, log. Any other
+    extension (html, py, sh, exe ...) and names without an extension are refused. Names of binary types
+    (png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, epub, docm, xlsm, pptm, dotm, xlsb, odt, ods, odp,
+    zip, jar) are refused with a pointer to nc_files_write_binary. Text must not contain NUL.
 
     backlog/, pm/, memory/ and shared/onboarding-interview.md need owner;
     collaborators use the backlog_*, pm_*, memory_* tools, which validate input.
@@ -2427,8 +2428,10 @@ def files_move(
     project: str, from_path: str, to_path: str, overwrite: bool = False, protected: bool = False,
 ) -> dict:
     """Move or rename a file or folder in the project's local vault (collaborator).
-    A file may not be renamed into a different allowed type (e.g. .pdf to .docx); same type or
-    non-listed types are unchanged.
+    A file may not be renamed into a different allowed type (e.g. .pdf to .docx), and a file of an
+    allowed type (md, txt, csv, tsv, json, yaml, yml, xml, rst, log or an upload type) may only get an
+    allowed extension. An existing file of another type (py, html, no extension ...) can still be moved
+    and renamed to the same extension only.
     Refuses if the destination exists unless overwrite=true (file over file), in which
     case the old destination goes to the trash first (see trash_list). Creates missing
     folders. memory/, backlog/, pm/ and the onboarding prompt are managed by their own
@@ -3046,9 +3049,10 @@ def nc_files_write(
     project: str, path: str, content: str, create_only: bool = False, protected: bool = False, if_match: str | None = None,
 ) -> str:
     """Write a text file (md, txt, ...) to the project's linked Nextcloud files.
-    Text only: names of binary types (png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, epub,
-    docm, xlsm, pptm, dotm, xlsb, odt, ods, odp, zip, jar) are refused, use nc_files_write_binary;
-    md, txt and csv must not contain NUL.
+    Text only, and only these types: md, txt, csv, tsv, json, yaml, yml, xml, rst, log. Any other
+    extension (html, py, sh, exe ...) and names without an extension are refused. Names of binary types
+    (png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, epub, docm, xlsm, pptm, dotm, xlsb, odt, ods, odp,
+    zip, jar) are refused with a pointer to nc_files_write_binary. Text must not contain NUL.
     Indexed for search_all. Missing folders are created. create_only=true
     refuses to overwrite an existing file (use it for manuscript versions).
     Overwriting an EXISTING file under decisions/ or agent/, or named *-approved*
@@ -3141,8 +3145,10 @@ def nc_files_move(
     protected: bool = False,
 ) -> dict:
     """Move or rename a file or folder in the project's Nextcloud files (collaborator).
-    A file may not be renamed into a different allowed type (e.g. .pdf to .docx); same type or
-    non-listed types are unchanged.
+    A file may not be renamed into a different allowed type (e.g. .pdf to .docx), and a file of an
+    allowed type (md, txt, csv, tsv, json, yaml, yml, xml, rst, log or an upload type) may only get an
+    allowed extension. An existing file of another type (py, html, no extension ...) can still be moved
+    and renamed to the same extension only.
     Refuses if the destination exists unless overwrite=true, in which case the old
     destination goes to the trash first (see trash_list). Creates missing folders.
     Shares follow the file; the answer says how many (count and expiry,

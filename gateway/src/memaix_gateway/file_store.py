@@ -519,6 +519,7 @@ class VaultStore(_Base):
         validate_write_args(create_only, protected, if_match)
         _no_etag(if_match)
         path = self._route(rel, OP_WRITE)
+        check_text_write(path, text)  # before the policy hook, like NcStore; the message is the informative one
         size = _text_size(text)
         self._policy(path, size, create_only)
 

@@ -82,7 +82,14 @@ MESSAGES = {
     "ext_not_allowed": "File type .{ext} is not allowed. Allowed types: {allowed}.",
     "name_trailing": "The file name ends with a space or a dot. Remove it and try again.",
     "text_binary_type": "Files of type .{ext} cannot be written as text; use nc_files_write_binary (base64).",
+    "text_ext_not_allowed": "Files of type .{ext} cannot be written as text. Allowed text types: {text_allowed}.",
+    "text_ext_none": "The file name has no extension. Allowed text types: {text_allowed}.",
+    "name_colon": "The file name must not contain ':'.",
     "rename_type": "Renaming a file to a different type is not allowed; upload it again with the correct type.",
+    "rename_target": "Renaming to .{ext} is not allowed; allowed types: {rename_allowed}.",
+    "rename_target_none": "Renaming to a name without an extension is not allowed; allowed types: {rename_allowed}.",
+    "rename_legacy": "A .{ext} file can only be renamed to the same type (.{ext}).",
+    "rename_legacy_none": "A file without an extension can only be renamed to a name without an extension.",
     "magic": "The content does not look like a .{ext} (the file header does not match).",
     "too_large_web": "The file is too large (max 10 MiB for the web upload).",
     "too_large_mcp": "File too large for MCP (max 5 MiB); use the web upload (max 10 MiB).",
@@ -115,6 +122,8 @@ class ContentRejected(ValueError):
 
     def __init__(self, code: str, **fields: object):
         fields.setdefault("allowed", ALLOWED_TEXT)
+        fields.setdefault("text_allowed", TEXT_WRITE_LIST)
+        fields.setdefault("rename_allowed", RENAME_ALLOWED_LIST)
         self.code = code
         self.message = MESSAGES[code].format(**fields)
         super().__init__(self.message)
@@ -148,7 +157,7 @@ def extension_of(rel: str) -> str:
     name = rel.rsplit("/", 1)[-1]
     core = name.rstrip(" .")
     if core != name and _tail_extension(core) in ALLOWED_EXTENSIONS:
-        raise ContentRejected("name_trailing")  # Windows would drop the dot or space: not the name that was checked
+        _refuse_trailing(name)  # Windows would drop the dot or space: not the name that was checked
     name = core  # the cleaned name is what the messages show
     if name.count(".") == 0:
         raise ContentRejected("ext_none")
@@ -411,23 +420,51 @@ def validate_bytes(name: str, data: bytes) -> str:
 # Text writes and renames (files_write, nc_files_write, files_move, nc_files_move)
 # ---------------------------------------------------------------------------
 
-# A text write cannot carry these: they need binary content (or are ZIP/archive packages), so a
-# text write named like one would be a way round the checks above. Other text types (html, json,
-# py ...) are unchanged.
+# A text write is allowlisted: only these extensions may be written as text, so a text write cannot be used to
+# plant html, scripts, executables or files without an extension. Every text path uses check_text_write.
+ALLOWED_TEXT_EXTENSIONS = ("md", "txt", "csv", "tsv", "json", "yaml", "yml", "xml", "rst", "log")
+TEXT_WRITE_LIST = ", ".join(ALLOWED_TEXT_EXTENSIONS)
+# The types a rename may end in: the upload types and the text types, each once.
+RENAME_ALLOWED_LIST = ", ".join(dict.fromkeys((*ALLOWED_ORDER, *ALLOWED_TEXT_EXTENSIONS)))
+_APPROVED_EXTENSIONS = ALLOWED_EXTENSIONS | frozenset(ALLOWED_TEXT_EXTENSIONS)
+# Names that need binary content (or are ZIP/archive packages) keep their own message: use nc_files_write_binary.
 TEXT_PATH_REFUSED = frozenset(IMAGE_EXTENSIONS) | {
     "docx", "xlsx", "pptx", "epub", "docm", "xlsm", "pptm", "dotm", "xlsb", "odt", "ods", "odp", "zip", "jar",
 }
-_TYPE_FAMILIES = {"jpg": "jpeg", "jpeg": "jpeg", "csv": "text", "txt": "text", "md": "text"}
+_TEXT_FAMILY = "text"
+_TYPE_FAMILIES = {"jpg": "jpeg", "jpeg": "jpeg", **dict.fromkeys(ALLOWED_TEXT_EXTENSIONS, _TEXT_FAMILY)}
+
+
+def _base_name(path: object) -> str:
+    """Last path segment of *path*; anything that is not text has no name (fails closed in the callers)."""
+    return path.rsplit("/", 1)[-1] if isinstance(path, str) else ""
+
+
+def _refuse_trailing(name: str) -> None:
+    """A name ending in a space or dot is refused: other layers would drop it, so it is not the name that was checked."""
+    if name != name.rstrip(" ."):
+        raise ContentRejected("name_trailing")
 
 
 def check_text_write(path: str, content: object) -> None:
-    """The one check every text write path calls with the name it is about to
-    write. Refuses names that need binary content; md/txt/csv text must not
-    hold NUL. Raises ContentRejected."""
-    ext = _tail_extension(path.rsplit("/", 1)[-1]) if isinstance(path, str) else ""
+    """The one check every text write path calls with the name it is about to write. Only the allowlisted text
+    types (ALLOWED_TEXT_EXTENSIONS) pass; names that need binary content keep their own message; the text must not
+    hold NUL. A name that ends in a space or dot, has nothing before the extension, or is not text is refused.
+    Raises ContentRejected."""
+    name = _base_name(path)
+    if not name:
+        raise ContentRejected("bad_path")
+    _refuse_trailing(name)
+    ext = _tail_extension(name)
     if ext in TEXT_PATH_REFUSED:
         raise ContentRejected("text_binary_type", ext=_safe(ext, 12))
-    if ext in TEXT_EXTENSIONS and isinstance(content, str) and "\x00" in content:
+    if not ext:
+        raise ContentRejected("text_ext_none")
+    if ext not in ALLOWED_TEXT_EXTENSIONS:
+        raise ContentRejected("text_ext_not_allowed", ext=_safe(ext, 12))
+    if not _fold(name).rsplit(".", 1)[0]:
+        raise ContentRejected("name_empty", ext=_safe(ext, 12))
+    if isinstance(content, str) and "\x00" in content:
         raise ContentRejected("text_nul", ext=_safe(ext, 12))
 
 
@@ -435,11 +472,35 @@ def _type_family(ext: str) -> str:
     return _TYPE_FAMILIES.get(ext, ext)
 
 
+def _check_rename_target(new: str) -> None:
+    """The target of a rename of an approved file must be an approved type (text or upload)."""
+    if new not in _APPROVED_EXTENSIONS:
+        raise ContentRejected("rename_target", ext=_safe(new, 12)) if new else ContentRejected("rename_target_none")
+
+
+def _refuse_odd_new_name(name: str, ext: str) -> None:
+    """A colon (an NTFS stream name such as x.exe:.md) or nothing before the extension (.md) is no file name."""
+    if ":" in name:
+        raise ContentRejected("name_colon")
+    if ext and not _fold(name).rsplit(".", 1)[0]:
+        raise ContentRejected("name_empty", ext=_safe(ext, 12))
+
+
 def check_rename(src: str, dst: str) -> None:
-    """A file may not be renamed into a different allowed type (pdf to docx, txt to
-    epub ...): the new name would claim content nobody checked. Same type, text to text,
-    jpg to jpeg, and any target outside the allowlist are unchanged. Raises ContentRejected."""
-    new = _tail_extension(dst.rsplit("/", 1)[-1])
-    old = _tail_extension(src.rsplit("/", 1)[-1])
-    if new in ALLOWED_EXTENSIONS and _type_family(new) != _type_family(old):
+    """Rules for renaming a FILE (folders are not checked). A file never changes into a different type (pdf to docx,
+    txt to epub, py to md ...): the new name would claim content nobody checked. An approved file (upload or text
+    type) may only get an approved extension. A file with an unapproved extension that already exists (py, html, no
+    extension ...) may still be moved, and renamed to the SAME extension only. Unchanged names always pass (a move
+    into another folder, the undo of a move). Raises ContentRejected."""
+    old_name, new_name = _base_name(src), _base_name(dst)
+    if old_name == new_name:
+        return
+    _refuse_trailing(new_name)
+    old, new = _tail_extension(old_name), _tail_extension(new_name)
+    _refuse_odd_new_name(new_name, new)
+    if new in _APPROVED_EXTENSIONS and _type_family(new) != _type_family(old):
         raise ContentRejected("rename_type")
+    if old in _APPROVED_EXTENSIONS:
+        _check_rename_target(new)
+    elif new != old:
+        raise ContentRejected("rename_legacy", ext=_safe(old, 12)) if old else ContentRejected("rename_legacy_none")

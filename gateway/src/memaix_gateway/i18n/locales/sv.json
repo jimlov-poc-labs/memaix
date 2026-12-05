@@ -145,7 +145,7 @@
     "Ta bort Zoom-mötesformen"
   ],
   "cap.files.manage.title": "Jobba med projektfiler",
-  "cap.files.manage.summary": "Lista, läs, sök, skriv, flytta och \"radera\" filer i projektvaulten. Raderade filer hamnar i en soptunna i 14 dagar och kan återställas. Först därefter kan ägaren begära att de rensas permanent; en person måste godkänna det i webbens utkorg.",
+  "cap.files.manage.summary": "Lista, läs, sök, skriv, flytta och \"radera\" filer i projektvaulten. Raderade filer hamnar i en soptunna i 14 dagar och kan återställas. Först därefter kan ägaren begära att de rensas permanent; en person måste godkänna det i webbens utkorg. Text skrivs bara som md, txt, csv, tsv, json, yaml, yml, xml, rst eller log; andra typer nekas.",
   "cap.files.manage.examples": [
     "Lista filerna i avtalsmappen",
     "Sök filer efter 'budget'",
@@ -153,7 +153,7 @@
     "Vad ligger i soptunnan, och kan du återställa den raderade filen?"
   ],
   "cap.files.nextcloud.title": "Jobba med Nextcloud-filer",
-  "cap.files.nextcloud.summary": "Lista, läs, sök, skriv, flytta och \"radera\" filer i projektets länkade Nextcloud — separat från projektvaulten, användbart när kundens filer finns där. Raderade filer hamnar i en soptunna i 14 dagar och kan återställas. Först därefter kan ägaren begära att de rensas permanent; en person måste godkänna det i webbens utkorg. Binära uppladdningar (nc_files_write_binary) tar bara png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, csv, txt, md och epub upp till 5 MiB och innehållskontrolleras (inga makron, inbäddade objekt eller körbart); ett nekande förklarar varför.",
+  "cap.files.nextcloud.summary": "Lista, läs, sök, skriv, flytta och \"radera\" filer i projektets länkade Nextcloud — separat från projektvaulten, användbart när kundens filer finns där. Raderade filer hamnar i en soptunna i 14 dagar och kan återställas. Först därefter kan ägaren begära att de rensas permanent; en person måste godkänna det i webbens utkorg. Binära uppladdningar (nc_files_write_binary) tar bara png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, csv, txt, md och epub upp till 5 MiB och innehållskontrolleras (inga makron, inbäddade objekt eller körbart); ett nekande förklarar varför. Textskrivning godtar bara md, txt, csv, tsv, json, yaml, yml, xml, rst och log.",
   "cap.files.nextcloud.examples": [
     "Lista filerna i den delade Nextcloud-mappen",
     "Sök våra Nextcloud-filer efter 'avtal'",
