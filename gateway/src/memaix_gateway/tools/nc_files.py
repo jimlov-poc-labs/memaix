@@ -22,7 +22,7 @@ from ..connectors.adapters.files_webdav import (
     clean_path,
     encode_text,
 )
-from ..web.api.upload_content import ContentRejected, extension_of, validate_bytes
+from ..web.api.upload_content import ContentRejected, check_text_write, extension_of, validate_bytes
 from .nc_trash import PROTECTED_OVERWRITE_MSG, is_protected
 
 # Binary payloads travel as base64 inside the MCP call, so they are capped far
@@ -80,6 +80,7 @@ def nc_files_write(
     """Write text. create_only refuses to overwrite an existing file; so does a
     protected path (decisions/, agent/, *-approved*, *-draft-N*) unless protected=true."""
     acl.enforce(user_id, project, "collaborator")
+    check_text_write(path, content)  # no binary-only names as text, no NUL in md/txt/csv
     encode_text(content)  # fail closed on non-text or oversized content before anything else happens
     must_create = _must_create(path, create_only, protected)
     try:

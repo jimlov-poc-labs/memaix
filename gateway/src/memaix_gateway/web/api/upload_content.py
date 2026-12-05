@@ -63,7 +63,10 @@ ALLOWED_EXTENSIONS = frozenset(ALLOWED_ORDER)
 ALLOWED_TEXT = ", ".join(ALLOWED_ORDER)
 
 _EXEC_EXTENSIONS = frozenset(
-    {"exe", "dll", "bat", "cmd", "com", "scr", "js", "vbs", "ps1", "msi", "jar", "sh", "ocx", "lnk"}
+    {
+        "exe", "dll", "bat", "cmd", "com", "scr", "js", "vbs", "ps1", "msi", "jar", "sh", "ocx", "lnk",
+        "hta", "wsf", "vbe", "jse", "pif", "cpl", "reg",
+    }
 )
 _SEGMENT_CODES = {"vbaproject.bin": "zip_macro", "activex": "zip_activex", "macrosheets": "zip_macrosheet"}
 
@@ -77,6 +80,9 @@ MESSAGES = {
     "ext_none": "The file name has no extension. Allowed types: {allowed}.",
     "ext_multi": "The file name has more than one extension ({name}); use a single extension. Allowed types: {allowed}.",
     "ext_not_allowed": "File type .{ext} is not allowed. Allowed types: {allowed}.",
+    "name_trailing": "The file name ends with a space or a dot. Remove it and try again.",
+    "text_binary_type": "Files of type .{ext} cannot be written as text; use nc_files_write_binary (base64).",
+    "rename_type": "Renaming a file to a different type is not allowed; upload it again with the correct type.",
     "magic": "The content does not look like a .{ext} (the file header does not match).",
     "too_large_web": "The file is too large (max 10 MiB for the web upload).",
     "too_large_mcp": "File too large for MCP (max 5 MiB); use the web upload (max 10 MiB).",
@@ -129,12 +135,22 @@ def _fold(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _tail_extension(name: str) -> str:
+    """Lower-case text after the last dot of *name* (no trailing dots or spaces), or ''."""
+    core = _fold(name).rstrip(" .")
+    return core.rsplit(".", 1)[-1] if "." in core else ""
+
+
 def extension_of(rel: str) -> str:
     """The one allowed extension of the file name, lower-case. Raises
-    ContentRejected for no extension, a second extension (x.png.exe, x.exe.png)
-    or one outside the allowlist."""
+    ContentRejected for no extension, a second extension (x.png.exe, x.exe.png),
+    one outside the allowlist, or a name ending in a space or dot."""
     name = rel.rsplit("/", 1)[-1]
-    if name.endswith(".") or name.count(".") == 0:
+    core = name.rstrip(" .")
+    if core != name and _tail_extension(core) in ALLOWED_EXTENSIONS:
+        raise ContentRejected("name_trailing")  # Windows would drop the dot or space: not the name that was checked
+    name = core  # the cleaned name is what the messages show
+    if name.count(".") == 0:
         raise ContentRejected("ext_none")
     if name.count(".") > 1:
         raise ContentRejected("ext_multi", name=_safe(name))
@@ -192,7 +208,7 @@ _KINDS = {
 
 
 def _unsafe_name(name: str) -> bool:
-    if not name or name.startswith("/") or "\\" in name or _DRIVE.match(name):
+    if not name or name.startswith("/") or "\\" in name or ":" in name or _DRIVE.match(name):
         return True
     if any(ord(c) < 32 or ord(c) == 127 for c in name):
         return True
@@ -389,3 +405,41 @@ def validate_bytes(name: str, data: bytes) -> str:
         text.feed(data)
         text.finish()
     return ext
+
+
+# ---------------------------------------------------------------------------
+# Text writes and renames (files_write, nc_files_write, files_move, nc_files_move)
+# ---------------------------------------------------------------------------
+
+# A text write cannot carry these: they need binary content (or are ZIP/archive packages), so a
+# text write named like one would be a way round the checks above. Other text types (html, json,
+# py ...) are unchanged.
+TEXT_PATH_REFUSED = frozenset(IMAGE_EXTENSIONS) | {
+    "docx", "xlsx", "pptx", "epub", "docm", "xlsm", "pptm", "dotm", "xlsb", "odt", "ods", "odp", "zip", "jar",
+}
+_TYPE_FAMILIES = {"jpg": "jpeg", "jpeg": "jpeg", "csv": "text", "txt": "text", "md": "text"}
+
+
+def check_text_write(path: str, content: object) -> None:
+    """The one check every text write path calls with the name it is about to
+    write. Refuses names that need binary content; md/txt/csv text must not
+    hold NUL. Raises ContentRejected."""
+    ext = _tail_extension(path.rsplit("/", 1)[-1]) if isinstance(path, str) else ""
+    if ext in TEXT_PATH_REFUSED:
+        raise ContentRejected("text_binary_type", ext=_safe(ext, 12))
+    if ext in TEXT_EXTENSIONS and isinstance(content, str) and "\x00" in content:
+        raise ContentRejected("text_nul", ext=_safe(ext, 12))
+
+
+def _type_family(ext: str) -> str:
+    return _TYPE_FAMILIES.get(ext, ext)
+
+
+def check_rename(src: str, dst: str) -> None:
+    """A file may not be renamed into a different allowed type (pdf to docx, txt to
+    epub ...): the new name would claim content nobody checked. Same type, text to text,
+    jpg to jpeg, and any target outside the allowlist are unchanged. Raises ContentRejected."""
+    new = _tail_extension(dst.rsplit("/", 1)[-1])
+    old = _tail_extension(src.rsplit("/", 1)[-1])
+    if new in ALLOWED_EXTENSIONS and _type_family(new) != _type_family(old):
+        raise ContentRejected("rename_type")

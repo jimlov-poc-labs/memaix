@@ -665,9 +665,10 @@ def test_guard_gate_off_hands_the_path_over_untouched(env):
 
 
 def test_text_write_and_binary_write_use_the_same_spelling(on):
-    server.files_write("proj", DECOMPOSED, "x")
-    server.nc_files_write_binary("proj", DECOMPOSED, PDF_B64, create_only=False)
-    assert {c[1] for c in _writes(on)} == {COMPOSED}
+    decomposed, composed = DECOMPOSED[:-3] + "txt", COMPOSED[:-3] + "txt"  # a text write may not be named .pdf any more
+    server.files_write("proj", decomposed, "x")
+    server.nc_files_write_binary("proj", decomposed, base64.b64encode(b"hi").decode(), create_only=False)
+    assert {c[1] for c in _writes(on)} == {composed}
 
 
 @pytest.mark.parametrize("tool", ["files_write", "nc_files_write", "nc_files_write_binary"])

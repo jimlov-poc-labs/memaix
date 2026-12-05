@@ -55,6 +55,7 @@ from .. import vault_fs
 from ..acl import Acl
 from ..connectors.adapters.files_webdav import MAX_PATH_CHARS, MAX_TREE_DEPTH, MAX_TREE_ENTRIES
 from ..trash_store import STATUS_PENDING, TrashStore
+from ..web.api.upload_content import check_rename
 from . import nc_trash as nt
 from .files import _vault
 
@@ -706,6 +707,8 @@ def files_move(
     src, dst = _clean_parts(from_path), _clean_parts(to_path)
     with _lock_for(root):
         plan = _plan_move(vault, root, src, dst, overwrite, protected)
+        if plan.kind == "file":
+            check_rename("/".join(src), "/".join(dst))  # a file keeps its type
         replaced = None
         if plan.target_exists:
             ctx = _Ctx(root, _trash, project, user_id, _client_id)

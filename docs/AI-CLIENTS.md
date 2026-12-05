@@ -354,8 +354,8 @@ sina egna kontroller i den här ordningen (varje steg nekar vid saknad eller tra
      huvuddelen för typen (`word/document.xml`, `xl/workbook.xml` respektive `ppt/presentation.xml`).
      Nekas gör: makron (`vbaProject.bin`), ActiveX- och `macrosheets`-mappar, `oleObject*.bin` och
      alla `.bin` under en `embeddings/`-mapp (OLE-paket kan bära körbara filer), poster med ändelsen
-     exe, dll, bat, cmd, com, scr, js, vbs, ps1, msi, jar, sh, ocx eller lnk (efterföljande punkt och
-     blanksteg räknas bort före jämförelsen, så `evil.exe.` nekas), zip64-arkiv, fler än 2000 poster
+     exe, dll, bat, cmd, com, scr, js, vbs, ps1, msi, jar, sh, ocx, lnk, hta, wsf, vbe, jse, pif, cpl eller reg (efterföljande punkt och
+     blanksteg räknas bort före jämförelsen, så `evil.exe.` nekas; även hta, wsf, vbe, jse, pif, cpl och reg, och `:` i ett postnamn), zip64-arkiv, fler än 2000 poster
      (kontrolleras ur arkivets slutpost innan något parsas), dubbla postnamn (skiftläge och Unicode-form
      ignoreras, så `Word/Document.xml` bredvid `word/document.xml` nekas), huvuddel med fel skiftläge,
      krypterade poster, andra komprimeringsmetoder än lagrad/deflate, poster med `..`, absolut sökväg,
@@ -398,7 +398,7 @@ filer med andra ändelser än listan (till exempel `.zip`, `.bin`, `.docm`, `.od
 vars innehåll inte stämmer med ändelsen, Office/EPUB med makron, OLE-objekt eller körbara delar, och text som inte
 är UTF-8. `nc_generate_report` och `nc_docgen` skriver innehåll som servern själv skapar (en `.odt`) och styrs
 bara i sökväg av klienten, så de är oförändrade; migreringen (`files_migrate.py`) kopierar projektets egna
-vaultfiler på driftens initiativ och är inte klientstyrd.
+vaultfiler på driftens initiativ och är inte klientstyrd. Kontrollmodulen (`web/api/upload_content.py`) bör vid tillfälle flyttas till en neutral plats eftersom verktygen och lagret importerar den; det är smak, inte gjort. Ett filnamn som slutar på blanksteg eller punkt (`a.PNG `) nekas med en egen mening; ändelsen i övriga fel visas rensad och i gemener.
 
 **Skapa klienten (en gång, av driftansvarig):**
 
@@ -464,6 +464,19 @@ Nextcloud-appen med underkategorierna i sig (till exempel `production`, `review`
 sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <projekt>/production/fil.md`.
 
 - **Text:** `nc_files_write(project, path, content, create_only)`. Saknade mappar skapas.
+  Textvägarna (`nc_files_write`, `files_write`, routade eller inte) nekar namn som kräver binärt innehåll:
+  png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, epub samt arkivändelserna docm, xlsm, pptm, dotm, xlsb, odt,
+  ods, odp, zip och jar, med meningen `Files of type .docx cannot be written as text; use nc_files_write_binary
+  (base64).` Annars kunde en docx med makron skrivas byte för byte som UTF-8-text förbi alla innehållskontroller.
+  `md`, `txt` och `csv` får inte innehålla NUL; övriga textändelser (html, json, yaml, py ...) är oförändrade.
+  Kontrollen sitter i en gemensam funktion (`check_text_write`) som anropas av `nc_files_write`, `t_files.write_file`
+  (hela valvsidan, även `files_write` i valvläge) och `NcStore.write_text`; valvets egna tillståndsskrivningar
+  (memory/, backlog/ ...) använder inga av de nekade ändelserna och påverkas inte. Migrering och rapportgenerering
+  är oförändrade.
+- **Flytta och byta namn:** `files_move`/`nc_files_move` nekar att byta en fils ändelse till en annan tillåten typ
+  (`Renaming a file to a different type is not allowed; upload it again with the correct type.`), till exempel
+  pdf till docx eller txt till epub. Samma typ, text till text (csv/txt/md), jpg till jpeg och mål utanför listan
+  är oförändrade. Mappar berörs inte.
   `create_only=true` vägrar skriva över en befintlig fil. Att skriva över en BEFINTLIG fil under `decisions/`
   eller `agent/`, eller en fil som heter `*-approved*` eller `*-draft-N*`, kräver `protected=true` (gäller även
   `nc_files_write_binary` och `files_write`); nya filer där skapas utan flaggan. Fråga användaren först.

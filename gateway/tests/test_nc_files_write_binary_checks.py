@@ -225,3 +225,30 @@ def test_epub_with_fonts_images_and_css_passes(acl):
 def test_epub_mimetype_not_first_in_file_is_refused_even_if_listed_first(acl):
     # the stored 20-byte mimetype sits second in the file: header_offset != 0
     assert refused(acl, Recorder(), "docs/a.epub", epub(mimetype_first=False)).startswith("The .epub file was rejected: the first entry")
+
+
+@pytest.mark.parametrize("part", ["hta", "wsf", "vbe", "jse", "pif", "cpl", "reg", "HTA", "reg."])
+def test_more_script_extensions_refused_in_office_and_epub(acl, part):
+    shown = part.lower().rstrip(".")
+    expect = f"was rejected: it contains an executable or script file (.{shown}). Remove it and save again."
+    assert refused(acl, Recorder(), "docs/a.docx", office("docx", {f"word/x.{part}": b"x"})).endswith(expect)
+    assert refused(acl, Recorder(), "docs/a.epub", epub({f"OEBPS/x.{part}": b"x"})).endswith(expect)
+
+
+@pytest.mark.parametrize("name", ["word/a:b.xml", "word/a.xml:evil.exe", "c:word/x.xml", "word/x:.xml"])
+def test_colon_in_part_name_refused(acl, name):
+    msg = refused(acl, Recorder(), "docs/a.docx", office("docx", {name: b"x"}))
+    assert msg.endswith("it contains a part with an unsafe name (for example '..' or an absolute path).")
+
+
+@pytest.mark.parametrize("name", ["a.PNG ", "a.png.", "a.png . ", "a.Png  "])
+def test_trailing_space_or_dot_gets_a_clear_message(name):
+    with pytest.raises(uc.ContentRejected) as caught:
+        uc.extension_of("dir/" + name)
+    assert str(caught.value) == "The file name ends with a space or a dot. Remove it and try again."
+
+
+def test_error_text_shows_the_cleaned_extension():
+    with pytest.raises(uc.ContentRejected) as caught:
+        uc.extension_of("x.EXE ")
+    assert str(caught.value) == f"File type .exe is not allowed. Allowed types: {ALLOWED}."

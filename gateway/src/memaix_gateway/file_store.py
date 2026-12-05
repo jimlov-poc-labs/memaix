@@ -39,6 +39,7 @@ from .tools import nc_files as t_nc
 from .tools import nc_trash as nt
 from .tools import vault_trash as t_vault_trash
 from .tools.nc_trash import PROTECTED_OVERWRITE_MSG
+from .web.api.upload_content import check_text_write
 
 LAYER_NEXTCLOUD = "nextcloud"
 LAYER_VAULT = "vault"
@@ -737,6 +738,7 @@ class NcStore(_Base):
         self._enforce()
         validate_write_args(create_only, protected, if_match)
         path = self._route(rel, OP_WRITE)
+        check_text_write(path, text)  # no binary-only names as text, no NUL in md/txt/csv
         size = _text_size(text)
         try:
             must_create = t_nc._must_create(path, create_only, protected)
