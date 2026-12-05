@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import io
 import os
+import struct
 import threading
 import time
 import warnings
@@ -910,3 +911,120 @@ def test_magic_matches_unknown_extension_is_false():
     assert up.magic_matches("exe", b"MZ" + b"\x00" * 20) is False
     assert up.magic_matches("docx", b"%PDF-1.7") is False
     assert up.magic_matches("docx", b"PK\x03\x04rest") is True
+
+
+# ------------------------------------------------------------------ review round: hardening
+
+_UC = "memaix_gateway.web.api.upload_content"
+
+
+def _zip64_attack_blob(entries: int = 60000) -> bytes:
+    """A real archive with many entries whose plain EOCD claims one entry and a
+    tiny directory, while a zip64 locator + zip64 EOCD carry the real numbers."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for i in range(entries):
+            zf.writestr(f"w/{i}", b"")
+    blob = buf.getvalue()
+    eocd = bytearray(blob[-22:])
+    _sig, _d, _cd, _n, total, cd_size, cd_off, _c = struct.unpack("<4s4H2LH", bytes(eocd))
+    zip64_eocd = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, total, total, cd_size, cd_off)
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(blob) - 22, 1)
+    struct.pack_into("<2H", eocd, 8, 1, 1)
+    struct.pack_into("<L", eocd, 12, 100)
+    return blob[:-22] + zip64_eocd + locator + bytes(eocd)
+
+
+def _spy_zipfile(monkeypatch) -> list[int]:
+    calls: list[int] = []
+    real = zipfile.ZipFile
+
+    def spy(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(f"{_UC}.zipfile.ZipFile", spy)
+    return calls
+
+
+def test_zip64_locator_bypass_rejected_before_zipfile_parses(rig, monkeypatch):
+    body = _zip64_attack_blob()
+    assert len(body) < up.MAX_UPLOAD_BYTES
+    calls = _spy_zipfile(monkeypatch)
+    started = time.monotonic()
+    _expect_bad_content(rig, "a.docx", body)
+    assert time.monotonic() - started < 5
+    assert calls == []
+
+
+def test_many_entries_in_plain_eocd_rejected_before_zipfile_parses(rig, monkeypatch):
+    body = make_zip({f"w/{i}": b"" for i in range(3000)})
+    calls = _spy_zipfile(monkeypatch)
+    _expect_bad_content(rig, "a.docx", body)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "xl/macrosheets/sheet1.xml",
+        "word/embeddings/oleObject1.bin",
+        "xl/embeddings/foo.BIN",
+        "ppt/embeddings/oleObject2.bin",
+        "word/oleObject3.bin",
+        "word/activeX/activeX1.bin",
+        "word/a.ocx",
+        "word/a.OCX",
+        "word/a.lnk",
+    ],
+)
+def test_active_content_parts_rejected(rig, bad):
+    _expect_bad_content(rig, "a.xlsx", office("xlsx", extra={bad: b"x"}))
+
+
+def test_legitimate_embedded_and_external_parts_still_accepted(rig):
+    extra = {
+        "word/embeddings/Microsoft_Word_Document1.docx": b"PK nested",
+        "xl/embeddings/Microsoft_Excel_Sheet1.xlsx": b"PK nested",
+        "ppt/embeddings/Microsoft_PowerPoint_Presentation1.pptx": b"PK nested",
+        "word/_rels/document.xml.rels": b"<Relationships><Relationship TargetMode='External' Target='https://x.test'/></Relationships>",
+        "xl/externalLinks/externalLink1.xml": b"<externalLink/>",
+        "word/printerSettings/printerSettings1.bin": b"\x00\x01",
+        "docProps/thumbnail.jpeg": b"\xff\xd8\xff",
+    }
+    assert ok_put(rig, "proj/a.docx", office("docx", extra=extra)).status_code == 201
+
+
+@pytest.mark.parametrize("bad", ["word/evil.exe ", "word/evil.exe.", "word/evil.exe. .", "word/vbaProject.bin ", "word/vbaProject.bin.", "word/activeX /a.xml"])
+def test_windows_trailing_dot_and_space_tricks_rejected(rig, bad):
+    _expect_bad_content(rig, "a.docx", office("docx", extra={bad: b"x"}))
+
+
+def test_case_variant_duplicates_rejected(rig):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("[Content_Types].xml", b"<Types/>")
+        zf.writestr("word/document.xml", b"<d/>")
+        zf.writestr("Word/Document.xml", b"<evil/>")
+    _expect_bad_content(rig, "a.docx", buf.getvalue())
+
+
+def test_unicode_normalisation_duplicates_rejected(rig):
+    extra = {"word/café.xml": b"a", "word/café.xml": b"b"}
+    _expect_bad_content(rig, "a.docx", office("docx", extra=extra))
+
+
+def test_main_part_must_match_exactly_not_just_by_case(rig):
+    blob = make_zip({"[Content_Types].xml": b"<Types/>", "WORD/document.xml": b"<d/>"})
+    _expect_bad_content(rig, "a.docx", blob)
+
+
+def test_slow_archive_check_times_out_408(rig, monkeypatch):
+    def slow(_spool, _ext):
+        time.sleep(1.0)
+
+    monkeypatch.setattr(up, "_check_office", slow)
+    monkeypatch.setattr(up, "CHECK_TIMEOUT_S", 0.05)
+    r = ok_put(rig, "proj/a.docx", office("docx"))
+    assert r.status_code == 408
+    assert rig.backend.puts == []

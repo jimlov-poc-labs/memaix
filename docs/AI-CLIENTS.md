@@ -352,11 +352,20 @@ sina egna kontroller i den här ordningen (varje steg nekar vid saknad eller tra
    - `docx`, `xlsx`, `pptx` är ZIP-arkiv. Gatewayn kontrollerar ZIP-signaturen och läser sedan bara
      arkivets centralkatalog; inget packas upp. Arkivet måste innehålla `[Content_Types].xml` och
      huvuddelen för typen (`word/document.xml`, `xl/workbook.xml` respektive `ppt/presentation.xml`).
-     Nekas gör: makron (`vbaProject.bin`), ActiveX-mappar, körbara filer eller skript i arkivet
-     (exe, dll, bat, cmd, com, scr, js, vbs, ps1, msi, jar, sh), fler än 2000 poster, dubbla postnamn,
+     Nekas gör: makron (`vbaProject.bin`), ActiveX- och `macrosheets`-mappar, `oleObject*.bin` och
+     alla `.bin` under en `embeddings/`-mapp (OLE-paket kan bära körbara filer), poster med ändelsen
+     exe, dll, bat, cmd, com, scr, js, vbs, ps1, msi, jar, sh, ocx eller lnk (efterföljande punkt och
+     blanksteg räknas bort före jämförelsen, så `evil.exe.` nekas), zip64-arkiv, fler än 2000 poster
+     (kontrolleras ur arkivets slutpost innan något parsas), dubbla postnamn (skiftläge och Unicode-form
+     ignoreras, så `Word/Document.xml` bredvid `word/document.xml` nekas), huvuddel med fel skiftläge,
      krypterade poster, andra komprimeringsmetoder än lagrad/deflate, poster med `..`, absolut sökväg,
-     backslash eller enhetsbokstav, mer än 200 MiB okomprimerat och kompressionskvot över 100
-     (zip-bomb-skydd). Trasigt eller ofullständigt arkiv nekas.
+     backslash eller enhetsbokstav, mer än 200 MiB okomprimerat och kompressionskvot över 100.
+     Trasigt eller ofullständigt arkiv nekas. Kontrollen har tidsgräns 10 s (408); tråden kan inte
+     avbrytas utan löper vidare tills den märker att filen stängts.
+     **Kvarvarande, inte skannat:** storlekstaken gäller bara de storlekar arkivet självt *deklarerar* och
+     är alltså inget skydd mot en zip-bomb som ljuger; det som senare öppnar eller konverterar filen måste
+     ha egna tak. Tillåtet och inte innehållsskannat: nästlade docx/xlsx/pptx i `embeddings/`, externa
+     hyperlänkar, `externalLinks`, övriga `.bin` (t.ex. `printerSettings`) och själva innehållet i delarna.
    - `csv` och `txt` måste vara strikt UTF-8 (BOM går bra) och får inte innehålla NUL-tecken. Ingen
      annan teckenkodning godtas. Gatewayn tolkar inte csv-innehållet.
 9. Filen skrivs till projektets egna Nextcloud-konto, aldrig över en befintlig fil (409). Saknade
@@ -375,7 +384,7 @@ csv-celler som börjar med `=`, `+`, `-` eller `@` ändras inte (formelinjektion
 öppnar filen). Webbgränssnittets nedladdning (`/app/api/files/download`) levererar alltid filen som bilaga
 (`Content-Disposition: attachment`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`),
 aldrig inline i webbläsaren. Verktyget `nc_files_write_binary` (MCP, 5 MiB, base64) omfattas inte av
-innehållskontrollerna ovan.
+innehållskontrollerna ovan: MCP-vägen saknar alltså samma ZIP- och textkontroll.
 
 **Skapa klienten (en gång, av driftansvarig):**
 

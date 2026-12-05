@@ -59,6 +59,7 @@ RATE_LIMIT = 10  # uploads per window per client
 RATE_WINDOW_S = 60
 ALLOWED_EXTENSIONS = frozenset({"png", "jpg", "jpeg", "webp", "gif", "pdf", "docx", "xlsx", "pptx", "csv", "txt"})
 MAX_PATH_CHARS = 1024
+CHECK_TIMEOUT_S = 10  # archive check; the worker thread cannot be killed, see _check_office_timed
 BODY_TIMEOUT_S = 120  # total time allowed for streaming the body in (slow-body guard)
 MAX_CONCURRENT_UPLOADS = 4  # simultaneous uploads to Nextcloud (each holds a pool thread)
 _BAD_PATH = "bad path"
@@ -327,6 +328,15 @@ def _check_office(spool, ext: str) -> None:
         raise _Deny("bad_content", 415, "archive content does not match extension") from exc
 
 
+async def _check_office_timed(spool, ext: str) -> None:
+    """The archive check in a worker thread with a deadline. A thread cannot be
+    cancelled: on timeout it runs on until it notices the closed spool (the
+    caller closes it) and fails. The work is bounded (central directory at most
+    2 MiB, 2000 entries), so this is a safety net, not the normal path."""
+    async with asyncio.timeout(CHECK_TIMEOUT_S):
+        await run_in_threadpool(_check_office, spool, ext)
+
+
 async def _spool_body(request: Request, declared: int, ext: str):
     """Stream the body to a temp file. Returns (spool, size, sha256 hex).
     Aborts at once on more bytes than declared (Content-Length can lie), on
@@ -338,7 +348,7 @@ async def _spool_body(request: Request, declared: int, ext: str):
                 if chunk:
                     state.feed(chunk)
         state.finish()
-        await run_in_threadpool(_check_office, state.spool, ext)
+        await _check_office_timed(state.spool, ext)
     except TimeoutError as exc:
         state.spool.close()
         raise _Deny("timeout", 408, "denied: timeout") from exc
