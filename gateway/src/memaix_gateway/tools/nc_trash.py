@@ -31,6 +31,7 @@ from ..connectors.adapters.files_webdav import (
     clean_path,
 )
 from ..trash_store import STATUS_PENDING, STATUS_RESTORING
+from ..web.api.upload_content import check_rename
 
 logger = logging.getLogger(__name__)
 
@@ -505,6 +506,8 @@ def nc_files_move(
     )
     src, dst = clean_path(from_path), clean_path(to_path)
     kind, involved, target_exists = _plan_move(_files, src, dst, overwrite, protected)
+    if kind == "file":
+        check_rename(src, dst)  # a file keeps its type: the new name must not claim content nobody checked
     shares = _share_summary(_storage(_files.list_shares, src, subfiles=kind == "dir"))
     refs = _scan_references(_files, src) if check_references else {"checked": False, "files": [], "partial": False}
     replaced = None

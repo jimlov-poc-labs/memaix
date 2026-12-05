@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .. import vault_fs
 from ..acl import Acl
+from ..web.api.upload_content import check_text_write
 from .nc_trash import PROTECTED_OVERWRITE_MSG, is_protected
 
 # Kept as a name here for callers/tests; the limit itself lives in vault_fs.
@@ -131,6 +132,7 @@ def write_file(
     acl.enforce(user_id, project, "collaborator")
     if not isinstance(protected, bool):
         raise ValueError("protected must be true or false")
+    check_text_write(path, content)  # same rule as every text write: no binary-only names, no NUL in md/txt/csv
     vault = _vault(acl, project)
     target = _safe(vault, path)
     _guard_single_store(acl, project, vault, path, target)

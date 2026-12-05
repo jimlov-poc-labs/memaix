@@ -213,16 +213,16 @@ def test_nc_create_only_always_passes_and_keeps_its_own_message(acl):
     _nc_text(acl, store, "decisions/d1.md", create_only=True)
     with pytest.raises(ValueError, match="create_only refuses"):
         _nc_text(acl, store, "decisions/d1.md", create_only=True)
-    _nc_bin(acl, store, "agent/b.bin")  # binary default is create_only=True
+    _nc_bin(acl, store, "agent/b.txt")  # binary default is create_only=True
     with pytest.raises(ValueError, match="create_only refuses"):
-        _nc_bin(acl, store, "agent/b.bin")
+        _nc_bin(acl, store, "agent/b.txt")
 
 
 def test_nc_binary_default_still_never_overwrites_ordinary_files(acl):
     store = _Store()
-    _nc_bin(acl, store, "docs/a.bin")
+    _nc_bin(acl, store, "docs/a.txt")
     with pytest.raises(ValueError, match="create_only refuses"):
-        _nc_bin(acl, store, "docs/a.bin")
+        _nc_bin(acl, store, "docs/a.txt")
 
 
 @pytest.mark.parametrize("flag", ["false", 1, None])

@@ -324,7 +324,7 @@ Token URL `https://mcp.din-domän.se/oauth2/token`, Basic auth och body-paramete
 
 ## Filuppladdning från skript (`nc_files_upload`)
 
-För binära filer (bilder, pdf) som ett skript på din dator ska lägga i ett projekts Nextcloud-filarea.
+För filer (bilder, pdf, Office-dokument, epub, csv/txt/md) som ett skript på din dator ska lägga i ett projekts Nextcloud-filarea.
 Filen strömmas från disk till gatewayen och passerar aldrig en AI-modells kontext, vilket ett MCP-verktyg
 med base64 i argumentet inte kan garantera. Vägen är `PUT /api/files/{projekt}/{sökväg}` med filen som
 rå request-kropp. Den använder samma Hydra-JWT som MCP, men ligger utanför MCP-dispatchen och gör
@@ -343,10 +343,36 @@ sina egna kontroller i den här ordningen (varje steg nekar vid saknad eller tra
 6. `Content-Length` måste finnas och vara 1 byte till 10 MB (411/400/413, före all läsning av kroppen).
    Byteantalet räknas dessutom under strömning och avbryts vid fler byte än deklarerat.
 7. Sökvägen är relativ, utan `..`, backslash eller dolda segment. `./a.png` och `a.png` är samma fil.
-   Filnamnet har exakt en punkt och en ändelse: png, jpg, jpeg, webp, gif eller pdf (versaler går bra).
+   Filnamnet har exakt en punkt och en ändelse: png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, csv, txt, md eller epub
+   (versaler går bra). Andra ändelser, till exempel docm, xlsm, doc, zip och bin, nekas.
    `x.png.exe` och `x.exe.png` nekas, och det gör även `min.bild.v2.png` (använd bindestreck:
    `min-bild-v2.png`).
-8. De första byten måste stämma med ändelsen (PNG, JPEG, GIF, WEBP, PDF-signatur) annars 415.
+8. Innehållet måste stämma med ändelsen, annars 415 (`bad_content`):
+   - Bilder och pdf: första byten ska ha rätt signatur (PNG, JPEG, GIF, WEBP, PDF).
+   - `docx`, `xlsx`, `pptx` är ZIP-arkiv. Gatewayn kontrollerar ZIP-signaturen och läser sedan bara
+     arkivets centralkatalog; inget packas upp. Arkivet måste innehålla `[Content_Types].xml` och
+     huvuddelen för typen (`word/document.xml`, `xl/workbook.xml` respektive `ppt/presentation.xml`).
+     Nekas gör: makron (`vbaProject.bin`), ActiveX- och `macrosheets`-mappar, `oleObject*.bin` och
+     alla `.bin` under en `embeddings/`-mapp (OLE-paket kan bära körbara filer), poster med ändelsen
+     exe, dll, bat, cmd, com, scr, js, vbs, ps1, msi, jar, sh, ocx, lnk, hta, wsf, vbe, jse, pif, cpl eller reg (efterföljande punkt och
+     blanksteg räknas bort före jämförelsen, så `evil.exe.` nekas; även hta, wsf, vbe, jse, pif, cpl och reg, och `:` i ett postnamn), zip64-arkiv, fler än 2000 poster
+     (kontrolleras ur arkivets slutpost innan något parsas), dubbla postnamn (skiftläge och Unicode-form
+     ignoreras, så `Word/Document.xml` bredvid `word/document.xml` nekas), huvuddel med fel skiftläge,
+     krypterade poster, andra komprimeringsmetoder än lagrad/deflate, poster med `..`, absolut sökväg,
+     backslash eller enhetsbokstav, mer än 200 MiB okomprimerat och kompressionskvot över 100.
+     Trasigt eller ofullständigt arkiv nekas. Kontrollen har tidsgräns 10 s (408); tråden kan inte
+     avbrytas utan löper vidare tills den märker att filen stängts.
+     **Kvarvarande, inte skannat:** storlekstaken gäller bara de storlekar arkivet självt *deklarerar* och
+     är alltså inget skydd mot en zip-bomb som ljuger; det som senare öppnar eller konverterar filen måste
+     ha egna tak. Tillåtet och inte innehållsskannat: nästlade docx/xlsx/pptx i `embeddings/`, externa
+     hyperlänkar, `externalLinks`, övriga `.bin` (t.ex. `printerSettings`) och själva innehållet i delarna.
+   - `epub` är ett ZIP-arkiv och får samma resursgränser och namnkontroller som Office-filerna (poster, okomprimerat,
+     kvot, zip64, krypterat, dubbletter, `..`, Windows-trick). Dessutom krävs att den första posten i filen är
+     `mimetype`, lagrad (ej komprimerad) och exakt `application/epub+zip`, och att `META-INF/container.xml` finns.
+     Poster med körbara ändelser eller skript (exe, dll, bat, cmd, com, scr, js, vbs, ps1, msi, jar, sh, ocx, lnk)
+     och alla `.bin` nekas; skript i en bok behövs inte. Innehållet i html/xhtml-delar skannas inte.
+   - `csv`, `txt` och `md` måste vara strikt UTF-8 (BOM går bra) och får inte innehålla NUL-tecken. Ingen
+     annan teckenkodning godtas. Gatewayn tolkar inte csv-innehållet.
 9. Filen skrivs till projektets egna Nextcloud-konto, aldrig över en befintlig fil (409). Saknade
    undermappar skapas.
 
@@ -357,6 +383,22 @@ Rensa persondata i bilden innan den laddas upp.
 
 Svaret (201) är JSON med `project`, `path`, `size` och `sha256`; jämför mot din lokala `shasum -a 256`.
 Både lyckade och nekade försök hamnar i audit-loggen (verktyg `nc_files_upload`, utan filinnehåll).
+
+Maxstorlek är 10 MB för alla typer. Varje nekat svar har den stabila koden i `error` och, additivt, en kort
+engelsk mening i `message` som säger vad som stoppades, varför och vad man kan göra (till exempel
+`File type .exe is not allowed. Allowed types: ...`). Meningen är fast per orsak; det enda som kommer från
+anroparen är ändelsen eller filnamnet, rensat och klippt, samt bytepositionen vid ogiltig UTF-8. Office-filer virusskannas inte och läses inte utöver kontrollerna ovan;
+csv-celler som börjar med `=`, `+`, `-` eller `@` ändras inte (formelinjektion hanteras av programmet som
+öppnar filen). Webbgränssnittets nedladdning (`/app/api/files/download`) levererar alltid filen som bilaga
+(`Content-Disposition: attachment`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`),
+aldrig inline i webbläsaren. Verktyget `nc_files_write_binary` (MCP, 5 MiB, base64) använder samma
+kontrollmodul på de avkodade byten före varje anrop mot Nextcloud: samma ändelselista, filhuvud, ZIP-kontroller och
+UTF-8-kontroll, och ett fel med samma meningar som webbvägen. Följande tidigare användningar nekas därför nu:
+filer med andra ändelser än listan (till exempel `.zip`, `.bin`, `.docm`, `.odt` och filer utan ändelse), filer
+vars innehåll inte stämmer med ändelsen, Office/EPUB med makron, OLE-objekt eller körbara delar, och text som inte
+är UTF-8. `nc_generate_report` och `nc_docgen` skriver innehåll som servern själv skapar (en `.odt`) och styrs
+bara i sökväg av klienten, så de är oförändrade; migreringen (`files_migrate.py`) kopierar projektets egna
+vaultfiler på driftens initiativ och är inte klientstyrd. Kontrollmodulen (`web/api/upload_content.py`) bör vid tillfälle flyttas till en neutral plats eftersom verktygen och lagret importerar den; det är smak, inte gjort. Ett filnamn som slutar på blanksteg eller punkt (`a.PNG `) nekas med en egen mening; ändelsen i övriga fel visas rensad och i gemener.
 
 **Skapa klienten (en gång, av driftansvarig):**
 
@@ -422,11 +464,26 @@ Nextcloud-appen med underkategorierna i sig (till exempel `production`, `review`
 sökvägar är relativt den mappen: `/production/fil.md` betyder `Memaix – <projekt>/production/fil.md`.
 
 - **Text:** `nc_files_write(project, path, content, create_only)`. Saknade mappar skapas.
+  Textvägarna (`nc_files_write`, `files_write`, routade eller inte) nekar namn som kräver binärt innehåll:
+  png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, epub samt arkivändelserna docm, xlsm, pptm, dotm, xlsb, odt,
+  ods, odp, zip och jar, med meningen `Files of type .docx cannot be written as text; use nc_files_write_binary
+  (base64).` Annars kunde en docx med makron skrivas byte för byte som UTF-8-text förbi alla innehållskontroller.
+  `md`, `txt` och `csv` får inte innehålla NUL; övriga textändelser (html, json, yaml, py ...) är oförändrade.
+  Kontrollen sitter i en gemensam funktion (`check_text_write`) som anropas av `nc_files_write`, `t_files.write_file`
+  (hela valvsidan, även `files_write` i valvläge) och `NcStore.write_text`; valvets egna tillståndsskrivningar
+  (memory/, backlog/ ...) använder inga av de nekade ändelserna och påverkas inte. Migrering och rapportgenerering
+  är oförändrade.
+- **Flytta och byta namn:** `files_move`/`nc_files_move` nekar att byta en fils ändelse till en annan tillåten typ
+  (`Renaming a file to a different type is not allowed; upload it again with the correct type.`), till exempel
+  pdf till docx eller txt till epub. Samma typ, text till text (csv/txt/md), jpg till jpeg och mål utanför listan
+  är oförändrade. Mappar berörs inte.
   `create_only=true` vägrar skriva över en befintlig fil. Att skriva över en BEFINTLIG fil under `decisions/`
   eller `agent/`, eller en fil som heter `*-approved*` eller `*-draft-N*`, kräver `protected=true` (gäller även
   `nc_files_write_binary` och `files_write`); nya filer där skapas utan flaggan. Fråga användaren först.
-- **Binärt (PDF, EPUB, bilder):** `nc_files_write_binary(project, path, content_base64)`. Standard-
-  base64 med `=`-padding (blanksteg ignoreras), högst 5 MB per anrop, skriver aldrig över om inte
+- **Binärt (PDF, EPUB, bilder, docx/xlsx/pptx, csv/txt/md):** `nc_files_write_binary(project, path, content_base64)`.
+  Tillåtna ändelser (exakt en): png, jpg, jpeg, webp, gif, pdf, docx, xlsx, pptx, csv, txt, md, epub; innehållet
+  kontrolleras som i webbuppladdningen och ett nekande fel förklarar vad och varför. Standard-
+  base64 med `=`-padding (blanksteg ignoreras), högst 5 MiB per anrop, skriver aldrig över om inte
   `create_only=false`. Svaret ger `size` och `sha256`; kontrollera med `nc_files_read_binary`.
   Större filer går via webbuppladdningen eller läggs dit av driften.
 - **Filer i ett aktiverat projekt** (grind `file_store_routing` på och projektet aktiverat; annars inget av detta):

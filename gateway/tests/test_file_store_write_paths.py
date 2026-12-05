@@ -9,6 +9,8 @@ sent once, and the read cache is dropped in every outcome."""
 # ruff: noqa: F811, F401
 from __future__ import annotations
 
+import base64
+
 import pytest
 import requests
 
@@ -111,7 +113,7 @@ def test_gate_off_never_touches_the_router_the_hook_or_the_cache(env, monkeypatc
     except ValueError as exc:
         assert "use nc_files_write" in str(exc)
     server.nc_files_write("proj", "docs/n.md", "x")
-    server.nc_files_write_binary("proj", "docs/n.pdf", "aGk=")
+    server.nc_files_write_binary("proj", "docs/n.txt", "aGk=")
     assert [c[0] for c in env.backend.calls] == ["write", "write_binary"]
 
 
@@ -153,7 +155,7 @@ def test_reader_is_refused_by_the_acl_first(env, monkeypatch):
     for call in (
         lambda: server.files_write("proj", "docs/new.md", "x"),
         lambda: server.nc_files_write("proj", "docs/new.md", "x"),
-        lambda: server.nc_files_write_binary("proj", "docs/n.pdf", "aGk="),
+        lambda: server.nc_files_write_binary("proj", "docs/n.txt", "aGk="),
     ):
         with pytest.raises(AccessDenied):
             call()
@@ -291,7 +293,7 @@ def test_a_frozen_project_refuses_every_write_path_and_nothing_is_sent(on):
         lambda: server.files_write("proj", "docs/new.md", "x"),
         lambda: server.files_write("proj", "memory/n.md", "x"),
         lambda: server.nc_files_write("proj", "docs/new.md", "x"),
-        lambda: server.nc_files_write_binary("proj", "docs/n.pdf", "aGk="),
+        lambda: server.nc_files_write_binary("proj", "docs/n.txt", "aGk="),
     ):
         with pytest.raises(ValueError, match="frozen for maintenance"):
             call()
@@ -405,7 +407,7 @@ def test_a_denying_hook_stops_the_write_with_zero_requests(on):
         lambda: server.files_write("proj", "docs/new.md", "x"),
         lambda: server.nc_files_write("proj", "docs/new.md", "x"),
         lambda: server.files_write("proj", "memory/n.md", "x"),
-        lambda: server.nc_files_write_binary("proj", "docs/n.pdf", "aGk="),
+        lambda: server.nc_files_write_binary("proj", "docs/n.txt", "aGk="),
     ):
         with pytest.raises(ValueError, match="^the file policy refuses this write$"):
             call()
@@ -459,9 +461,9 @@ def test_the_hook_runs_after_the_router_so_a_refused_path_never_reaches_it(on):
 def test_binary_write_to_nextcloud_works_and_drops_the_cache(on):
     server.files_list("proj", "docs")
     on.backend.calls.clear()
-    out = server.nc_files_write_binary("proj", "docs/n.pdf", "aGk=")
+    out = server.nc_files_write_binary("proj", "docs/n.txt", "aGk=")
     assert out["size"] == 2
-    assert _writes(on) == [("write_binary", "docs/n.pdf")]
+    assert _writes(on) == [("write_binary", "docs/n.txt")]
     server.files_list("proj", "docs")
     assert [c for c in on.backend.calls if c[0] == "list"] == [("list", "docs")]
 
@@ -469,7 +471,7 @@ def test_binary_write_to_nextcloud_works_and_drops_the_cache(on):
 @pytest.mark.parametrize("bad", ["memory/x.pdf", "Memory/x.pdf", ".trash/x.pdf", "../x.pdf", "_system/x.pdf", "shared/om-jimmy.md"])
 def test_binary_write_refuses_state_lookalike_and_reserved_paths(on, bad):
     with pytest.raises(ValueError):
-        server.nc_files_write_binary("proj", bad, "aGk=")
+        server.nc_files_write_binary("proj", bad, PDF_B64)
     assert on.backend.calls == []
 
 
@@ -547,7 +549,7 @@ def test_a_refused_or_failed_write_is_recorded_as_not_ok(on, events):
 
 
 def test_a_binary_write_records_the_decoded_size(on, events):
-    server.nc_files_write_binary("proj", "docs/n.pdf", "aGk=")
+    server.nc_files_write_binary("proj", "docs/n.txt", "aGk=")
     row = server._get_file_events().list("proj")[0]
     assert (row["tool"], row["op"], row["bytes"]) == ("nc_files_write_binary", "create", 2)
 
@@ -642,11 +644,12 @@ def t_files_routed_exports() -> bool:
 
 # ------------------------------------------------------------------ review round: one spelling, ACL noise, if_match lists
 
+PDF_B64 = base64.b64encode(b"%PDF-1.7\nhi").decode()  # a real PDF header: the content check runs before the router
 COMPOSED, DECOMPOSED = "docs/caf\u00e9.pdf", "docs/cafe\u0301.pdf"
 
 
 def test_binary_write_uses_the_cleaned_nfc_spelling(on):
-    server.nc_files_write_binary("proj", DECOMPOSED, "aGk=")
+    server.nc_files_write_binary("proj", DECOMPOSED, PDF_B64)
     assert _writes(on) == [("write_binary", COMPOSED)]
 
 
@@ -662,9 +665,10 @@ def test_guard_gate_off_hands_the_path_over_untouched(env):
 
 
 def test_text_write_and_binary_write_use_the_same_spelling(on):
-    server.files_write("proj", DECOMPOSED, "x")
-    server.nc_files_write_binary("proj", DECOMPOSED, "aGk=", create_only=False)
-    assert {c[1] for c in _writes(on)} == {COMPOSED}
+    decomposed, composed = DECOMPOSED[:-3] + "txt", COMPOSED[:-3] + "txt"  # a text write may not be named .pdf any more
+    server.files_write("proj", decomposed, "x")
+    server.nc_files_write_binary("proj", decomposed, base64.b64encode(b"hi").decode(), create_only=False)
+    assert {c[1] for c in _writes(on)} == {composed}
 
 
 @pytest.mark.parametrize("tool", ["files_write", "nc_files_write", "nc_files_write_binary"])
