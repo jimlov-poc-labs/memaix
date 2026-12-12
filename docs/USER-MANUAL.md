@@ -227,7 +227,7 @@ Alla verktyg är projekt-scopade och valideras mot `acl.yaml`. Roll anges där d
 | `email_send` | owner | Skicka (kräver `allow_send: true`; går via utkorgen i `review`). |
 | `email_overview` | collaborator | Rubriker per låda över alla lådor du kan läsa, med korta nummer per session. Se [FEATURE-MAIL-DIALOG.md](FEATURE-MAIL-DIALOG.md). |
 | `email_set_flags` / `email_archive` / `email_move` | collaborator | Läst/oläst/flaggad, arkivera (`\Archive`), flytta. Bara IMAP-lådor. |
-| `email_forward` / `email_reply` | owner | Vidarebefordra/svara via lådans egen SMTP. Kräver `allow_send: true` **och** en upplåst session, eller ett ständigt tillstånd (`standing_users`, se [FEATURE-MAIL-DIALOG.md](FEATURE-MAIL-DIALOG.md)). |
+| `email_forward` / `email_reply` | owner | Vidarebefordra/svara via lådans egen SMTP. Kräver `allow_send: true` **och** en upplåst session, eller ett ständigt tillstånd (`standing_users`, se [FEATURE-MAIL-DIALOG.md](FEATURE-MAIL-DIALOG.md)): högst 20 mottagare per mejl, taket räknas i mottagare, en giltig aviseringskanal krävs och en admin får aldrig ständig rätt. |
 | `email_send_unlock_request` / `email_send_unlock` / `email_send_lock` | owner | Lås upp utskick för sessionen med en engångskod som skickas utanför chatten. `email_send_lock` återkallar inte ett ständigt tillstånd: ta bort användaren ur `standing_users` eller sätt `allow_send: false`. |
 
 ### Kalender (kräver `calendar:` eller per-user-koppling)

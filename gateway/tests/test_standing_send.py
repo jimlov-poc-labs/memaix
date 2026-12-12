@@ -31,6 +31,7 @@ from memaix_gateway.outbox import queue as outbox_queue
 from memaix_gateway.outbox.queue import ActionQueue
 from memaix_gateway.rules.store import RulesStore
 from memaix_gateway.safety.audit import AuditLog
+from memaix_gateway.safety.idempotency import IdempotencyStore
 from memaix_gateway.search.store import EmbeddingStore
 from memaix_gateway.timeline.store import ActionsStore
 from memaix_gateway.tools import email as t_email
@@ -83,6 +84,7 @@ def w(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_notify_store", NotifyStore.for_path(tmp_path / "notify.db"))
     monkeypatch.setattr(server, "_rules_store", RulesStore.for_path(tmp_path / "rules.db"))
     monkeypatch.setattr(server, "_mail_unlock_store", None)
+    monkeypatch.setattr(server, "_idempotency_store", IdempotencyStore.for_path(tmp_path / "idem.db"))
     monkeypatch.setattr(server, "_mail_ref_book", None)
     monkeypatch.setattr(server, "_standing_limiter", None, raising=False)
     monkeypatch.setattr(server, "_service_client", lambda: None)

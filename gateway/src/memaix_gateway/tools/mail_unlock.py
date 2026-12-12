@@ -54,6 +54,8 @@ DEFAULT_STANDING_PER_DAY = 100
 _HOUR = 3600.0
 _DAY = 86400.0
 STANDING_TOOLS = frozenset({"email_send", "email_reply", "email_forward"})
+STANDING_MAX_RECIPIENTS = 20  # per mail (to + cc, distinct) for a standing send
+_NOTICE_SHOWN = 5
 
 UNLOCK_SUBJECT = "Memaix: kod för att låsa upp mejlutskick"
 
@@ -238,19 +240,18 @@ class StandingLimiter:
         self._lock = threading.Lock()
         self._stamps: dict[str, list[float]] = {}
 
-    def reserve(self, user: str, *, per_hour: int, per_day: int) -> None:
-        """Take one slot or raise RuntimeError('rate_limited: ...')."""
+    def reserve(self, user: str, *, per_hour: int, per_day: int, units: int = 1) -> None:
+        """Take `units` slots (one per recipient) or raise
+        RuntimeError('rate_limited: ...'); nothing is taken on refusal."""
         now = self._clock()
         with self._lock:
             stamps = [t for t in self._stamps.get(user, []) if now - t < _DAY]
-            if sum(1 for t in stamps if now - t < _HOUR) >= per_hour:
-                self._stamps[user] = stamps
-                raise RuntimeError(f"rate_limited: högst {per_hour} ständiga utskick per timme")
-            if len(stamps) >= per_day:
-                self._stamps[user] = stamps
-                raise RuntimeError(f"rate_limited: högst {per_day} ständiga utskick per dygn")
-            stamps.append(now)
             self._stamps[user] = stamps
+            if sum(1 for t in stamps if now - t < _HOUR) + units > per_hour:
+                raise RuntimeError(f"rate_limited: högst {per_hour} ständiga mottagare per timme")
+            if len(stamps) + units > per_day:
+                raise RuntimeError(f"rate_limited: högst {per_day} ständiga mottagare per dygn")
+            stamps.extend([now] * units)
 
 
 def one_line(text: str, limit: int) -> str:
@@ -260,12 +261,26 @@ def one_line(text: str, limit: int) -> str:
     return flat[:max(limit - 1, 0)] + "…" if len(flat) > limit else flat
 
 
-def standing_notice(user: str, project: str, tool: str, recipients: str, subject: str) -> tuple[str, str]:
-    """(subject, text) of the owner notice for one standing send. Recipients
-    and a cut subject only: never the body."""
+def code_span(text: str, limit: int) -> str:
+    """Model-controlled text as inline code: Discord renders no links,
+    spoilers or emphasis inside it. Backticks are replaced, so the span
+    cannot be closed from inside."""
+    return "`" + one_line(text, limit).replace("`", "'") + "`"
+
+
+def recipient_summary(recipients: list[str]) -> str:
+    """'N mottagare: the first 5 (och M till)', each address in a code span."""
+    shown = ", ".join(code_span(r, 120) for r in recipients[:_NOTICE_SHOWN])
+    more = len(recipients) - _NOTICE_SHOWN
+    return f"{len(recipients)} mottagare: {shown}" + (f" och {more} till" if more > 0 else "")
+
+
+def standing_notice(user: str, project: str, tool: str, recipients: list[str], subject: str) -> tuple[str, str]:
+    """(subject, text) of the owner notice for one standing send. The
+    recipient count, the first five and a cut subject: never the body."""
     text = (
         f"{user} skickade mejl via {tool} i projektet {project} utan kod (ständigt tillstånd).\n"
-        f"Till: {one_line(recipients, 300)}\nÄmne: {one_line(subject, 80)}"
+        f"Till: {recipient_summary(recipients)}\nÄmne: {code_span(subject, 80)}"
     )
     return "Memaix: ständigt mejlutskick", text
 
