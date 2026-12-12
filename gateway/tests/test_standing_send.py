@@ -135,6 +135,10 @@ def _as(monkeypatch, user):
     monkeypatch.setenv("MEMAIX_USER", user)
 
 
+def _denial_rows(needle):
+    return [r for r in server._get_audit().tail(200) if not r["ok"] and needle in r["detail"]]
+
+
 def _first_number(ctx):
     result = server.email_overview(projects=["memaix"], ctx=ctx)
     return str(result["boxes"][0]["messages"][0]["n"])
@@ -303,8 +307,9 @@ def test_allow_send_false_denies_standing_user(w):
     with pytest.raises(RuntimeError, match="allow_send"):
         _send()
     ctx = _Ctx("s1")
+    number = _first_number(ctx)
     with pytest.raises(RuntimeError, match="allow_send"):
-        server.email_reply(_first_number(ctx), "Hej", ctx=ctx)
+        server.email_reply(number, "Hej", ctx=ctx)
     assert w.sent == []
     assert w.notes == []
 
@@ -375,19 +380,43 @@ def test_notification_failure_still_sends_and_is_marked_and_logged(w, caplog):
     assert any(r.levelno >= logging.ERROR for r in caplog.records)
 
 
-def test_unsafe_channel_config_is_notify_failed_not_blocking(w, monkeypatch):
+def test_unsafe_channel_config_denies_standing_right(w, monkeypatch):
+    # F2 (fail closed): no valid channel means nobody is told, so no right.
     def boom(specs, readable, exposed=frozenset(), **k):
         raise ValueError("osäker kanal")
 
     monkeypatch.setattr(mu, "build_code_channels", boom)
-    assert _send()["status"] == "sent"
-    assert "notify_failed" in _standing_rows()[0]["detail"]
+    with pytest.raises(mu.SendLocked, match="kanal"):
+        _send()
+    assert w.sent == []
+    assert _standing_rows() == []
+    assert _denial_rows("kanal")
 
 
-def test_no_channels_configured_is_notify_failed(w):
+def test_no_channels_configured_denies_standing_right(w):
     w.cfg["memaix"]["mail_send_unlock"]["channels"] = []
-    assert _send()["status"] == "sent"
-    assert "notify_failed" in _standing_rows()[0]["detail"]
+    with pytest.raises(mu.SendLocked, match="kanal"):
+        _send()
+    assert w.sent == []
+    assert _denial_rows("kanal")
+
+
+def test_missing_channels_key_denies_standing_right(w):
+    del w.cfg["memaix"]["mail_send_unlock"]["channels"]
+    with pytest.raises(mu.SendLocked, match="kanal"):
+        _send()
+    assert w.sent == []
+
+
+def test_no_channels_also_denies_reply_and_forward(w):
+    w.cfg["memaix"]["mail_send_unlock"]["channels"] = []
+    ctx = _Ctx("s1")
+    n = _first_number(ctx)
+    with pytest.raises(mu.SendLocked):
+        server.email_reply(n, "Tack", ctx=ctx)
+    with pytest.raises(mu.SendLocked):
+        server.email_forward(n, ["kollega@box.se"], ctx=ctx)
+    assert w.sent == []
 
 
 def test_hourly_cap_denies_with_clear_message(w):
@@ -431,3 +460,273 @@ def test_limiter_window_slides():
         limiter.reserve("u", per_hour=1, per_day=5)
     now[0] += 3601
     limiter.reserve("u", per_hour=1, per_day=5)
+
+
+# ------------------------------------------------------------------
+# Varv 1, F1: the cap counts recipients, and one mail has at most 20
+# ------------------------------------------------------------------
+
+
+def _addrs(n, prefix="p"):
+    return ", ".join(f"{prefix}{i}@box.se" for i in range(n))
+
+
+@pytest.mark.parametrize("n", [21, 500])
+def test_too_many_recipients_in_to_is_denied(w, n):
+    with pytest.raises(mu.SendLocked, match="mottagare"):
+        _send(to=_addrs(n))
+    assert w.sent == []
+    assert w.notes == []
+    assert _denial_rows("mottagare")
+
+
+def test_exactly_twenty_recipients_is_allowed_and_fills_the_hourly_cap(w):
+    assert _send(to=_addrs(20))["status"] == "sent"
+    with pytest.raises(RuntimeError, match="rate_limited.*timme"):
+        _send()
+    assert len(w.sent) == 1
+
+
+def test_cc_counts_towards_the_recipient_limit(w):
+    with pytest.raises(mu.SendLocked, match="mottagare"):
+        asyncio.run(server.email_send("memaix", _addrs(10), "Hej", "t", cc=_addrs(11, "c"), ctx=_Ctx("s1")))
+    assert w.sent == []
+    out = asyncio.run(server.email_send("memaix", _addrs(10), "Hej", "t", cc=_addrs(10, "c"), ctx=_Ctx("s1")))
+    assert out["status"] == "sent"
+
+
+def test_cc_alone_over_the_limit_is_denied(w):
+    with pytest.raises(mu.SendLocked, match="mottagare"):
+        asyncio.run(server.email_send("memaix", "a@box.se", "Hej", "t", cc=_addrs(21, "c"), ctx=_Ctx("s1")))
+    assert w.sent == []
+
+
+def test_duplicates_count_once_across_to_and_cc(w):
+    to = "a@box.se, A@box.se, b@box.se"
+    out = asyncio.run(server.email_send("memaix", to, "Hej", "t", cc="a@box.se", ctx=_Ctx("s1")))
+    assert out["status"] == "sent"
+    (row,) = _standing_rows()
+    assert "2 mottagare" in row["detail"]
+
+
+@pytest.mark.parametrize("to", ["", "   ", "inte-en-adress", "a@box.se, trasig", "@box.se"])
+def test_empty_or_broken_recipients_are_denied(w, to):
+    with pytest.raises(mu.SendLocked):
+        _send(to=to)
+    assert w.sent == []
+    assert w.notes == []
+
+
+def test_broken_cc_is_denied(w):
+    with pytest.raises(mu.SendLocked):
+        asyncio.run(server.email_send("memaix", "a@box.se", "Hej", "t", cc="trasig", ctx=_Ctx("s1")))
+    assert w.sent == []
+
+
+def test_cap_counts_recipients_not_mails(w):
+    for _ in range(4):
+        assert _send(to=_addrs(5))["status"] == "sent"
+    with pytest.raises(RuntimeError, match="rate_limited.*timme"):
+        _send(to="en@box.se")
+    assert len(w.sent) == 4
+
+
+def test_daily_cap_counts_recipients(w):
+    w.cfg["memaix"]["mail_send_unlock"]["standing_max_per_day"] = 6
+    assert _send(to=_addrs(4))["status"] == "sent"
+    with pytest.raises(RuntimeError, match="rate_limited.*dygn"):
+        _send(to=_addrs(3))
+    assert len(w.sent) == 1
+
+
+def test_recipient_count_larger_than_cap_is_denied_and_does_not_poison_the_window(w):
+    w.cfg["memaix"]["mail_send_unlock"]["standing_max_per_hour"] = 3
+    with pytest.raises(RuntimeError, match="rate_limited"):
+        _send(to=_addrs(4))
+    assert _send(to=_addrs(3))["status"] == "sent"
+
+
+def test_limiter_reserve_units():
+    limiter = mu.StandingLimiter(clock=lambda: 1000.0)
+    limiter.reserve("u", per_hour=5, per_day=10, units=5)
+    with pytest.raises(RuntimeError, match="rate_limited"):
+        limiter.reserve("u", per_hour=5, per_day=10, units=1)
+
+
+def test_audit_and_notice_carry_recipient_count_and_first_five(w):
+    _send(to=_addrs(12))
+    (row,) = _standing_rows()
+    assert "12 mottagare" in row["detail"]
+    note = w.notes[0]
+    assert "12 mottagare" in note
+    assert "p0@box.se" in note
+    assert "p4@box.se" in note
+    assert "p5@box.se" not in note
+    assert "7 till" in note
+
+
+def test_notice_is_not_silently_cut_for_many_recipients(w):
+    _send(to=_addrs(20))
+    assert "20 mottagare" in w.notes[0]
+
+
+def test_forward_counts_recipients_against_the_cap(w):
+    ctx = _Ctx("s1")
+    n = _first_number(ctx)
+    for i in range(4):
+        out = server.email_forward(n, [f"g{i}{j}@box.se" for j in range(5)], ctx=ctx)
+        assert out["status"] == "sent"
+    assert "5 mottagare" in _standing_rows()[0]["detail"]
+    with pytest.raises(RuntimeError, match="rate_limited"):
+        server.email_forward(n, ["z@box.se"], ctx=ctx)
+    assert len(w.sent) == 4
+
+
+# ------------------------------------------------------------------
+# Varv 1, F3: a standing right never applies to an admin
+# ------------------------------------------------------------------
+
+
+def test_admin_in_list_is_denied_and_audited_with_reason(w, monkeypatch):
+    w.cfg["memaix"]["mail_send_unlock"]["standing_users"] = ["root"]
+    _as(monkeypatch, "root")
+    with pytest.raises(mu.SendLocked, match="admin"):
+        _send()
+    assert w.sent == []
+    assert w.notes == []
+    assert _denial_rows("admin")
+
+
+def test_admin_in_list_is_denied_in_another_project_too(w, monkeypatch):
+    w.acl.projects["annat"] = {"vault": w.acl.projects["memaix"]["vault"], "allow_send": True,
+                               "mailbox": {"host": "imap.purelymail.com", "user": "x@memaix.se"}}
+    w.cfg["memaix"]["mail_send_unlock"]["standing_users"] = ["root"]
+    _as(monkeypatch, "root")
+    with pytest.raises(mu.SendLocked, match="admin"):
+        _send(project="annat")
+    assert w.sent == []
+
+
+def test_admin_in_list_is_denied_for_reply_and_forward(w, monkeypatch):
+    w.cfg["memaix"]["mail_send_unlock"]["standing_users"] = ["root"]
+    _as(monkeypatch, "root")
+    ctx = _Ctx("s1")
+    number = _first_number(ctx)
+    with pytest.raises(mu.SendLocked, match="admin"):
+        server.email_reply(number, "Hej", ctx=ctx)
+    with pytest.raises(mu.SendLocked, match="admin"):
+        server.email_forward(number, ["a@box.se"], ctx=ctx)
+    assert w.sent == []
+
+
+def test_non_admin_next_to_admin_in_list_still_works(w, monkeypatch):
+    w.cfg["memaix"]["mail_send_unlock"]["standing_users"] = ["root", "chatgpt"]
+    assert _send()["status"] == "sent"
+
+
+# ------------------------------------------------------------------
+# Varv 1, F4: an idempotent retry is not announced as a new send
+# ------------------------------------------------------------------
+
+
+def _send_keyed(key, to="kollega@box.se"):
+    return asyncio.run(server.email_send("memaix", to, "Hej", "t", idempotency_key=key, ctx=_Ctx("s1")))
+
+
+def test_idempotent_retry_gives_no_new_notice_or_sent_row_and_costs_no_slot(w):
+    w.cfg["memaix"]["mail_send_unlock"]["standing_max_per_hour"] = 2
+    assert _send_keyed("k1")["status"] == "sent"
+    _send_keyed("k1")
+    assert len(w.sent) == 1
+    assert len(w.notes) == 1
+    sent_rows = [r for r in _standing_rows() if "skickat" in r["detail"]]
+    assert len(sent_rows) == 1
+    assert any("dublett" in r["detail"] for r in server._get_audit().tail(200))
+    assert _send_keyed("k2", to="annan@box.se")["status"] == "sent"
+
+
+# ------------------------------------------------------------------
+# Varv 1, F5: subject and recipients are data in a Discord message
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("subject", [
+    "[klicka](http://ond.example/x)", "||spoiler||", "@everyone", "a`b``c", "**fet** _kursiv_ ~~x~~",
+])
+def test_notice_puts_subject_and_recipients_in_code_spans(subject):
+    _, text = mu.standing_notice("chatgpt", "memaix", "email_send", ["a@box.se"], subject)
+    spans = re.findall(r"`([^`]*)`", text)
+    assert "a@box.se" in spans
+    cleaned = subject.replace("`", "'")
+    assert cleaned in spans
+    assert text.count("`") % 2 == 0
+    assert subject.replace("`", "") not in re.sub(r"`[^`]*`", "", text)
+
+
+def test_discord_notice_has_mentions_off():
+    posted = []
+
+    class _Http:
+        @staticmethod
+        def post(url, **kw):
+            posted.append(kw["json"])
+            return SimpleNamespace(status_code=204)
+
+    ch = mu.DiscordCodeChannel("https://discord.com/api/webhooks/1/x", _http=_Http)
+    subj, text = mu.standing_notice("chatgpt", "memaix", "email_send", ["a@box.se"], "@everyone")
+    ch.send(subj, text, text)
+    assert posted[0]["allowed_mentions"] == {"parse": []}
+    assert "`@everyone`" in posted[0]["content"]
+
+
+# ------------------------------------------------------------------
+# Varv 1, F6: an intent row is written before the send, or nothing is sent
+# ------------------------------------------------------------------
+
+
+def test_intent_row_exists_before_the_mail_leaves(w, monkeypatch):
+    seen = []
+
+    def deliver(msg, project, mcfg, scfg):
+        seen.append([r["tool"] for r in server._get_audit().tail(200)])
+        w.sent.append(msg)
+
+    monkeypatch.setattr(t_email, "_smtp_deliver", deliver)
+    _send()
+    assert "email_standing_intent" in seen[0]
+    assert STANDING_TOOL not in seen[0]
+
+
+def test_unwritable_intent_row_denies_the_send(w, monkeypatch):
+    audit = server._get_audit()
+    real = audit.log
+
+    def log(user, project, tool, ok, detail=""):
+        if tool == "email_standing_intent":
+            raise OSError("disk full")
+        return real(user, project, tool, ok, detail)
+
+    monkeypatch.setattr(audit, "log", log)
+    with pytest.raises(mu.SendLocked, match="audit"):
+        _send()
+    assert w.sent == []
+    assert w.notes == []
+
+
+def test_unwritable_intent_row_denies_reply_and_forward(w, monkeypatch):
+    ctx = _Ctx("s1")
+    number = _first_number(ctx)
+    audit = server._get_audit()
+    real = audit.log
+
+    def log(user, project, tool, ok, detail=""):
+        if tool == "email_standing_intent":
+            raise OSError("disk full")
+        return real(user, project, tool, ok, detail)
+
+    monkeypatch.setattr(audit, "log", log)
+    with pytest.raises(mu.SendLocked):
+        server.email_reply(number, "Hej", ctx=ctx)
+    with pytest.raises(mu.SendLocked):
+        server.email_forward(number, ["a@box.se"], ctx=ctx)
+    assert w.sent == []
