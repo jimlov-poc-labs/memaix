@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
+import smtplib
+from email.utils import getaddresses
 from types import SimpleNamespace
 
 import pytest
@@ -39,6 +42,7 @@ from memaix_gateway.tools import mail_unlock as mu
 from tests.test_mail_dialog import _ImapBox, _Msg
 
 STANDING_TOOL = "email_standing_send"
+_REAL_BUILD_CHANNELS = mu.build_code_channels  # the fixture replaces it; some tests need the real one
 BODY_SECRET = "HEMLIG-BRODTEXT-12345"
 
 
@@ -732,3 +736,252 @@ def test_unwritable_intent_row_denies_reply_and_forward(w, monkeypatch):
     with pytest.raises(mu.SendLocked):
         server.email_forward(number, ["a@box.se"], ctx=ctx)
     assert w.sent == []
+
+
+# ------------------------------------------------------------------
+# Varv 2: parse once, strictly, and send exactly what was counted
+# ------------------------------------------------------------------
+
+
+class _EnvelopeSMTP(smtplib.SMTP):
+    """Real smtplib.send_message, no network: records the envelope it would use."""
+
+    envelopes: list = []
+
+    def __init__(self):  # noqa: D107 - no connect
+        self.local_hostname = "test"
+
+    def ehlo_or_helo_if_needed(self):
+        return None
+
+    def has_extn(self, opt):
+        return False
+
+    def sendmail(self, from_addr, to_addrs, msg, mail_options=(), rcpt_options=()):
+        _EnvelopeSMTP.envelopes.append(list(to_addrs))
+        return {}
+
+
+def _capture_envelopes(w, monkeypatch):
+    _EnvelopeSMTP.envelopes = []
+
+    def deliver(msg, project, mcfg, scfg):
+        w.sent.append(msg)
+        _EnvelopeSMTP().send_message(msg)
+
+    monkeypatch.setattr(t_email, "_smtp_deliver", deliver)
+    return _EnvelopeSMTP.envelopes
+
+
+def _spy_recipients(monkeypatch):
+    seen: list = []
+    real = server._record_standing_send
+
+    def record(user, project, tool, recipients, subject, *, sent):
+        seen.append(list(recipients))
+        return real(user, project, tool, recipients, subject, sent=sent)
+
+    monkeypatch.setattr(server, "_record_standing_send", record)
+    return seen
+
+
+def _send_cc(to, cc=None, subject="Hej"):
+    return asyncio.run(server.email_send("memaix", to, subject, "t", cc=cc, ctx=_Ctx("s1")))
+
+
+def test_simons_probe_with_a_space_inside_the_domain_is_denied(w):
+    with pytest.raises(mu.SendLocked):
+        _send(to="x@evil.se rver.jimlov.se")
+    assert w.sent == []
+    assert w.notes == []
+    assert _denial_rows("mottagare")
+
+
+@pytest.mark.parametrize("to", [
+    "Anna <anna@box.se>",           # display name syntax
+    "anna@box.se;bo@box.se",        # semicolon
+    "anna@box.se bo@box.se",        # space between addresses
+    "=?utf-8?q?anna?=@box.se",      # encoded word
+    "grupp: anna@box.se;",          # group
+    "användare@box.se",             # non-ASCII
+    "anna@box.se\u202e.evil.se",   # bidi override
+    "anna@box.se\u200b",           # zero width
+    "anna@box.se\n",               # trailing newline
+    "anna@box.se,",                 # empty token
+    ",anna@box.se",
+    "a b@box.se",
+])
+def test_non_canonical_address_is_denied_on_the_standing_path(w, to):
+    with pytest.raises(mu.SendLocked):
+        _send(to=to)
+    assert w.sent == []
+    assert w.notes == []
+
+
+def test_non_canonical_cc_is_denied(w):
+    with pytest.raises(mu.SendLocked):
+        _send_cc("a@box.se", "Bo <bo@box.se>")
+    assert w.sent == []
+
+
+def test_cc_alone_is_denied_on_the_standing_path(w):
+    # documented: a standing mail needs a To; cc-only is refused (fail closed)
+    with pytest.raises(mu.SendLocked):
+        _send_cc("", "bo@box.se")
+    assert w.sent == []
+
+
+def test_string_over_4000_characters_is_denied_before_parsing(w, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("parsed before the length check")
+
+    monkeypatch.setattr(re, "fullmatch", boom)
+    monkeypatch.setattr(server, "_STANDING_ADDRESS", None, raising=False)
+    with pytest.raises(mu.SendLocked, match="för lång"):
+        _send(to="a@box.se," * 600)
+    with pytest.raises(mu.SendLocked, match="för lång"):
+        _send_cc("a@box.se", "b@box.se," * 600)
+    assert w.sent == []
+
+
+def test_what_is_counted_is_what_is_sent_dedup_and_normalised(w, monkeypatch):
+    envelopes = _capture_envelopes(w, monkeypatch)
+    seen = _spy_recipients(monkeypatch)
+    _send_cc(" a@box.se ,  B@box.se", "b@BOX.se, c@box.se")
+    (msg,) = w.sent
+    assert msg["To"] == "a@box.se, B@box.se"
+    assert msg["Cc"] == "c@box.se"
+    assert envelopes == [["a@box.se", "B@box.se", "c@box.se"]]
+    assert seen == [["a@box.se", "B@box.se", "c@box.se"]]
+
+
+_FRAGMENTS = [
+    "a@box.se", "B@Box.se", "x@evil.se rver.jimlov.se", "kalle@kula.se", "p+tag@box.se", "första.sista@box.se",
+    "Anna <anna@box.se>", '"a,b" <c@d.se>', "=?utf-8?q?a?=@x.se", "=?utf-8?b?YUBiLnNl?=", "grupp: a@b.se, c@d.se;",
+    "undisclosed-recipients:;", "användare@box.se", "a@bäx.se", "a@box.se\u202e", "\u202ea@box.se",
+    "a\u200b@box.se", "a@box.se\u200b", "\u00a0a@box.se", "(kommentar)a@box.se", "a@box.se(kommentar)",
+    "<a@box.se>", "a@@box.se", "@box.se", "a@", "a@box", "a@box..se", ".a@box.se", "a.@box.se",
+    "a@-box.se", "a@box.se.", "a b@box.se", "a@box.se\r\nBcc: z@evil.se", "a@box.se\nb@box.se", "\t",
+    "a" * 130 + "@box.se", "a@" + "b" * 300 + ".se", "\\", '"', "(", ")", "[", "]", ":", "<", ">",
+]
+_SEPARATORS = [", ", ",", " ", ";", " ; ", "\n", "\t", "", ",,", ", ,"]
+
+
+def _differential_inputs(n):
+    rnd = random.Random(1234)
+    cases = [("a@box.se", None), ("a@box.se, b@box.se", "c@box.se"), ("x@evil.se rver.jimlov.se", None)]
+    while len(cases) < n:
+        def field():
+            if rnd.random() < 0.25:
+                return rnd.choice([None, "", "   "])
+            parts = [rnd.choice(_FRAGMENTS) for _ in range(rnd.randint(1, 5))]
+            return rnd.choice(_SEPARATORS).join(parts)
+
+        cases.append((field() or "", field()))
+    cases.extend(("a@box.se," * k, None) for k in (21, 400, 2000))
+    cases.append(("a" * 100000, None))
+    return cases
+
+
+def test_differential_envelope_equals_audit_and_notice_or_the_mail_is_denied(w, monkeypatch):
+    # The envelope is computed by the REAL smtplib.send_message from the built message.
+    cfg = w.cfg["memaix"]["mail_send_unlock"]
+    cfg["standing_max_per_hour"] = cfg["standing_max_per_day"] = 10**9
+    envelopes = _capture_envelopes(w, monkeypatch)
+    seen = _spy_recipients(monkeypatch)
+    accepted = denied = 0
+    for to, cc in _differential_inputs(2200):
+        server._rate_limiter._windows.clear()
+        before = len(envelopes)
+        try:
+            _send_cc(to, cc)
+        except (mu.SendLocked, ValueError, RuntimeError):
+            assert len(envelopes) == before, (to, cc)
+            denied += 1
+            continue
+        accepted += 1
+        assert len(envelopes) == before + 1, (to, cc)
+        envelope = envelopes[-1]
+        msg = w.sent[-1]
+        header = [a for _, a in getaddresses(msg.get_all("To", []) + msg.get_all("Cc", []))]
+        counted = seen[-1]
+        assert envelope == header == counted, (to, cc)
+        assert len({a.lower() for a in envelope}) == len(envelope), (to, cc)
+        assert all(re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", a) for a in envelope), (to, cc)
+        row = _standing_rows()[-1]
+        assert f"{len(envelope)} mottagare" in row["detail"]
+        assert all(a in row["detail"] for a in envelope)
+        assert f"{len(envelope)} mottagare" in w.notes[-1]
+        assert all(f"`{a}`" in w.notes[-1] for a in envelope[:5])
+    assert accepted >= 300
+    assert denied >= 300
+
+
+def test_one_line_removes_format_characters_in_subject_and_notice(w):
+    assert mu.one_line("a\u202eb\u200bc\u2066d", 80) == "abcd"
+    assert mu.code_span("x\u202ey", 80) == "`xy`"
+    _send(to="a@box.se", subject="Fak\u202etura\u200b")
+    assert "Faktura" in w.notes[0]
+    assert "\u202e" not in w.notes[0]
+    assert all("\u202e" not in r["detail"] and "\u200b" not in r["detail"] for r in _standing_rows())
+
+
+def test_listed_admin_is_denied_even_with_an_unlocked_session(w, monkeypatch):
+    # documented: an admin on the standing list cannot send through MCP at all (closed).
+    w.cfg["memaix"]["mail_send_unlock"]["standing_users"] = ["root"]
+    _as(monkeypatch, "root")
+    ctx = _Ctx("s7")
+    server.email_send_unlock_request(ctx=ctx)
+    code = re.search(r"\b(\d{8})\b", w.notes[-1]).group(1)
+    server.email_send_unlock(code, ctx=ctx)
+    with pytest.raises(mu.SendLocked, match="admin"):
+        _send(ctx=ctx)
+    assert w.sent == []
+
+
+def test_broken_recipient_in_forward_is_denied_and_audited(w):
+    ctx = _Ctx("s1")
+    number = _first_number(ctx)
+    with pytest.raises(mu.SendLocked):
+        server.email_forward(number, ["användare@box.se"], ctx=ctx)
+    with pytest.raises(mu.SendLocked):
+        server.email_forward(number, ["Bo <bo@box.se>"], ctx=ctx)
+    assert w.sent == []
+    assert w.notes == []
+    assert len(_denial_rows("send_locked")) >= 2
+
+
+def test_broken_recipient_in_reply_is_denied_and_audited(w):
+    w.boxes["imap:memaix"] = _ImapBox([_Msg("1", from_="användare@example.com")])
+    ctx = _Ctx("s1")
+    with pytest.raises(mu.SendLocked):
+        server.email_reply(_first_number(ctx), "Hej", ctx=ctx)
+    assert w.sent == []
+    assert _denial_rows("send_locked")
+
+
+def test_reply_and_forward_send_the_canonical_list_into_the_message(w, monkeypatch):
+    envelopes = _capture_envelopes(w, monkeypatch)
+    monkeypatch.setattr(mail_accounts, "smtp_send",
+                        lambda acl, ts, u, p, label, msg: (w.sent.append(msg), _EnvelopeSMTP().send_message(msg)))
+    ctx = _Ctx("s1")
+    number = _first_number(ctx)
+    server.email_forward(number, ["Bo@box.se", "bo@BOX.se", "cy@box.se"], ctx=ctx)
+    msg = w.sent[-1]
+    assert msg["To"] == "Bo@box.se, cy@box.se"
+    assert envelopes[-1] == ["Bo@box.se", "cy@box.se"]
+    assert msg["Bcc"] is None
+
+
+_BAD_CHANNELS = [5, "x", [5], [None], [{}], [{"type": "nonsens"}], [{"type": "webhook", "url": "http://hook.example/t"}],
+                 [{"type": "webhook"}], {"type": "webhook"}]
+
+
+@pytest.mark.parametrize("channels", _BAD_CHANNELS, ids=repr)
+def test_real_channel_check_denies_and_audits_every_bad_channel_value(w, monkeypatch, channels):
+    monkeypatch.setattr(mu, "build_code_channels", _REAL_BUILD_CHANNELS)
+    w.cfg["memaix"]["mail_send_unlock"]["channels"] = channels
+    with pytest.raises(mu.SendLocked, match="kanal"):
+        _send()
+    assert w.sent == []
+    assert _denial_rows("kanal")
