@@ -4333,13 +4333,61 @@ def email_move(
     return _move_tool("email_move", _user(), ctx, items, project, folder, lambda _adapter: destination)
 
 
+def _send_recipients(u: str, p: str, tool: str, msg, standing: bool) -> list:
+    """Recipients of the outgoing message. Under a standing permission the
+    message is pinned first and a refusal is audited and denied (fail closed)."""
+    from .tools.mail_client import all_recipients
+
+    if not standing:
+        return all_recipients(msg)
+    try:
+        return _standing_pin_message(msg)
+    except ValueError as exc:
+        _standing_deny(u, p, tool, f"send_locked: {exc}")
+        raise  # _standing_deny raises; never fall through to a send
+
+
+def _enforce_outbox_review(acl, p: str, tool: str, recipients) -> None:
+    from .outbox.policy import action_mode
+
+    if action_mode(config.load(), acl, p, tool, {"to": ", ".join(recipients)}) == "review":
+        raise PermissionError(
+            "review_required: projektets utkorgspolicy kräver granskning för de här mottagarna — "
+            "inget skickades. Spara som utkast med email_create_draft i stället."
+        )
+
+
+def _save_sent_copy(adapter, msg, tool: str):
+    """Copy to Sent; the mail is already sent, so a failure is reported, not raised."""
+    from .tools.mail_client import save_to_sent
+
+    try:
+        return save_to_sent(adapter, msg)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not save sent copy for %s", tool)
+        return None
+
+
+def _sent_result(account, msg, saved) -> dict:
+    result = {
+        "status": "sent",
+        "account": account,
+        "to": msg.get("To", ""),
+        "cc": msg.get("Cc", "") or "",
+        "subject": msg.get("Subject", ""),
+        "saved_to": saved,
+    }
+    if saved is None:
+        result["warning"] = "skickat, men ingen kopia sparades (hittar ingen Skickat-mapp)"
+    return result
+
+
 def _send_from_box(tool: str, user: str, ctx, item: str, project: str | None, folder: str, compose,
                    idempotency_key: str | None) -> dict:
     """Shared body of email_forward/email_reply: unlock gate, owner +
     allow_send, outbox allowlist, SMTP via the box itself, copy to Sent."""
     from .connectors.mail_accounts import sender_address, smtp_send
-    from .outbox.policy import action_mode
-    from .tools.mail_client import _close, all_recipients, fetch_original, save_to_sent
+    from .tools.mail_client import _close, fetch_original
 
     session = _numbers_session(ctx)
     targets = _mail_targets(user, session, [item], project, folder)
@@ -4357,40 +4405,14 @@ def _send_from_box(tool: str, user: str, ctx, item: str, project: str | None, fo
         try:
             original = fetch_original(adapter, ref.folder, ref.uid)
             msg = compose(original, sender_address(acl, p, ref.label))
-            if standing:
-                try:
-                    recipients = _standing_pin_message(msg)
-                except ValueError as exc:
-                    _standing_deny(u, p, tool, f"send_locked: {exc}")
-            else:
-                recipients = all_recipients(msg)
-            if action_mode(config.load(), acl, p, tool, {"to": ", ".join(recipients)}) == "review":
-                raise PermissionError(
-                    "review_required: projektets utkorgspolicy kräver granskning för de här mottagarna — "
-                    "inget skickades. Spara som utkast med email_create_draft i stället."
-                )
+            recipients = _send_recipients(u, p, tool, msg, standing)
+            _enforce_outbox_review(acl, p, tool, recipients)
             if standing:
                 _standing_commit(u, p, tool, recipients, msg.get("Subject", ""))
             smtp_send(acl, _get_token_store(), u, p, ref.label, msg)
             if standing:
                 _record_standing_send(u, p, tool, recipients, msg.get("Subject", ""), sent=True)
-            try:
-                saved = save_to_sent(adapter, msg)
-            except Exception:  # noqa: BLE001
-                # the mail is already sent; report, don't fail
-                logger.warning("could not save sent copy for %s", tool)
-                saved = None
-            result = {
-                "status": "sent",
-                "account": ref.account,
-                "to": msg.get("To", ""),
-                "cc": msg.get("Cc", "") or "",
-                "subject": msg.get("Subject", ""),
-                "saved_to": saved,
-            }
-            if saved is None:
-                result["warning"] = "skickat, men ingen kopia sparades (hittar ingen Skickat-mapp)"
-            return result
+            return _sent_result(ref.account, msg, _save_sent_copy(adapter, msg, tool))
         finally:
             _close(adapter)
 
