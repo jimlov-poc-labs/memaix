@@ -200,6 +200,56 @@ skicka från ett projekt där du är collaborator), `allow_send` **och** en uppl
   Projektets valfria `allowlist` (acl.yaml) spärrar inte, utan tvingar bara utskick till andra mottagare
   till granskning i utkorgen.
 
+## Ständigt utskickstillstånd (utan kod)
+
+Beslut 2026-12-12: ChatGPT ska kunna skicka mejl via Memaix utan att ägaren skriver en ny kod varje session.
+Kod: `tools/mail_unlock.py` (`settings`, `StandingLimiter`, `standing_notice`) och `server.py`
+(`_standing_applies`, `_standing_gate`, `_record_standing_send`). Tester: `gateway/tests/test_standing_send.py`.
+
+```yaml
+mail_send_unlock:
+  enabled: true                 # krävs: är den false gäller inget ständigt tillstånd
+  standing_users: [chatgpt]     # användarnamn (exakt stavning) i acl.yaml
+  standing_max_per_hour: 20     # default 20
+  standing_max_per_day: 100     # default 100
+  channels: [...]               # samma kanaler som koden; används också för aviseringen
+```
+
+**Vad en listad användare slipper:** koden, `Mcp-Session-Id` och upplåsningen, för `email_send`,
+`email_reply` och `email_forward`. **Allt annat gäller oförändrat:** ägarroll i projektet (kontrolleras i
+sig av spärren), `allow_send: true`, utkorg/allowlist (okända mottagare köas eller nekas som förut),
+tjänsteklienter nekas (även om de står i listan), den serverside agentloopen nekas, och `brief_configure`
+kräver fortfarande kod.
+
+**Fail closed.** Saknad nyckel, tom lista, något annat än en lista (en sträng, `null`, en mappning), ett
+icke-strängelement, ett tomt namn, två namn som bara skiljer i versaler, eller ett tak som inte är ett
+positivt heltal (`true`, `0`, `"20"`) ger **inget** ständigt tillstånd för någon: hela listan ogiltigförklaras,
+inget delvis. Namn jämförs exakt.
+
+**Skyddsnät (begränsar inte förmågan):**
+
+- *Audit:* en rad per mejl i audit-loggen, verktyg `email_standing_send`: användare, projekt, tid, mottagare,
+  ämne (avkortat till 80 tecken), "utan kod" och aviseringsstatus. Aldrig brödtext. Ett köat mejl får en rad
+  men ingen avisering (inget lämnade huset; ägaren godkänner i webbens utkorg).
+- *Avisering:* varje skickat mejl meddelas ägaren genom `mail_send_unlock.channels` (Discord/webhook/SMTP,
+  samma kanalkontroll som koden): mottagare och ämne, aldrig innehåll. Misslyckas aviseringen, eller saknas
+  kanal, skickas mejlet ändå, audit-raden markeras `notify_failed` och ett fel loggas.
+- *Tak:* per användare, högst `standing_max_per_hour` (20) och `standing_max_per_day` (100). Över taket nekas
+  anropet med `rate_limited: ...`. Taket räknas i minnet: en omstart nollställer det. Ett försök räknas även
+  om utskicket sedan köas eller misslyckas.
+
+**Återkallning.** `email_send_lock` stänger ALDRIG ett ständigt tillstånd. Vägarna är: ta bort användaren ur
+`standing_users`, eller sätt `allow_send: false` på projektet. Konfigurationen läses från disk vid varje anrop
+(`config.load()` cachar inte), så en ändring av `memaix.yaml` gäller direkt om filen är monterad i containern;
+ingen omstart krävs för själva konfigändringen. Kodändringen kräver däremot deploy (se startkortet).
+
+**Hotmodell, kort.** En kapad eller promptinjicerad ChatGPT-session kan skicka mejl från ägarens projekt utan
+att någon skriver en kod. Det är ett medvetet val: förmågan prioriteras och skyddsnätet är aviseringen
+(ägaren ser varje mejl i realtid), taket (begränsar skadan per timme och dygn), allowlisten (okända
+mottagare köas) och audit-raden. Rekommendation: lista en egen icke-admin-användare (t.ex. `chatgpt`) med
+owner bara på sändprojektet, inte ägarens eget adminkonto: en admin är implicit ägare i alla projekt, och
+`standing_users: [jimmy]` skulle ge varje klient som loggar in som jimmy rätten.
+
 ## Reply-To och svara-alla
 
 - Om `Reply-To` pekar på en annan adress än `From` skickas inget. Svaret har `status: not_sent`, en

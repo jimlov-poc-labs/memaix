@@ -35,7 +35,6 @@ from memaix_gateway.search.store import EmbeddingStore
 from memaix_gateway.timeline.store import ActionsStore
 from memaix_gateway.tools import email as t_email
 from memaix_gateway.tools import mail_unlock as mu
-
 from tests.test_mail_dialog import _ImapBox, _Msg
 
 STANDING_TOOL = "email_standing_send"
