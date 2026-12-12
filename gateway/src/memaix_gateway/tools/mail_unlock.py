@@ -37,6 +37,7 @@ import secrets
 import ssl
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -48,6 +49,14 @@ DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_MAX_REQUESTS = 3
 DEFAULT_REQUEST_WINDOW_MINUTES = 15.0
 _CODE_DIGITS = 8
+# Standing send (docs/FEATURE-MAIL-DIALOG.md): caps per standing user.
+DEFAULT_STANDING_PER_HOUR = 20
+DEFAULT_STANDING_PER_DAY = 100
+_HOUR = 3600.0
+_DAY = 86400.0
+STANDING_TOOLS = frozenset({"email_send", "email_reply", "email_forward"})
+STANDING_MAX_RECIPIENTS = 20  # per mail (to + cc, distinct) for a standing send
+_NOTICE_SHOWN = 5
 
 UNLOCK_SUBJECT = "Memaix: kod för att låsa upp mejlutskick"
 
@@ -68,17 +77,62 @@ class _UserRequests:
     stamps: list[float] = field(default_factory=list)
 
 
+def _standing_names(value) -> list[str] | None:
+    """The standing_users list, or None when it is malformed.
+
+    Anything but a list of non-empty strings is malformed: a bare string
+    (which must never be iterated into characters), null, a mapping, a
+    non-string entry, or two names differing only in case. A malformed list
+    is not partly honoured: one defect voids all of it.
+    """
+    if not isinstance(value, list):
+        return None
+    names = [v.strip() for v in value if isinstance(v, str)]
+    if len(names) != len(value) or not all(names):
+        return None
+    if len({n.casefold() for n in names}) != len(names):
+        return None
+    return names
+
+
+def _cap(raw: dict, key: str, default: int) -> int | None:
+    """A positive int cap (bool is not an int here), the default when the
+    key is absent, None when it is present but invalid."""
+    if key not in raw:
+        return default
+    value = raw[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def _standing_settings(raw: dict) -> dict:
+    """standing_users and its caps. Missing, empty or malformed config
+    (list or caps) gives NO standing users: fail closed."""
+    names = _standing_names(raw.get("standing_users")) if "standing_users" in raw else []
+    per_hour = _cap(raw, "standing_max_per_hour", DEFAULT_STANDING_PER_HOUR)
+    per_day = _cap(raw, "standing_max_per_day", DEFAULT_STANDING_PER_DAY)
+    if names is None or per_hour is None or per_day is None:
+        names = []
+    return {
+        "standing_users": names,
+        "standing_max_per_hour": DEFAULT_STANDING_PER_HOUR if per_hour is None else per_hour,
+        "standing_max_per_day": DEFAULT_STANDING_PER_DAY if per_day is None else per_day,
+    }
+
+
 def settings(cfg: dict | None) -> dict:
     """memaix.mail_send_unlock from config, with defaults filled in."""
     raw = (((cfg or {}).get("memaix") or {}).get("mail_send_unlock") or {})
     return {
+        **_standing_settings(raw),
         "enabled": bool(raw.get("enabled", False)),
         "ttl_hours": float(raw.get("ttl_hours", DEFAULT_TTL_HOURS)),
         "code_ttl_minutes": float(raw.get("code_ttl_minutes", DEFAULT_CODE_TTL_MINUTES)),
         "max_attempts": int(raw.get("max_attempts", DEFAULT_MAX_ATTEMPTS)),
         "max_requests": int(raw.get("max_requests", DEFAULT_MAX_REQUESTS)),
         "request_window_minutes": float(raw.get("request_window_minutes", DEFAULT_REQUEST_WINDOW_MINUTES)),
-        "channels": list(raw.get("channels") or []),
+        "channels": raw["channels"] if isinstance(raw.get("channels"), list) else [],
     }
 
 
@@ -175,6 +229,63 @@ class SendUnlockStore:
         with self._lock:
             self._pending.pop((user, session), None)
             return self._unlocked.pop((user, session), None) is not None
+
+
+class StandingLimiter:
+    """Per-user cap on standing sends: check and reserve in one step, in
+    memory (a restart resets it). A reserved slot is spent even when the
+    send later fails or is refused: that errs on the closed side."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._stamps: dict[str, list[float]] = {}
+
+    def reserve(self, user: str, *, per_hour: int, per_day: int, units: int = 1) -> None:
+        """Take `units` slots (one per recipient) or raise
+        RuntimeError('rate_limited: ...'); nothing is taken on refusal."""
+        now = self._clock()
+        with self._lock:
+            stamps = [t for t in self._stamps.get(user, []) if now - t < _DAY]
+            self._stamps[user] = stamps
+            if sum(1 for t in stamps if now - t < _HOUR) + units > per_hour:
+                raise RuntimeError(f"rate_limited: högst {per_hour} ständiga mottagare per timme")
+            if len(stamps) + units > per_day:
+                raise RuntimeError(f"rate_limited: högst {per_day} ständiga mottagare per dygn")
+            stamps.extend([now] * units)
+
+
+def one_line(text: str, limit: int) -> str:
+    """Collapse whitespace and cut to `limit` characters (for audit and
+    notices: a subject is model-controlled text)."""
+    flat = " ".join(str(text or "").split())
+    # no format (Cf: bidi, zero width) or control characters in what the owner reads
+    flat = "".join(c for c in flat if unicodedata.category(c) not in ("Cf", "Cc"))
+    return flat[:max(limit - 1, 0)] + "…" if len(flat) > limit else flat
+
+
+def code_span(text: str, limit: int) -> str:
+    """Model-controlled text as inline code: Discord renders no links,
+    spoilers or emphasis inside it. Backticks are replaced, so the span
+    cannot be closed from inside."""
+    return "`" + one_line(text, limit).replace("`", "'") + "`"
+
+
+def recipient_summary(recipients: list[str]) -> str:
+    """'N mottagare: the first 5 (och M till)', each address in a code span."""
+    shown = ", ".join(code_span(r, 120) for r in recipients[:_NOTICE_SHOWN])
+    more = len(recipients) - _NOTICE_SHOWN
+    return f"{len(recipients)} mottagare: {shown}" + (f" och {more} till" if more > 0 else "")
+
+
+def standing_notice(user: str, project: str, tool: str, recipients: list[str], subject: str) -> tuple[str, str]:
+    """(subject, text) of the owner notice for one standing send. The
+    recipient count, the first five and a cut subject: never the body."""
+    text = (
+        f"{user} skickade mejl via {tool} i projektet {project} utan kod (ständigt tillstånd).\n"
+        f"Till: {recipient_summary(recipients)}\nÄmne: {code_span(subject, 80)}"
+    )
+    return "Memaix: ständigt mejlutskick", text
 
 
 # ------------------------------------------------------------------

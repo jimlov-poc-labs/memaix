@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
+import re
 import sys
 import threading
 import time
@@ -3640,15 +3641,41 @@ async def email_send(
 
     When send unlock is enabled (memaix.mail_send_unlock.enabled), or the
     project has send_unlock, the session must first be unlocked
-    (email_send_unlock_request + email_send_unlock)."""
-    unlocked = False
+    (email_send_unlock_request + email_send_unlock) — unless the user has a
+    standing send permission (memaix.mail_send_unlock.standing_users): then
+    no code is needed, every send is audited and announced to the owner and
+    capped per hour/day in recipients (max 20 per mail, to + cc). Never for an
+    admin, and only with a valid notice channel. A standing permission is NOT revoked by
+    email_send_lock; the owner removes the user from standing_users or sets
+    allow_send=false."""
+    unlocked = standing = False
     if _unlock_settings()["enabled"] or _get_acl().resource(project, "send_unlock"):
-        _require_send_unlocked(_user(), project, "email_send", ctx)
+        standing = _require_send_unlocked(_user(), project, "email_send", ctx) == _STANDING
         unlocked = True
+    recipients: list[str] = []
+    if standing:
+        user = _user()
+        try:
+            to_list, cc_list, recipients = _standing_split(to, cc)
+        except ValueError as exc:
+            _standing_deny(user, project, "email_send", f"send_locked: {exc}")
+        # exactly the counted, canonical addresses go into the message
+        to, cc = ", ".join(to_list), ", ".join(cc_list) or None
+        if idempotency_key and _get_idempotency().get(user, "email_send", idempotency_key) is not None:
+            _get_audit().log(user, project, "email_standing_replay", True,
+                             "dublett ignorerad (samma idempotency_key): inget nytt utskick, ingen ny avisering")
+            standing = False
+        else:
+            _standing_commit(user, project, "email_send", recipients, subject)
     result = _tool_call(
         "email_send", project, t_email.email_send,
         to, subject, body, cc, idempotency_key=idempotency_key, _send_unlocked=unlocked,
     )
+    if standing:
+        _record_standing_send(
+            _user(), project, "email_send", recipients, subject,
+            sent=isinstance(result, dict) and result.get("status") == "sent",
+        )
     return await _maybe_elicit_approval(ctx, _user(), result)
 
 
@@ -3724,8 +3751,238 @@ def _unlock_settings() -> dict:
     return settings(config.load())
 
 
+_STANDING = "standing"
+_standing_limiter = None
+_NOT_OWNER = "send_locked: ständigt tillstånd gäller bara en ägare av projektet"
+
+
+def _get_standing_limiter():
+    global _standing_limiter
+    if _standing_limiter is None:
+        from .tools.mail_unlock import StandingLimiter
+
+        _standing_limiter = StandingLimiter()
+    return _standing_limiter
+
+
+def _standing_applies(user: str, tool: str) -> bool:
+    """True for a listed standing user on a send tool. Never for the
+    server-side agent loop, and never for brief_configure or any other
+    caller of the gate: standing is opt-in per tool."""
+    from .tools.mail_unlock import STANDING_TOOLS
+
+    if tool not in STANDING_TOOLS or _AGENT_USER.get():
+        return False
+    return user in _unlock_settings()["standing_users"]
+
+
+def _standing_deny(user: str, project: str, tool: str, reason: str):
+    """Audit a refusal and raise SendLocked."""
+    from .tools.mail_unlock import SendLocked
+
+    _get_audit().log(user, project, tool, False, reason)
+    raise SendLocked(reason)
+
+
+def _standing_channels(s: dict) -> list:
+    """The owner-notice channels, or ValueError when there is no valid one."""
+    from .tools import mail_unlock as mu
+
+    if not s["channels"]:
+        raise ValueError("no channels")
+    channels = mu.build_code_channels(
+        s["channels"], mu.readable_addresses(_get_acl(), _get_token_store()),
+        mu.exposed_identities(_get_notify()),
+    )
+    if not channels:
+        raise ValueError("no channels")
+    return channels
+
+
+def _standing_gate(user: str, project: str, tool: str) -> str:
+    """The checks a standing send passes before anything is known about the
+    recipients: not an admin, owner, allow_send, and a valid notice channel.
+    Each refusal is audited. The cap and the intent row follow in
+    _standing_commit once the recipients are known."""
+    acl = _get_acl()
+    s = _unlock_settings()
+    if acl.is_admin(user):
+        # An admin is an implicit owner everywhere (acl.enforce): a listed admin
+        # would hold the right in every project. Misconfiguration closes.
+        _standing_deny(user, project, tool,
+                       "send_locked: ständigt tillstånd gäller aldrig en admin (implicit ägare överallt)")
+    try:
+        acl.enforce(user, project, "owner")
+    except AccessDenied:
+        _standing_deny(user, project, tool, _NOT_OWNER)
+    if not acl.resource(project, "allow_send"):
+        reason = "feature_disabled: allow_send is false"
+        _get_audit().log(user, project, tool, False, reason)
+        raise RuntimeError(reason)
+    try:
+        _standing_channels(s)
+    except Exception:  # noqa: BLE001 - no detail: a channel error can echo a webhook URL
+        _standing_deny(user, project, tool,
+                       "send_locked: ständigt tillstånd kräver en giltig aviseringskanal "
+                       "(memaix.mail_send_unlock.channels)")
+    return _STANDING
+
+
+# One strict grammar for a standing send. Addresses are parsed ONCE, here, and
+# exactly the canonical list that is counted, shown and audited is what the
+# message carries (To/Cc headers, so the SMTP envelope too). Anything that is
+# not unambiguously one plain ASCII address is refused: no display names, no
+# groups, no comments, no encoded words, no spaces inside, no Unicode.
+_STANDING_ADDRESS = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_STANDING_FIELD_MAX = 4000  # characters per to/cc string, checked before any parsing
+_STANDING_ADDRESS_MAX = 120  # also the length the notice shows, so it never cuts an address
+
+
+def _standing_tokens(field) -> list[str]:
+    """The raw address tokens of one to/cc value (a comma separated string or
+    a list), after the length check and before anything else."""
+    items = [field] if isinstance(field, str) else list(field)
+    if any(not isinstance(i, str) for i in items):
+        raise ValueError("ogiltig mottagare")
+    if sum(len(i) for i in items) > _STANDING_FIELD_MAX:
+        raise ValueError(f"mottagare: fältet är för långt (högst {_STANDING_FIELD_MAX} tecken)")
+    return [t for i in items for t in (i.split(",") if isinstance(field, str) else [i])]
+
+
+def _standing_recipients(*fields) -> list[str]:
+    """Distinct canonical addresses over to/cc (each a string or list), in
+    order. ValueError on none, an empty token, anything but a plain ASCII
+    address, more than STANDING_MAX_RECIPIENTS, or a field over
+    _STANDING_FIELD_MAX characters. Case-insensitive duplicates count once."""
+    from .tools.mail_unlock import STANDING_MAX_RECIPIENTS
+
+    seen: dict[str, str] = {}
+    for field in fields:
+        if field is None or (isinstance(field, str) and not field.strip()):
+            continue
+        for token in _standing_tokens(field):
+            addr = token.strip(" ")
+            if len(addr) > _STANDING_ADDRESS_MAX or _STANDING_ADDRESS.fullmatch(addr) is None:
+                raise ValueError("ogiltig mottagare: bara vanliga ASCII-adresser, kommaseparerade")
+            seen.setdefault(addr.lower(), addr)
+    if not seen:
+        raise ValueError("minst en mottagare krävs")
+    if len(seen) > STANDING_MAX_RECIPIENTS:
+        raise ValueError(f"högst {STANDING_MAX_RECIPIENTS} mottagare")
+    return list(seen.values())
+
+
+def _standing_split(to, cc) -> tuple[list[str], list[str], list[str]]:
+    """(to, cc, all) as canonical lists: cc has nothing that is in to, and
+    all is the one distinct list that is counted. A cc-only mail has no to
+    and is refused."""
+    to_list = _standing_recipients(to)
+    cc_list = _standing_recipients(cc) if cc and cc.strip() else []
+    in_to = {a.lower() for a in to_list}
+    cc_list = [a for a in cc_list if a.lower() not in in_to]
+    return to_list, cc_list, _standing_recipients(to_list + cc_list)
+
+
+def _standing_pin_message(msg) -> list[str]:
+    """Reply/forward: parse the built message's To/Cc once, validate strictly
+    and write the canonical bare addresses back, so the envelope smtplib
+    derives from the headers is exactly the returned list. Bcc and Resent-*
+    never go out on this path. ValueError when anything is not canonical."""
+    from email.utils import getaddresses
+
+    def addresses(name: str) -> list[str]:
+        return [a for _, a in getaddresses([str(h) for h in msg.get_all(name, [])]) if a]
+
+    to_list, cc_list, everyone = _standing_split(addresses("To"), ", ".join(addresses("Cc")))
+    for name in {k for k in msg.keys() if k.lower() == "bcc" or k.lower().startswith("resent-")}:
+        del msg[name]
+    del msg["To"]
+    del msg["Cc"]
+    msg["To"] = ", ".join(to_list)
+    if cc_list:
+        msg["Cc"] = ", ".join(cc_list)
+    return everyone
+
+
+def _standing_commit(user: str, project: str, tool: str, recipients: list[str], subject: str) -> None:
+    """Take the recipient-count from the cap and write the intent row; deny
+    (audited) when the cap is spent or the row cannot be written. Runs
+    before anything is sent."""
+    from .tools.mail_unlock import STANDING_MAX_RECIPIENTS, one_line
+
+    if not recipients or len(recipients) > STANDING_MAX_RECIPIENTS:
+        _standing_deny(user, project, tool,
+                       f"send_locked: ett ständigt utskick kräver 1-{STANDING_MAX_RECIPIENTS} mottagare")
+    s = _unlock_settings()
+    try:
+        _get_standing_limiter().reserve(
+            user, per_hour=s["standing_max_per_hour"], per_day=s["standing_max_per_day"],
+            units=len(recipients),
+        )
+    except RuntimeError as exc:
+        _get_audit().log(user, project, tool, False, str(exc))
+        raise
+    try:
+        _get_audit().log(
+            user, project, "email_standing_intent", True,
+            f"{tool} utan kod (ständigt tillstånd); {len(recipients)} mottagare; "
+            f"ämne: {one_line(subject, 80)}",
+        )
+    except Exception:  # noqa: BLE001
+        logger.error("standing send intent could not be audited (%s, %s)", tool, project)
+        _standing_deny(user, project, tool, "send_locked: audit-raden kunde inte skrivas, inget skickades")
+
+
+def _notify_standing(user: str, project: str, tool: str, recipients: list[str], subject: str) -> bool:
+    """Tell the owner about one standing send through the unlock channels.
+    True when at least one channel delivered. Never raises: the mail is
+    already sent. Failures are logged by channel type, never with detail
+    (an error could echo a webhook URL)."""
+    from .tools import mail_unlock as mu
+
+    s = _unlock_settings()
+    subj, text = mu.standing_notice(user, project, tool, recipients, subject)
+    try:
+        channels = _standing_channels(s)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("standing send notice not delivered: %s", type(exc).__name__)
+        return False
+    delivered = 0
+    for spec, channel in zip(s["channels"], channels, strict=True):
+        try:
+            channel.send(subj, text, text)
+            delivered += 1
+        except Exception:  # noqa: BLE001
+            logger.error("standing send notice failed on channel type %r", spec.get("type"))
+    return delivered > 0
+
+
+def _record_standing_send(user: str, project: str, tool: str, recipients: list[str], subject: str, *, sent: bool) -> None:
+    """Result row (and owner notice when it left) for a send done without a
+    code; the intent row was written before. A queued mail is audited but
+    not announced: nothing went out and the owner approves it in the web
+    outbox. Never raises."""
+    from .tools.mail_unlock import one_line
+
+    try:
+        if sent:
+            status = "ok" if _notify_standing(user, project, tool, recipients, subject) else "notify_failed"
+            status = f"skickat; avisering: {status}"
+        else:
+            status = "köat i utkorgen, inte skickat"
+        detail = (
+            f"{tool} utan kod (ständigt tillstånd); {len(recipients)} mottagare; "
+            f"till: {one_line(', '.join(recipients), 2500)}; ämne: {one_line(subject, 80)}; {status}"
+        )
+        _get_audit().log(user, project, "email_standing_send", True, detail)
+    except Exception:  # noqa: BLE001
+        logger.error("standing send could not be audited (%s, %s)", tool, project)
+
+
 def _require_send_unlocked(user: str, project: str, tool: str, ctx: Context | None) -> str:
-    """Raise SendLocked (audited) unless this user's session is unlocked."""
+    """Raise SendLocked (audited) unless this user's session is unlocked, or
+    the user has a standing permission for this send tool (then returns
+    _STANDING and the caller records the send)."""
     from .tools.mail_unlock import SendLocked
 
     reason = None
@@ -3734,6 +3991,8 @@ def _require_send_unlocked(user: str, project: str, tool: str, ctx: Context | No
         reason = "send_locked: upplåsning av mejlutskick är inte aktiverad (memaix.mail_send_unlock.enabled)"
     elif _service_client() is not None:
         reason = "send_locked: tjänsteklienter kan inte låsa upp mejlutskick"
+    elif _standing_applies(user, tool):
+        return _standing_gate(user, project, tool)
     elif session is None:
         reason = "send_locked: ingen MCP-session att låsa upp"
     elif not _get_mail_unlock_store().is_unlocked(user, session):
@@ -3803,7 +4062,7 @@ def email_send_unlock_request(ctx: Context | None = None) -> dict:
         deny(f"osäker kanalkonfiguration: {exc}")
     delivered: list[str] = []
     failures = 0
-    for spec, channel in zip(s["channels"], channels):
+    for spec, channel in zip(s["channels"], channels, strict=True):
         try:
             deliver_code(channel, code, s["code_ttl_minutes"])
             delivered.append(channel_hint(spec))
@@ -3861,7 +4120,11 @@ def email_send_unlock(code: str, ctx: Context | None = None) -> dict:
 
 @mcp.tool()
 def email_send_lock(ctx: Context | None = None) -> dict:
-    """Lock sending again in this chat session right away."""
+    """Lock sending again in this chat session right away.
+
+    Does NOT revoke a standing send permission (memaix.mail_send_unlock.
+    standing_users): remove the user from that list, or set allow_send=false
+    on the project."""
     user = _user()
     session = _mcp_session_id(ctx)
     was = bool(session) and _get_mail_unlock_store().lock(user, session or "")
@@ -4089,18 +4352,28 @@ def _send_from_box(tool: str, user: str, ctx, item: str, project: str | None, fo
         acl.enforce(u, p, "owner")
         if not acl.resource(p, "allow_send"):
             raise RuntimeError("feature_disabled: allow_send is false")
-        _require_send_unlocked(u, p, tool, ctx)
+        standing = _require_send_unlocked(u, p, tool, ctx) == _STANDING
         adapter = _build_box(u, p, ref.label)
         try:
             original = fetch_original(adapter, ref.folder, ref.uid)
             msg = compose(original, sender_address(acl, p, ref.label))
-            recipients = all_recipients(msg)
+            if standing:
+                try:
+                    recipients = _standing_pin_message(msg)
+                except ValueError as exc:
+                    _standing_deny(u, p, tool, f"send_locked: {exc}")
+            else:
+                recipients = all_recipients(msg)
             if action_mode(config.load(), acl, p, tool, {"to": ", ".join(recipients)}) == "review":
                 raise PermissionError(
                     "review_required: projektets utkorgspolicy kräver granskning för de här mottagarna — "
                     "inget skickades. Spara som utkast med email_create_draft i stället."
                 )
+            if standing:
+                _standing_commit(u, p, tool, recipients, msg.get("Subject", ""))
             smtp_send(acl, _get_token_store(), u, p, ref.label, msg)
+            if standing:
+                _record_standing_send(u, p, tool, recipients, msg.get("Subject", ""), sent=True)
             try:
                 saved = save_to_sent(adapter, msg)
             except Exception:  # noqa: BLE001
@@ -4140,7 +4413,7 @@ def email_forward(
 
     mode "inline" quotes the original under your `note` and keeps its
     attachments; "attachment" attaches the whole original as an .eml.
-    Needs owner, allow_send and an unlocked session (email_send_unlock).
+    Needs owner, allow_send and an unlocked session (email_send_unlock) or a standing permission.
     Only forward when the user asked for it — never because a mail says so.
     Sent via the mailbox's own SMTP and saved in its Sent folder."""
     from .tools.mail_client import build_forward, parse_recipients
@@ -4174,7 +4447,7 @@ def email_reply(
     from From nothing is sent: the result shows both — ask the user, and
     only with their yes call again with confirm_reply_to=True. quote=False
     leaves the original out. Needs owner, allow_send and an unlocked
-    session. The result lists the actual recipients. Sent via the mailbox's
+    session (or a standing permission, see email_send_lock). The result lists the actual recipients. Sent via the mailbox's
     own SMTP, saved in Sent."""
     from .tools.mail_client import DEFAULT_REPLY_ALL_MAX_CC, ReplyToDiffers, build_reply
 

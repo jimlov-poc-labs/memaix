@@ -200,6 +200,92 @@ skicka från ett projekt där du är collaborator), `allow_send` **och** en uppl
   Projektets valfria `allowlist` (acl.yaml) spärrar inte, utan tvingar bara utskick till andra mottagare
   till granskning i utkorgen.
 
+## Ständigt utskickstillstånd (utan kod)
+
+Beslut 2026-12-12: ChatGPT ska kunna skicka mejl via Memaix utan att ägaren skriver en ny kod varje session.
+Kod: `tools/mail_unlock.py` (`settings`, `StandingLimiter`, `standing_notice`) och `server.py`
+(`_standing_applies`, `_standing_gate`, `_record_standing_send`). Tester: `gateway/tests/test_standing_send.py`.
+
+```yaml
+mail_send_unlock:
+  enabled: true                 # krävs: är den false gäller inget ständigt tillstånd
+  standing_users: [chatgpt]     # användarnamn (exakt stavning) i acl.yaml
+  standing_max_per_hour: 20     # default 20
+  standing_max_per_day: 100     # default 100
+  channels: [...]               # samma kanaler som koden; används också för aviseringen
+```
+
+**Vad en listad användare slipper:** koden, `Mcp-Session-Id` och upplåsningen, för `email_send`,
+`email_reply` och `email_forward`. **Allt annat gäller oförändrat:** ägarroll i projektet (kontrolleras i
+sig av spärren), `allow_send: true`, utkorg/allowlist (okända mottagare köas eller nekas som förut),
+tjänsteklienter nekas (även om de står i listan), den serverside agentloopen nekas, och `brief_configure`
+kräver fortfarande kod.
+
+**Gränser per mejl (varv 1-rättning):** högst 20 mottagare per mejl (to + cc, distinkta adresser; `parse_recipients`).
+Fler, en tom eller trasig adress, eller en trasig cc nekas med `send_locked: ...mottagare...` (audit-rad med nekandet,
+inget skickas). **Admin nekas alltid:** står en admin i `standing_users` gäller ingen ständig rätt för den
+(en admin är implicit ägare överallt); nekandet skrivs i audit med orsak. **Giltig aviseringskanal krävs:**
+saknas `channels`, är de ogiltiga/osäkra eller ger inga kanaler nekas ständig rätt (audit-rad); annars hade ingen blivit
+underrättad.
+
+**Adresser tolkas en gång, strikt (varv 2).** På ständig väg tolkas to/cc på ETT ställe och exakt de kanoniska
+adresserna som räknas, visas och skrivs i audit är de som går i meddelandet (To/Cc-huvudena, och därmed kuvertet).
+En adress måste vara en vanlig ASCII-adress (`^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$`, högst 120 tecken),
+kommaseparerad; allt annat nekas: visningsnamn (`Anna <a@b.se>`), grupper, kommentarer, kodade ord, semikolon,
+blanksteg eller bidi/nollbredd/kontrolltecken inuti adressen, tomma element, icke-ASCII-adresser (`användare@...`) och
+fält över 4000 tecken (kollas före tolkning). **Ett cc-ensamt mejl nekas** (to krävs); en adress som står i både to och
+cc skickas bara i to. Dubbletter som bara skiljer i versaler räknas en gång. Reply och forward: svarets To/Cc läses en
+gång, valideras på samma sätt och skrivs tillbaka som bara adresser (visningsnamn faller bort); Bcc och Resent-* skickas
+aldrig på den vägen. Ämne och aviseringstext rensas på format- och kontrolltecken (Unicode Cf/Cc, t.ex. bidi).
+
+**En listad admin kan inte skicka via MCP** (varv 2, medvetet stängt håll): den ständiga rätten nekas, och eftersom
+ständigt-kontrollen går före sessionsgrenen hjälper inte heller en kod eller en upplåst session. Vill en admin skicka
+mejl via MCP: använd en egen icke-admin-användare med ägarroll på sändprojektet i `standing_users`, eller ta bort
+admin från listan (då gäller vanlig kod-upplåsning). Testat: `test_listed_admin_is_denied_even_with_an_unlocked_session`.
+
+**Fail closed.** Saknad nyckel, tom lista, något annat än en lista (en sträng, `null`, en mappning), ett
+icke-strängelement, ett tomt namn, två namn som bara skiljer i versaler, eller ett tak som inte är ett
+positivt heltal (`true`, `0`, `"20"`) ger **inget** ständigt tillstånd för någon: hela listan ogiltigförklaras,
+inget delvis. Namn jämförs exakt.
+
+**Skyddsnät (begränsar inte förmågan):**
+
+- *Audit:* två rader per mejl. Först en AVSIKTSRAD (`email_standing_intent`) som skrivs före utskicket; går den inte
+  att skriva nekas utskicket. Sedan resultatraden (`email_standing_send`): användare, projekt, tid, antal
+  mottagare och adresser, ämne (avkortat till 80 tecken), "utan kod" och aviseringsstatus. Aldrig brödtext.
+  Ett idempotent återförsök (samma `idempotency_key`) ger bara en rad `email_standing_replay` ("dublett ignorerad"),
+  ingen ny avisering och ingen ny plats i taket. Ett köat mejl får en rad
+  men ingen avisering (inget lämnade huset; ägaren godkänner i webbens utkorg).
+- *Avisering:* varje skickat mejl meddelas ägaren genom `mail_send_unlock.channels` (Discord/webhook/SMTP,
+  samma kanalkontroll som koden): "N mottagare" och de första 5 (plus "och M till"), ämne, aldrig innehåll.
+  Ämne och adresser läggs i kodspan (backticks i dem ersätts) så Discord inte renderar länkar eller spoilers,
+  och mentions är avstängda. Saknas giltig kanal nekas rätten (se ovan). Ett tillfälligt leveransfel EFTER att
+  mejlet gått iväg ändrar inte utskicket: audit-raden markeras `notify_failed` och ett fel loggas.
+- *Tak:* per användare, räknat i MOTTAGARE (ett mejl till 5 = 5 enheter): högst `standing_max_per_hour` (20) och
+  `standing_max_per_day` (100) mottagare. Över taket nekas anropet med `rate_limited: ...`. Reply och forward
+  räknas på samma sätt (mottagarna efter att svaret byggts, före SMTP). Taket räknas i minnet: en omstart
+  nollställer det (se kvarstående risker). Ett försök räknas även om utskicket sedan köas eller misslyckas.
+
+**Kvarstående risker (kända, godtagna).** (F7) Internt signalerar `_require_send_unlocked` ständig rätt med
+strängen `"standing"`, medan en vanlig upplåsning returnerar det klientstyrda `Mcp-Session-Id`; en session med
+id `standing` kan ge en falsk standing-rad men öppnar inget. Byts till enum/tuple vid nästa större ändring.
+(F8) Taket ligger i minnet och håller bara för en gateway-process (`uvicorn.run` utan workers); en omstart eller
+krasch nollar det. Vid fler workers måste taket räknas från audit-tabellen.
+
+**Återkallning.** `email_send_lock` stänger ALDRIG ett ständigt tillstånd. Vägarna är: ta bort användaren ur
+`standing_users`, eller sätt `allow_send: false` på projektet. Konfigurationen läses från disk vid varje anrop
+(`config.load()` cachar inte), så en ändring av `memaix.yaml` gäller direkt om filen är monterad i containern;
+ingen omstart krävs för själva konfigändringen. Kodändringen kräver däremot deploy (se startkortet).
+
+**Hotmodell, kort.** En kapad eller promptinjicerad ChatGPT-session kan skicka mejl från ägarens projekt utan
+att någon skriver en kod. Det är ett medvetet val: förmågan prioriteras och skyddsnätet är aviseringen
+(ägaren ser varje mejl i realtid), taket (begränsar skadan per timme och dygn), allowlisten (okända
+mottagare köas) och audit-raden. Rekommendation: lista en egen icke-admin-användare (t.ex. `chatgpt`) med
+owner bara på sändprojektet, inte ägarens eget adminkonto. Koden tvingar detta: en admin i listan nekas
+(se ovan). Utan mottagargränsen kunde 500 adresser i ett mejl räknas som ett; nu gäller 20 per mejl och taket
+räknas i mottagare, så spam från ägarens domän begränsas till högst 20 mottagare per timme och 100 per dygn
+per användare. Öppna punkter: Purelymails egna gränser är inte verifierade; taket i minnet (F8).
+
 ## Reply-To och svara-alla
 
 - Om `Reply-To` pekar på en annan adress än `From` skickas inget. Svaret har `status: not_sent`, en
