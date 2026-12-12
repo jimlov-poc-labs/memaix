@@ -37,6 +37,7 @@ import secrets
 import ssl
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -131,7 +132,7 @@ def settings(cfg: dict | None) -> dict:
         "max_attempts": int(raw.get("max_attempts", DEFAULT_MAX_ATTEMPTS)),
         "max_requests": int(raw.get("max_requests", DEFAULT_MAX_REQUESTS)),
         "request_window_minutes": float(raw.get("request_window_minutes", DEFAULT_REQUEST_WINDOW_MINUTES)),
-        "channels": list(raw.get("channels") or []),
+        "channels": raw["channels"] if isinstance(raw.get("channels"), list) else [],
     }
 
 
@@ -258,6 +259,8 @@ def one_line(text: str, limit: int) -> str:
     """Collapse whitespace and cut to `limit` characters (for audit and
     notices: a subject is model-controlled text)."""
     flat = " ".join(str(text or "").split())
+    # no format (Cf: bidi, zero width) or control characters in what the owner reads
+    flat = "".join(c for c in flat if unicodedata.category(c) not in ("Cf", "Cc"))
     return flat[:max(limit - 1, 0)] + "…" if len(flat) > limit else flat
 
 

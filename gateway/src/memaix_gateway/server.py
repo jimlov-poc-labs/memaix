@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
+import re
 import sys
 import threading
 import time
@@ -3655,9 +3656,11 @@ async def email_send(
     if standing:
         user = _user()
         try:
-            recipients = _standing_recipients(to, cc)
+            to_list, cc_list, recipients = _standing_split(to, cc)
         except ValueError as exc:
             _standing_deny(user, project, "email_send", f"send_locked: {exc}")
+        # exactly the counted, canonical addresses go into the message
+        to, cc = ", ".join(to_list), ", ".join(cc_list) or None
         if idempotency_key and _get_idempotency().get(user, "email_send", idempotency_key) is not None:
             _get_audit().log(user, project, "email_standing_replay", True,
                              "dublett ignorerad (samma idempotency_key): inget nytt utskick, ingen ny avisering")
@@ -3825,23 +3828,80 @@ def _standing_gate(user: str, project: str, tool: str) -> str:
     return _STANDING
 
 
+# One strict grammar for a standing send. Addresses are parsed ONCE, here, and
+# exactly the canonical list that is counted, shown and audited is what the
+# message carries (To/Cc headers, so the SMTP envelope too). Anything that is
+# not unambiguously one plain ASCII address is refused: no display names, no
+# groups, no comments, no encoded words, no spaces inside, no Unicode.
+_STANDING_ADDRESS = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_STANDING_FIELD_MAX = 4000  # characters per to/cc string, checked before any parsing
+_STANDING_ADDRESS_MAX = 120  # also the length the notice shows, so it never cuts an address
+
+
+def _standing_tokens(field) -> list[str]:
+    """The raw address tokens of one to/cc value (a comma separated string or
+    a list), after the length check and before anything else."""
+    items = [field] if isinstance(field, str) else list(field)
+    if any(not isinstance(i, str) for i in items):
+        raise ValueError("ogiltig mottagare")
+    if sum(len(i) for i in items) > _STANDING_FIELD_MAX:
+        raise ValueError(f"mottagare: fältet är för långt (högst {_STANDING_FIELD_MAX} tecken)")
+    return [t for i in items for t in (i.split(",") if isinstance(field, str) else [i])]
+
+
 def _standing_recipients(*fields) -> list[str]:
-    """Distinct addresses over to/cc (each a string or list). ValueError on
-    none, a broken address or more than STANDING_MAX_RECIPIENTS."""
-    from .tools.mail_client import parse_recipients
+    """Distinct canonical addresses over to/cc (each a string or list), in
+    order. ValueError on none, an empty token, anything but a plain ASCII
+    address, more than STANDING_MAX_RECIPIENTS, or a field over
+    _STANDING_FIELD_MAX characters. Case-insensitive duplicates count once."""
     from .tools.mail_unlock import STANDING_MAX_RECIPIENTS
 
     seen: dict[str, str] = {}
     for field in fields:
         if field is None or (isinstance(field, str) and not field.strip()):
             continue
-        for addr in parse_recipients(field):
+        for token in _standing_tokens(field):
+            addr = token.strip(" ")
+            if len(addr) > _STANDING_ADDRESS_MAX or _STANDING_ADDRESS.fullmatch(addr) is None:
+                raise ValueError("ogiltig mottagare: bara vanliga ASCII-adresser, kommaseparerade")
             seen.setdefault(addr.lower(), addr)
     if not seen:
         raise ValueError("minst en mottagare krävs")
     if len(seen) > STANDING_MAX_RECIPIENTS:
         raise ValueError(f"högst {STANDING_MAX_RECIPIENTS} mottagare")
     return list(seen.values())
+
+
+def _standing_split(to, cc) -> tuple[list[str], list[str], list[str]]:
+    """(to, cc, all) as canonical lists: cc has nothing that is in to, and
+    all is the one distinct list that is counted. A cc-only mail has no to
+    and is refused."""
+    to_list = _standing_recipients(to)
+    cc_list = _standing_recipients(cc) if cc and cc.strip() else []
+    in_to = {a.lower() for a in to_list}
+    cc_list = [a for a in cc_list if a.lower() not in in_to]
+    return to_list, cc_list, _standing_recipients(to_list + cc_list)
+
+
+def _standing_pin_message(msg) -> list[str]:
+    """Reply/forward: parse the built message's To/Cc once, validate strictly
+    and write the canonical bare addresses back, so the envelope smtplib
+    derives from the headers is exactly the returned list. Bcc and Resent-*
+    never go out on this path. ValueError when anything is not canonical."""
+    from email.utils import getaddresses
+
+    def addresses(name: str) -> list[str]:
+        return [a for _, a in getaddresses([str(h) for h in msg.get_all(name, [])]) if a]
+
+    to_list, cc_list, everyone = _standing_split(addresses("To"), ", ".join(addresses("Cc")))
+    for name in {k for k in msg.keys() if k.lower() == "bcc" or k.lower().startswith("resent-")}:
+        del msg[name]
+    del msg["To"]
+    del msg["Cc"]
+    msg["To"] = ", ".join(to_list)
+    if cc_list:
+        msg["Cc"] = ", ".join(cc_list)
+    return everyone
 
 
 def _standing_commit(user: str, project: str, tool: str, recipients: list[str], subject: str) -> None:
@@ -3888,7 +3948,7 @@ def _notify_standing(user: str, project: str, tool: str, recipients: list[str], 
         logger.error("standing send notice not delivered: %s", type(exc).__name__)
         return False
     delivered = 0
-    for spec, channel in zip(s["channels"], channels):
+    for spec, channel in zip(s["channels"], channels, strict=True):
         try:
             channel.send(subj, text, text)
             delivered += 1
@@ -3912,7 +3972,7 @@ def _record_standing_send(user: str, project: str, tool: str, recipients: list[s
             status = "köat i utkorgen, inte skickat"
         detail = (
             f"{tool} utan kod (ständigt tillstånd); {len(recipients)} mottagare; "
-            f"till: {one_line(', '.join(recipients), 300)}; ämne: {one_line(subject, 80)}; {status}"
+            f"till: {one_line(', '.join(recipients), 2500)}; ämne: {one_line(subject, 80)}; {status}"
         )
         _get_audit().log(user, project, "email_standing_send", True, detail)
     except Exception:  # noqa: BLE001
@@ -4002,7 +4062,7 @@ def email_send_unlock_request(ctx: Context | None = None) -> dict:
         deny(f"osäker kanalkonfiguration: {exc}")
     delivered: list[str] = []
     failures = 0
-    for spec, channel in zip(s["channels"], channels):
+    for spec, channel in zip(s["channels"], channels, strict=True):
         try:
             deliver_code(channel, code, s["code_ttl_minutes"])
             delivered.append(channel_hint(spec))
@@ -4297,17 +4357,19 @@ def _send_from_box(tool: str, user: str, ctx, item: str, project: str | None, fo
         try:
             original = fetch_original(adapter, ref.folder, ref.uid)
             msg = compose(original, sender_address(acl, p, ref.label))
-            recipients = all_recipients(msg)
+            if standing:
+                try:
+                    recipients = _standing_pin_message(msg)
+                except ValueError as exc:
+                    _standing_deny(u, p, tool, f"send_locked: {exc}")
+            else:
+                recipients = all_recipients(msg)
             if action_mode(config.load(), acl, p, tool, {"to": ", ".join(recipients)}) == "review":
                 raise PermissionError(
                     "review_required: projektets utkorgspolicy kräver granskning för de här mottagarna — "
                     "inget skickades. Spara som utkast med email_create_draft i stället."
                 )
             if standing:
-                try:
-                    recipients = _standing_recipients(recipients)
-                except ValueError as exc:
-                    _standing_deny(u, p, tool, f"send_locked: {exc}")
                 _standing_commit(u, p, tool, recipients, msg.get("Subject", ""))
             smtp_send(acl, _get_token_store(), u, p, ref.label, msg)
             if standing:

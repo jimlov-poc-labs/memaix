@@ -228,6 +228,21 @@ inget skickas). **Admin nekas alltid:** står en admin i `standing_users` gälle
 saknas `channels`, är de ogiltiga/osäkra eller ger inga kanaler nekas ständig rätt (audit-rad); annars hade ingen blivit
 underrättad.
 
+**Adresser tolkas en gång, strikt (varv 2).** På ständig väg tolkas to/cc på ETT ställe och exakt de kanoniska
+adresserna som räknas, visas och skrivs i audit är de som går i meddelandet (To/Cc-huvudena, och därmed kuvertet).
+En adress måste vara en vanlig ASCII-adress (`^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$`, högst 120 tecken),
+kommaseparerad; allt annat nekas: visningsnamn (`Anna <a@b.se>`), grupper, kommentarer, kodade ord, semikolon,
+blanksteg eller bidi/nollbredd/kontrolltecken inuti adressen, tomma element, icke-ASCII-adresser (`användare@...`) och
+fält över 4000 tecken (kollas före tolkning). **Ett cc-ensamt mejl nekas** (to krävs); en adress som står i både to och
+cc skickas bara i to. Dubbletter som bara skiljer i versaler räknas en gång. Reply och forward: svarets To/Cc läses en
+gång, valideras på samma sätt och skrivs tillbaka som bara adresser (visningsnamn faller bort); Bcc och Resent-* skickas
+aldrig på den vägen. Ämne och aviseringstext rensas på format- och kontrolltecken (Unicode Cf/Cc, t.ex. bidi).
+
+**En listad admin kan inte skicka via MCP** (varv 2, medvetet stängt håll): den ständiga rätten nekas, och eftersom
+ständigt-kontrollen går före sessionsgrenen hjälper inte heller en kod eller en upplåst session. Vill en admin skicka
+mejl via MCP: använd en egen icke-admin-användare med ägarroll på sändprojektet i `standing_users`, eller ta bort
+admin från listan (då gäller vanlig kod-upplåsning). Testat: `test_listed_admin_is_denied_even_with_an_unlocked_session`.
+
 **Fail closed.** Saknad nyckel, tom lista, något annat än en lista (en sträng, `null`, en mappning), ett
 icke-strängelement, ett tomt namn, två namn som bara skiljer i versaler, eller ett tak som inte är ett
 positivt heltal (`true`, `0`, `"20"`) ger **inget** ständigt tillstånd för någon: hela listan ogiltigförklaras,
