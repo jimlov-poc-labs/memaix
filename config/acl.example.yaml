@@ -39,6 +39,14 @@ users:
 #     tools: [email_search, email_read, email_attachments, email_attachment_get, email_export_pdf]
 #     projects: [acme]
 
+# Kollegarelä (docs/KOLLEGARELA.md): the project must exist, EMPTY (`{}`, never a bare `kollega:` which is None and
+# crashes the loader), and the one owner needs an explicit `owner` grant. The worker is a service client with only
+# the two pseudo-tools below and only this project, acting as a non-admin user with `collaborator`:
+#   users:   kollega-worker: {grants: {kollega: collaborator}}        # no password_hash, no oauth_subjects
+#   service_clients:
+#     <worker Hydra client uuid>: {acts_as: kollega-worker, tools: [kollega_worker_poll, kollega_worker_answer], projects: [kollega]}
+#   projects: kollega: {}
+
 projects:
   acme:
     vault: /srv/vaults/acme

@@ -761,6 +761,15 @@ def _file_store_health_loop():
     return sync_loop(_server._nc_sync_projects, _server._file_health_tick, interval_s=TICK_S)
 
 
+def _kollega_loop():
+    """Upkeep of the kollegarelä queue once a minute. Touches the database only if it exists; with kollega.enabled
+    off it also invalidates every open job (the kill switch for jobs queued before the switch)."""
+    from .kollega.loop import purge_loop
+    from .kollega.policy import load_config
+
+    return purge_loop(_server._kollega_path, load_config)
+
+
 # (config-sektion, flagga, loop-fabrik) — ordningen avgör lindningsordningen.
 _BACKGROUND_LOOPS = (
     ("brief", "enabled", _brief_loop),
@@ -772,6 +781,7 @@ _BACKGROUND_LOOPS = (
     ("file_events", "purge_enabled", _file_events_purge_loop),  # only if the database exists
     ("file_store", "sync_enabled", _file_store_sync_loop),  # only projects with the gate exactly true and the project active
     ("file_store", "health_enabled", _file_store_health_loop),  # likewise: probe and alarm
+    ("kollega", "purge_enabled", _kollega_loop),  # only if the database exists
 )
 
 
