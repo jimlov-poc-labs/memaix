@@ -43,3 +43,10 @@ Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingen
 ## Öppna punkter (mäts före skarp drift)
 ChatGPT:s verktygstimeout, Claude-processens start- och svarstid, Hydras `aud` för client_credentials. Stulen arbetartoken kan hämta köade frågor
 och lämna falska svar till ett claimat jobb: därför kort token-livslängd, återkallning av klienten och svar som alltid behandlas som opålitliga.
+
+## Kända risker
+- **L1, throttlade anrop skriver en auditrad var.** Varje throttlat anrop kan lämna en egen auditrad, så en flod fram till gränsen fyller auditloggen med rader (inget frågeinnehåll).
+- **L5, disabled avslöjas före identitetskontroll.** Omkopplaren kontrolleras före arbetarens behörighet, så en giltig token från vem som helst får 503 "disabled" när funktionen är av. Det avslöjar att funktionen finns, inget mer.
+- **L7, en köad fråga kan löpa ut.** En fråga som köas medan arbetaren är upptagen med ett annat jobb kan löpa ut efter 5 minuter innan den hinner hämtas. Ställ om frågan.
+- **L8, hastighetsbegränsaren ligger i minnet.** Den nollställs vid varje deploy eller omstart. De hårda taken (öppna jobb, dagstak) ligger i SQLite och överlever.
+- **`claude` ligger under nvm.** Launchd har inte nvm i PATH, så arbetarens launchd-plist MÅSTE sätta `PATH` så att `claude` hittas, annars startar arbetaren men varje körning faller.
