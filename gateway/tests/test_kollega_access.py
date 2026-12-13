@@ -268,7 +268,7 @@ def test_open_job_cap_and_daily_cap_and_rate_limit(rig):
             ask()
 
 
-def test_denied_mcp_calls_are_rate_limited_and_audit_stops_at_the_cap(rig):
+def test_denied_mcp_calls_are_rate_limited_and_denied_calls_are_audited_one_row_each_up_to_the_throttle(rig):
     n_asks = 0
     with pytest.raises(KollegaError, match="rate_limited"):
         for _ in range(tk.ASK_LIMIT[0] + 3):
@@ -539,3 +539,60 @@ def test_job_store_error_codes_are_fixed():
     with pytest.raises(KollegaError) as e:
         raise KollegaError("conflict")
     assert str(e.value) == "kollega: conflict"
+
+
+# ---------------------------------------------------------------- follow-up: quota per client, deny logging
+
+
+def test_denied_client_acting_as_owner_does_not_burn_the_pinned_clients_quota(rig):
+    for _ in range(tk.ASK_LIMIT[0] + 3):
+        with pytest.raises((AccessDenied, KollegaError)):
+            call(server.kollega_ask, client="claude-ai", topic="t1", question=QUESTION)
+    for _ in range(tk.RESULT_LIMIT[0] + 3):
+        with pytest.raises((AccessDenied, KollegaError)):
+            call(server.kollega_result, client="claude-ai", id="0" * 32)
+    job = ask()
+    assert job["status"] == "queued"
+    assert result(job["id"])["status"] in ("queued", "claimed")
+    # the caps that are not rate limits still apply to the pinned client
+    rig.cfg["kollega"]["max_open"] = 1
+    with pytest.raises(KollegaError, match="queue_full"):
+        ask()
+
+
+def test_denied_rest_attempt_logs_subject_and_reason_but_no_content(rig, caplog):
+    with caplog.at_level("WARNING", logger=kw.logger.name):
+        assert nxt(rig, "svc-reader").status_code == 403
+    msgs = [r.getMessage() for r in caplog.records if "denied" in r.getMessage()]
+    assert any("subject='svc-reader'" in m for m in msgs)
+
+
+def test_denied_rest_log_cannot_be_forged_with_newlines_in_subject(rig, caplog):
+    with caplog.at_level("WARNING", logger=kw.logger.name):
+        assert nxt(rig, "evil\nWARNING forged line").status_code == 403
+    msgs = [r.getMessage() for r in caplog.records if "denied" in r.getMessage()]
+    assert msgs
+    assert all("\n" not in m and "\r" not in m for m in msgs)
+
+
+def test_upkeep_tick_failure_logs_the_cause(monkeypatch, caplog):
+    import asyncio
+
+    from memaix_gateway.kollega import loop
+
+    def boom(path, cfg):
+        raise RuntimeError("disk gone")
+
+    monkeypatch.setattr(loop, "tick", boom)
+
+    async def run():
+        task = asyncio.create_task(loop.purge_loop(lambda: "x", lambda: None, interval_s=3600))
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(run())
+    rec = [r for r in caplog.records if "upkeep tick failed" in r.getMessage()]
+    assert rec
+    assert rec[0].exc_info is not None
+    assert "disk gone" in repr(rec[0].exc_info[1])

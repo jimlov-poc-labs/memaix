@@ -44,7 +44,7 @@ def _audit(user: str, ok: bool, msg: str) -> None:
     try:
         _server()._get_audit().log(user, policy.PROJECT, "kollega_worker", ok, msg)
     except Exception:  # noqa: BLE001
-        logger.warning("kollega worker audit write failed")
+        logger.exception("kollega worker audit write failed")
 
 
 def _authorise(acl: Acl, access, tool: str, cfg: policy.KollegaConfig) -> ServiceClient:
@@ -53,7 +53,7 @@ def _authorise(acl: Acl, access, tool: str, cfg: policy.KollegaConfig) -> Servic
         raise _Deny("forbidden", 403, f"subject {access.subject} is not a service client")
     if not policy.same(sc.client_id, cfg.worker_client_id):
         raise _Deny("forbidden", 403, "service client is not the configured kollega worker")
-    if tool not in sc.tools or not sc.tools <= WORKER_TOOLS:
+    if tool not in sc.tools or sc.tools - WORKER_TOOLS:
         raise _Deny("forbidden", 403, f"service client {sc.client_id} must hold only the kollega worker tools")
     if sc.projects != frozenset({policy.PROJECT}):
         raise _Deny("forbidden", 403, f"service client {sc.client_id} must be limited to project kollega")
@@ -81,7 +81,13 @@ async def _gate(request: Request, tool: str, rate_key: str) -> tuple[ServiceClie
     if not _server()._rate_limiter.check(f"{rate_key}:{access.subject}", RATE_LIMIT, RATE_WINDOW_S):
         raise _Deny("rate_limited", 429, log_audit=False)
     cfg = _check_enabled()
-    sc = _authorise(_server()._get_acl(), access, tool, cfg)
+    try:
+        sc = _authorise(_server()._get_acl(), access, tool, cfg)
+    except _Deny as deny:
+        if deny.status == 403:
+            # Subject and reason only, never request content.
+            logger.warning("kollega worker denied: subject=%r reason=%r", access.subject, deny.audit)
+        raise
     return sc, cfg
 
 
@@ -166,7 +172,7 @@ async def _read_body(request: Request, declared: int) -> dict:
         raise _Deny("bad_length", 400)
     try:
         body = json.loads(b"".join(chunks))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except ValueError as exc:  # UnicodeDecodeError is a ValueError
         raise _Deny("bad_json", 400) from exc
     if not isinstance(body, dict):
         raise _Deny("bad_json", 400)
@@ -201,7 +207,10 @@ async def api_kollega_answer(request: Request) -> Response:
                 if not await asyncio.to_thread(store.heartbeat, job_id, digest):
                     raise KollegaError("conflict")
                 return JSONResponse({"status": "working"}, headers={"Cache-Control": "no-store"})
-            err = None if status == "ok" else (answer if ERR_RE.fullmatch(answer) else "error")
+            if status == "ok":
+                err = None
+            else:
+                err = answer if ERR_RE.fullmatch(answer) else "error"
             outcome = await asyncio.to_thread(
                 lambda: store.complete(job_id, digest, ok=status == "ok", answer=answer if status == "ok" else None, err=err)
             )

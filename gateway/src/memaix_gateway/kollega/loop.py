@@ -31,5 +31,5 @@ async def purge_loop(path_fn: Callable[[], Path], cfg_fn: Callable[[], KollegaCo
         try:
             await asyncio.to_thread(lambda: tick(path_fn(), cfg_fn()))
         except Exception:  # noqa: BLE001
-            logging.getLogger(__name__).warning("kollega: upkeep tick failed")
+            logging.getLogger(__name__).exception("kollega: upkeep tick failed")  # no question text in scope
         await asyncio.sleep(interval_s)
