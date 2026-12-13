@@ -25,6 +25,8 @@ INTERNAL_TOOLS: frozenset[str] = frozenset(
         # Discoverability's own meta-surface (docs/FEATURE-DISCOVERABILITY.md §9) —
         # these describe/surface capabilities, they aren't a "job to be done" themselves.
         "capabilities", "next_suggestion",
+        # Kollegarelä: locked to one owner and one pinned client (kollega.policy), not a general capability.
+        "kollega_ask", "kollega_result",
     }
 )
 

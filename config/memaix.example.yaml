@@ -136,3 +136,14 @@ onboarding:
 # Write literally true/false: YAML reads no/off/n as false and yes/on as true,
 # and a duplicated key silently keeps the last one.
 # require_files: true
+
+# Kollegarelä (docs/KOLLEGARELA.md). OFF unless `enabled` is the real boolean true. Read on every call, so
+# `enabled: false` is the kill switch (no restart); it also invalidates every open job. An empty or missing
+# `allowed_client_ids` means the tools are off, never open.
+# kollega:
+#   enabled: false
+#   owner_user: jimmy                      # exactly one user (needs an explicit owner grant on project kollega)
+#   allowed_client_ids: ["<ChatGPT Hydra client id>"]   # exactly the connection that may ask
+#   worker_client_id: "<worker Hydra client uuid>"      # the one service client for /api/kollega/*
+#   max_open: 2                            # open jobs per owner
+#   daily_cap: 50                          # jobs per owner and UTC day

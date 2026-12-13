@@ -52,7 +52,7 @@ EXPECTED_END = [
     ("/booking/{token}/cancel", ["POST"], "booking_cancel"),
     ("/booking/{token}/cancel", ["OPTIONS"], "booking_options"),
 ]
-EXPECTED_ROUTE_COUNT = 89
+EXPECTED_ROUTE_COUNT = 91
 HYDRA = "http://hydra:4444"
 ISSUER = "https://i.example"
 
