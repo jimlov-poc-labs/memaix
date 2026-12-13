@@ -268,6 +268,21 @@ def test_open_job_cap_and_daily_cap_and_rate_limit(rig):
             ask()
 
 
+def test_denied_mcp_calls_are_rate_limited_and_audit_stops_at_the_cap(rig):
+    n_asks = 0
+    with pytest.raises(KollegaError, match="rate_limited"):
+        for _ in range(tk.ASK_LIMIT[0] + 3):
+            with pytest.raises(AccessDenied):
+                call(server.kollega_ask, client="not-the-pinned-client", topic="t1", question=QUESTION)
+            n_asks += 1
+    assert n_asks == tk.ASK_LIMIT[0]
+    assert audit_text(rig).count("kollega: denied") == tk.ASK_LIMIT[0]
+    with pytest.raises(KollegaError, match="rate_limited"):
+        for _ in range(tk.RESULT_LIMIT[0] + 3):
+            with pytest.raises(AccessDenied):
+                call(server.kollega_result, client="not-the-pinned-client", id="0" * 32)
+
+
 def test_worker_offline_queues_nothing(rig):
     rig.store.touch_worker(time.time() - 600)
     with pytest.raises(KollegaError, match="worker_offline"):
@@ -495,6 +510,17 @@ def test_body_rules(rig):
     assert answer(rig, got["id"], got["claim_token"], status="bogus").status_code == 400
     assert answer(rig, got["id"], "short", status="ok").status_code == 400
     assert answer(rig, got["id"], got["claim_token"], text="x" * kw.MAX_ANSWER_BYTES).status_code == 200
+
+
+def test_ok_answer_must_not_be_empty_and_job_stays_claimed(rig):
+    got = queue_and_claim(rig)
+    for text in ("", "   \n\t"):
+        assert answer(rig, got["id"], got["claim_token"], text=text).status_code == 400
+    assert rig.client.post(
+        f"/api/kollega/answer/{got['id']}", headers=auth(), json={"claim_token": got["claim_token"], "status": "ok"}
+    ).status_code == 400
+    assert result(got["id"])["status"] == "claimed"
+    assert answer(rig, got["id"], got["claim_token"], text="svar").status_code == 200
 
 
 def test_worker_routes_are_not_mcp_tools_and_audit_has_no_content(rig):

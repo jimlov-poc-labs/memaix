@@ -75,6 +75,7 @@ class KollegaStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self._path), timeout=10, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA secure_delete=ON")  # cleared question/answer text must not linger in freed pages
         return conn
 
     @contextmanager
@@ -217,7 +218,14 @@ class KollegaStore:
                 " WHERE id=? AND status='claimed' AND claim_hash=? AND lease_until>? AND claimed_at + ? > ?",
                 (now + LEASE_S, HARD_DEADLINE_S, now, job_id, token_hash, now, HARD_DEADLINE_S, now),
             )
-            return cur.rowcount == 1
+            if cur.rowcount != 1:
+                return False
+            # A busy worker is not in the poll loop, so its heartbeat is what keeps it "alive" for kollega_ask.
+            conn.execute(
+                "INSERT INTO kollega_worker (id, last_seen) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen",
+                (now,),
+            )
+            return True
 
     def complete(self, job_id: str, token_hash: str, *, ok: bool, answer: str | None, err: str | None, now: float | None = None) -> str:
         """claimed -> done|failed exactly once. Returns "ok", or "replay" when the very same answer is posted again

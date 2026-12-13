@@ -59,10 +59,11 @@ def ask(
     store_fn: Callable[[], KollegaStore], store_path_fn: Callable, cfg: policy.KollegaConfig, client_id: str, via_service: bool,
     check_rate: Callable[[str, int, int], bool],
 ) -> dict:
-    _guard(acl, user, project, client_id, via_service, cfg, store_path_fn)
-    _validate(topic, question, conversation_id, idempotency_key)
+    # Rate limit BEFORE authorisation (as on the REST routes): refused calls are throttled too.
     if not check_rate(f"kollega_ask:{user}", *ASK_LIMIT) or not check_rate(f"kollega_ask_h:{user}", *ASK_HOURLY):
         raise KollegaError("rate_limited")
+    _guard(acl, user, project, client_id, via_service, cfg, store_path_fn)
+    _validate(topic, question, conversation_id, idempotency_key)
     store = store_fn()
     if not store.worker_alive():
         raise KollegaError("worker_offline")
@@ -75,9 +76,9 @@ def result(
     store_fn: Callable[[], KollegaStore], store_path_fn: Callable, cfg: policy.KollegaConfig, client_id: str, via_service: bool,
     check_rate: Callable[[str, int, int], bool],
 ) -> dict:
-    _guard(acl, user, project, client_id, via_service, cfg, store_path_fn)
     if not check_rate(f"kollega_result:{user}", *RESULT_LIMIT):
         raise KollegaError("rate_limited")
+    _guard(acl, user, project, client_id, via_service, cfg, store_path_fn)
     if not isinstance(job_id, str) or not ID_RE.fullmatch(job_id):
         raise KollegaError("not_found")
     out = store_fn().get(job_id, user)

@@ -234,3 +234,35 @@ def test_loop_tick_disabled_invalidates_and_creates_nothing(tmp_path):
 
 def test_error_text_is_a_fixed_code():
     assert str(KollegaError("queue_full")) == "kollega: queue_full"
+
+
+def test_heartbeat_keeps_worker_alive_while_busy(store):
+    job = put(store)
+    store.touch_worker(T0)
+    store.claim(hash_token("tok-aaaa1"), now=T0)
+    assert store.heartbeat(job["id"], hash_token("tok-aaaa1"), now=T0 + 100)
+    assert store.worker_alive(T0 + 100)
+    assert not store.worker_alive(T0 + 100 + ks.WORKER_ALIVE_S + 1)
+
+
+def test_failed_heartbeat_does_not_mark_worker_alive(store):
+    job = put(store)
+    store.claim(hash_token("tok-aaaa1"), now=T0)
+    assert not store.heartbeat(job["id"], hash_token("wrong-tok1"), now=T0 + 100)
+    assert not store.worker_alive(T0 + 100)
+
+
+def test_purged_content_is_gone_from_the_file_bytes(store):
+    marker = "UNIK-MARKOR-9f3c1e7a-svar"
+    job = put(store, question="UNIK-FRAGA-5d2b8c40-fraga")
+    store.claim(hash_token("tok-aaaa1"), now=T0)
+    store.complete(job["id"], hash_token("tok-aaaa1"), ok=True, answer=marker * 20, err=None, now=T0 + 1)
+    store.sweep(now=T0 + 1 + ks.CONTENT_TTL_S + 1)
+    import sqlite3
+
+    c = sqlite3.connect(store.path)
+    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    c.close()
+    raw = store.path.read_bytes()
+    assert marker.encode() not in raw
+    assert b"UNIK-FRAGA-5d2b8c40" not in raw

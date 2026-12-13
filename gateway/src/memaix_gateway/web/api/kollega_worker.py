@@ -177,6 +177,8 @@ def _fields(body: dict) -> tuple[str, str, str]:
     token, status, answer = body.get("claim_token"), body.get("status"), body.get("answer", "")
     if not isinstance(token, str) or not 8 <= len(token) <= 200 or status not in ("ok", "error", "working") or not isinstance(answer, str):
         raise _Deny("bad_body", 400)
+    if status == "ok" and not answer.strip():
+        raise _Deny("bad_body", 400)  # an empty "ok" answer would be stored as a delivered, empty result
     if len(answer.encode("utf-8")) > MAX_ANSWER_BYTES:
         raise _Deny("too_large", 413)
     return token, status, answer
