@@ -95,6 +95,14 @@ def test_complete_once_replay_and_conflicts(store):
     assert store.get(job["id"], "jimmy", T0 + 4)["answer"] == "svar"
 
 
+def test_replay_needs_the_right_token_too(store):
+    job = put(store)
+    store.claim(hash_token("tok-aaaa1"), now=T0)
+    store.complete(job["id"], hash_token("tok-aaaa1"), ok=True, answer="svar", err=None, now=T0 + 1)
+    with pytest.raises(KollegaError):  # same answer, other token: never a replay
+        store.complete(job["id"], hash_token("wrong-tok1"), ok=True, answer="svar", err=None, now=T0 + 2)
+
+
 def test_complete_after_lease_expired_is_refused(store):
     job = put(store)
     store.claim(hash_token("tok-aaaa1"), now=T0)
