@@ -268,7 +268,7 @@ def test_open_job_cap_and_daily_cap_and_rate_limit(rig):
             ask()
 
 
-def test_denied_mcp_calls_are_rate_limited_and_audit_stops_at_the_cap(rig):
+def test_denied_mcp_calls_are_rate_limited_and_denied_calls_are_audited_one_row_each_up_to_the_throttle(rig):
     n_asks = 0
     with pytest.raises(KollegaError, match="rate_limited"):
         for _ in range(tk.ASK_LIMIT[0] + 3):
@@ -564,7 +564,15 @@ def test_denied_rest_attempt_logs_subject_and_reason_but_no_content(rig, caplog)
     with caplog.at_level("WARNING", logger=kw.logger.name):
         assert nxt(rig, "svc-reader").status_code == 403
     msgs = [r.getMessage() for r in caplog.records if "denied" in r.getMessage()]
-    assert any("subject=svc-reader" in m for m in msgs)
+    assert any("subject='svc-reader'" in m for m in msgs)
+
+
+def test_denied_rest_log_cannot_be_forged_with_newlines_in_subject(rig, caplog):
+    with caplog.at_level("WARNING", logger=kw.logger.name):
+        assert nxt(rig, "evil\nWARNING forged line").status_code == 403
+    msgs = [r.getMessage() for r in caplog.records if "denied" in r.getMessage()]
+    assert msgs
+    assert all("\n" not in m and "\r" not in m for m in msgs)
 
 
 def test_upkeep_tick_failure_logs_the_cause(monkeypatch, caplog):

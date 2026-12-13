@@ -86,7 +86,7 @@ async def _gate(request: Request, tool: str, rate_key: str) -> tuple[ServiceClie
     except _Deny as deny:
         if deny.status == 403:
             # Subject and reason only, never request content.
-            logger.warning("kollega worker denied: subject=%s reason=%s", access.subject, deny.audit)
+            logger.warning("kollega worker denied: subject=%r reason=%r", access.subject, deny.audit)
         raise
     return sc, cfg
 
