@@ -507,10 +507,26 @@ def test_replay_against_a_delivered_but_expired_job_and_after_kill_switch_queues
     a = _enq(rig, "k-del", now=now)
     rig.store.inbox("jimmy", now=now)
     b = _enq(rig, "k-del", now=now + 2 * 3600 + 60)  # delivered job older than 2 h
-    assert b["id"] != a["id"] and b["replayed"] is False
+    assert b["id"] != a["id"]
+    assert b["replayed"] is False
     rig.store.expire_open(now=now + 2 * 3600 + 120)
     c = _enq(rig, "k-del", now=now + 2 * 3600 + 130)
-    assert c["id"] != b["id"] and c["replayed"] is False
+    assert c["id"] != b["id"]
+    assert c["replayed"] is False
+
+
+def _expired_key_rows(rig):
+    with sqlite3.connect(rig.store.path) as c:
+        return c.execute("SELECT status, idem_key FROM castle_jobs WHERE idem_key=?", ("k-cap",)).fetchall()
+
+
+def test_idempotency_key_is_per_owner(rig):
+    now = time.time()
+    a = rig.store.enqueue("jimmy", "t1", MSG, "k-own", max_open=5, daily_cap=50, now=now)
+    b = rig.store.enqueue("eve", "t1", MSG, "k-own", max_open=5, daily_cap=50, now=now)
+    assert a["replayed"] is False
+    assert b["replayed"] is False
+    assert a["id"] != b["id"]
 
 
 def test_expired_replay_does_not_bypass_the_caps(rig):
@@ -523,6 +539,19 @@ def test_expired_replay_does_not_bypass_the_caps(rig):
         _enq(rig, "k-cap", now=later + 1)
     # refused: the old row must still be expired and keep no live twin
     assert sorted(r[0] for r in raw_rows(rig)) == ["expired"] + ["queued"] * 5
+    # the key release and the INSERT are one transaction: the refusal rolled the release back
+    assert _expired_key_rows(rig) == [("expired", "k-cap")]
+
+
+def test_expired_replay_does_not_bypass_the_daily_cap(rig):
+    now = time.time()
+    _enq(rig, "k-cap", now=now)
+    later = now + 24 * 3600 + 60
+    _enq(rig, "other", now=later)  # commits the expiry of the old job (a refused call rolls its own sweep back)
+    with pytest.raises(CastleError, match="daily_cap"):
+        rig.store.enqueue("jimmy", "t1", MSG, "k-cap", max_open=5, daily_cap=0, now=later)
+    assert sorted(r[0] for r in raw_rows(rig)) == ["expired", "queued"]
+    assert _expired_key_rows(rig) == [("expired", "k-cap")]
 
 
 def test_concurrent_sends_with_the_same_key_give_one_id(rig):
