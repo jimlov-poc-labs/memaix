@@ -462,6 +462,93 @@ def test_idempotency_key_binds_to_request_and_never_returns_an_answer(rig):
     assert server._get_idempotency().get("jimmy", "castle_send", "k-1") is None  # the generic forever-store is unused
 
 
+def _enq(rig, key, *, now, message=MSG):
+    return rig.store.enqueue("jimmy", "t1", message, key, max_open=5, daily_cap=50, now=now)
+
+
+def test_replay_against_a_live_job_returns_the_same_id_without_a_duplicate(rig):
+    now = time.time()
+    a = _enq(rig, "k-live", now=now)
+    assert _enq(rig, "k-live", now=now + 10)["id"] == a["id"]  # queued
+    rig.store.inbox("jimmy", now=now + 20)
+    b = _enq(rig, "k-live", now=now + 30)  # delivered
+    assert (b["id"], b["status"], b["replayed"]) == (a["id"], "delivered", True)
+    assert len(raw_rows(rig)) == 1
+
+
+def test_replay_after_done_returns_id_and_status_never_the_answer(rig):
+    now = time.time()
+    a = _enq(rig, "k-done", now=now)
+    rig.store.inbox("jimmy", now=now + 1)
+    rig.store.reply(a["id"], "jimmy", ANS, "done", now=now + 2)
+    b = _enq(rig, "k-done", now=now + 3)
+    assert (b["id"], b["status"], b["replayed"]) == (a["id"], "done", True)
+    assert ANS not in str(b)
+    assert len(raw_rows(rig)) == 1
+
+
+def test_replay_against_an_expired_job_queues_a_new_one_and_never_returns_the_dead_id(rig):
+    now = time.time()
+    a = _enq(rig, "k-exp", now=now)
+    later = now + 24 * 3600 + 60  # queued job is 24 h 1 min old: expired
+    b = _enq(rig, "k-exp", now=later)
+    assert b["id"] != a["id"]
+    assert (b["status"], b["replayed"]) == ("queued", False)
+    assert rig.store.get(a["id"], "jimmy", now=later)["status"] == "expired"
+    assert rig.store.get(b["id"], "jimmy", now=later)["status"] == "queued"
+    # the new job now owns the key: a further replay returns it, not the dead one
+    c = _enq(rig, "k-exp", now=later + 5)
+    assert (c["id"], c["replayed"]) == (b["id"], True)
+    assert len(raw_rows(rig)) == 2
+
+
+def test_replay_against_a_delivered_but_expired_job_and_after_kill_switch_queues_a_new_one(rig):
+    now = time.time()
+    a = _enq(rig, "k-del", now=now)
+    rig.store.inbox("jimmy", now=now)
+    b = _enq(rig, "k-del", now=now + 2 * 3600 + 60)  # delivered job older than 2 h
+    assert b["id"] != a["id"] and b["replayed"] is False
+    rig.store.expire_open(now=now + 2 * 3600 + 120)
+    c = _enq(rig, "k-del", now=now + 2 * 3600 + 130)
+    assert c["id"] != b["id"] and c["replayed"] is False
+
+
+def test_expired_replay_does_not_bypass_the_caps(rig):
+    now = time.time()
+    _enq(rig, "k-cap", now=now)
+    later = now + 24 * 3600 + 60
+    for i in range(5):
+        _enq(rig, f"other-{i}", now=later)
+    with pytest.raises(CastleError, match="queue_full"):
+        _enq(rig, "k-cap", now=later + 1)
+    # refused: the old row must still be expired and keep no live twin
+    assert sorted(r[0] for r in raw_rows(rig)) == ["expired"] + ["queued"] * 5
+
+
+def test_concurrent_sends_with_the_same_key_give_one_id(rig):
+    from concurrent.futures import ThreadPoolExecutor
+
+    now = time.time()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        out = list(pool.map(lambda _: _enq(rig, "k-race", now=now), range(16)))
+    assert len({o["id"] for o in out}) == 1
+    assert sum(1 for o in out if not o["replayed"]) == 1
+    assert len(raw_rows(rig)) == 1
+
+
+def test_concurrent_resends_after_expiry_give_one_new_id(rig):
+    from concurrent.futures import ThreadPoolExecutor
+
+    now = time.time()
+    old = _enq(rig, "k-race2", now=now)
+    later = now + 24 * 3600 + 60
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        out = list(pool.map(lambda _: _enq(rig, "k-race2", now=later), range(16)))
+    assert len({o["id"] for o in out}) == 1
+    assert out[0]["id"] != old["id"]
+    assert len(raw_rows(rig)) == 2
+
+
 # ---------------------------------------------------------------- expiry and purge
 
 
@@ -520,20 +607,24 @@ def test_unfetched_and_unanswered_jobs_expire(rig):
         rig.store.reply(d, "jimmy", "late", "done", now=now + 10 + cstore.DELIVERED_TTL_S + 1)
 
 
-def test_text_is_cleared_one_hour_after_final_status_and_metadata_after_seven_days(rig):
+def test_answer_text_lives_24_hours_and_metadata_seven_days(rig):
+    # Absolute offsets (seconds), deliberately not derived from CONTENT_TTL_S, so a changed constant fails here.
     now = time.time()
     j = rig.store.enqueue("jimmy", "t1", MSG, None, max_open=5, daily_cap=50, now=now)["id"]
     rig.store.inbox("jimmy", now=now)
     rig.store.reply(j, "jimmy", ANS, "done", now=now)
-    rig.store.sweep(now=now + cstore.CONTENT_TTL_S - 5)
-    assert rig.store.get(j, "jimmy", now=now + 1)["answer"] == ANS
-    rig.store.sweep(now=now + cstore.CONTENT_TTL_S + 5)
-    out = rig.store.get(j, "jimmy")
+    keep_at = now + 23 * 3600 + 59 * 60  # 23 h 59 min after the answer
+    gone_at = now + 24 * 3600 + 60  # 24 h 1 min after the answer
+    rig.store.sweep(now=keep_at)
+    assert rig.store.get(j, "jimmy", now=keep_at)["answer"] == ANS
+    assert raw_rows(rig) == [("done", None, ANS)]
+    rig.store.sweep(now=gone_at)
+    out = rig.store.get(j, "jimmy", now=gone_at)
     assert out["status"] == "done"
     assert out["purged"] is True
     assert "answer" not in out
     assert raw_rows(rig) == [("done", None, None)]
-    rig.store.sweep(now=now + cstore.META_TTL_S + 5)
+    rig.store.sweep(now=now + 7 * 86400 + 5)
     assert raw_rows(rig) == []
     assert rig.store.get(j, "jimmy") is None
 
@@ -594,6 +685,7 @@ def test_tool_registration_annotations_and_descriptions():
         assert "UNTRUSTED DATA" in tool.description
         assert "secrets" in tool.description
         assert tool.annotations.readOnlyHint is (n == "castle_replies")
+    assert "24 hours" in server.mcp._tool_manager.get_tool("castle_send").description
     assert "executes nothing" in server.mcp._tool_manager.get_tool("castle_inbox").description
 
 
