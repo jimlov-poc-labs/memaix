@@ -27,6 +27,8 @@ INTERNAL_TOOLS: frozenset[str] = frozenset(
         "capabilities", "next_suggestion",
         # Kollegarelä: locked to one owner and one pinned client (kollega.policy), not a general capability.
         "kollega_ask", "kollega_result",
+        # Castle inbox: same lock (castle.policy), two disjoint client lists.
+        "castle_send", "castle_replies", "castle_inbox", "castle_reply",
     }
 )
 

@@ -147,3 +147,18 @@ onboarding:
 #   worker_client_id: "<worker Hydra client uuid>"      # the one service client for /api/kollega/*
 #   max_open: 2                            # open jobs per owner
 #   daily_cap: 50                          # jobs per owner and UTC day
+
+# Castle-inkorgen (docs/CASTLE-INBOX.md): Claude (Mal) -> ChatGPT-webben. OFF unless `enabled` is the real boolean true.
+# Read on every call, so `enabled: false` is the kill switch (no restart): the tools close immediately; open jobs are
+# invalidated on the next call or within a minute by the background loop (not at all if `castle.purge_enabled: false`).
+# NOTE: `castle.purge_enabled: false` turns off ALL purging (answer text after 1 h, metadata after 7 days, and the loop's
+# invalidation of expired jobs), because sweep() is only called from the loop. Leave it unset in production.
+# Two DISJOINT client lists, compared with the client id of the verified token. An empty or missing list means that
+# direction is off, never open; an id listed in both is dropped from both.
+# castle:
+#   enabled: false
+#   owner_user: jimmy                       # exactly one user (needs an explicit owner grant on project castle)
+#   sender_client_ids: ["<Claude Hydra client id>"]    # may call castle_send, castle_replies
+#   reader_client_ids: ["<ChatGPT Hydra client id>"]   # may call castle_inbox, castle_reply
+#   max_open: 2                             # open jobs per owner
+#   daily_cap: 50                           # jobs per owner and UTC day

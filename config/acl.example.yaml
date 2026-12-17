@@ -47,6 +47,11 @@ users:
 #     <worker Hydra client uuid>: {acts_as: kollega-worker, tools: [kollega_worker_poll, kollega_worker_answer], projects: [kollega]}
 #   projects: kollega: {}
 
+# Castle-inkorgen (docs/CASTLE-INBOX.md): project `castle: {}` (EMPTY, never a bare `castle:`), and the one owner
+# needs an explicit `owner` grant on it (admin is not enough). No service client is involved.
+#   users:    jimmy: {grants: {castle: owner}}
+#   projects: castle: {}
+
 projects:
   acme:
     vault: /srv/vaults/acme
