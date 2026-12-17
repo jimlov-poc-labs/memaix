@@ -36,6 +36,7 @@ decide whether to fall back to the heuristic (see tools/pm_engine.py).
 from __future__ import annotations
 
 from datetime import date, timedelta
+from typing import Any
 
 from .schedule import compute_schedule
 
@@ -137,8 +138,8 @@ def _add_task_variables(model, schedulable: list[dict], floors: dict[int, int], 
     """Per task: start/end IntVars, one optional interval per eligible
     resource, exactly-one assignment and end == start + chosen duration.
     Returns (starts, ends, assign, intervals_by_resource)."""
-    starts: dict[int, object] = {}
-    ends: dict[int, object] = {}
+    starts: dict[int, Any] = {}
+    ends: dict[int, Any] = {}
     assign: dict[int, dict[int, object]] = {}
     intervals_by_resource: dict[int, list] = {}
     for s in schedulable:
