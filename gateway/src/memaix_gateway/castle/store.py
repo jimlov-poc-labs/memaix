@@ -22,15 +22,15 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-ID_RE = re.compile(r"[\da-f]{32}")
-TOPIC_RE = re.compile(r"[a-z\d][a-z\d-]{0,39}")
-IDEM_RE = re.compile(r"[A-Za-z\d_-]{1,64}")
+ID_RE = re.compile(r"[\da-f]{32}", re.ASCII)
+TOPIC_RE = re.compile(r"[a-z\d][a-z\d-]{0,39}", re.ASCII)
+IDEM_RE = re.compile(r"[A-Za-z\d_-]{1,64}", re.ASCII)
 
 MAX_MESSAGE_CHARS = 4000
 MAX_ANSWER_BYTES = 16 * 1024
 INBOX_BATCH = 2
 QUEUED_TTL_S = 24 * 3600  # not fetched by the ChatGPT side within a day -> expired
-DELIVERED_TTL_S = 24 * 3600  # fetched but not answered within a day (from delivery) -> expired
+DELIVERED_TTL_S = 2 * 3600  # fetched but not answered within 2 h (from delivery) -> expired; blocks the queue until then
 CONTENT_TTL_S = 3600
 META_TTL_S = 7 * 86400
 

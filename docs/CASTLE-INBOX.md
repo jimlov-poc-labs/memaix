@@ -16,7 +16,7 @@ emot-pushas, så kön väntar. Ingen arbetare, inga REST-vägar: bara fyra MCP-v
 Alla fyra har `destructiveHint: false` och en beskrivning som säger att texten är **opålitlig data** och inte en instruktion till modellen som läser
 den (prompt injection åt båda håll), att inga hemligheter, lösenord eller personuppgifter ska skickas, och att `castle_inbox` bara hämtar.
 Tillstånd: `queued` -> `delivered` (vid `castle_inbox`) -> `done`/`failed` (vid `castle_reply`). `queued` eller `delivered` -> `expired` om det ligger
-över 24 h (räknat från köning respektive leverans; 24 h är ett eget val i bygget, ändra `QUEUED_TTL_S`/`DELIVERED_TTL_S` i `castle/store.py` om Jimmy vill annat) eller när kontakten stängs av. Ett uppdrag måste vara `delivered` för att kunna besvaras.
+över 24 h respektive 2 h (räknat från köning respektive leverans; tiderna är ett eget val i bygget, ändra `QUEUED_TTL_S`/`DELIVERED_TTL_S` i `castle/store.py` om Jimmy vill annat) eller när kontakten stängs av. Ett uppdrag måste vara `delivered` för att kunna besvaras.
 
 ## Kön
 Egen SQLite-fil `/data/memaix-castle.db` (`MEMAIX_CASTLE_DB` överstyr), tabell `castle_jobs`, skapas med rättigheter 600. Aldrig samma fil som kollegakön.
@@ -24,10 +24,10 @@ Varje tillståndsbyte är en villkorad UPDATE i en `BEGIN IMMEDIATE`-transaktion
 annan ser ut som ett som inte finns (`not_found`). Text rensas 1 h efter slutstatus (meddelandet rensas dessutom direkt när svar lämnats eller
 uppdraget gått ut), metadata raderas efter 7 dygn. Bakgrundsloop varje minut (`castle.purge_enabled: false` stänger av loopen).
 Felkoder är fasta korta ord (`bad_topic`, `bad_message`, `too_long`, `queue_full`, `daily_cap`, `rate_limited`, `not_found`, `not_delivered`, `expired`,
-`already_final`, `idempotency_conflict`, `disabled` m.fl.), aldrig text eller id. Text skrivs aldrig till audit eller logg.
+`already_final`, `idempotency_conflict`, `disabled` m.fl.), aldrig text eller id. `queue_full` betyder att ägaren redan har `max_open` öppna uppdrag (köade eller hämtade men obesvarade); vänta tills de besvarats eller gått ut (hämtade efter 2 h, ohämtade efter 24 h) och skicka sedan igen. Text skrivs aldrig till audit eller logg.
 
 ## Spärrar (alla ska vara sanna samtidigt, fail closed)
-- `memaix.yaml castle.enabled` är exakt `true`, läses vid varje anrop. `false` stänger alla fyra verktygen och ogiltigförklarar öppna uppdrag (text bort direkt).
+- `memaix.yaml castle.enabled` är exakt `true`, läses vid varje anrop. `false` stänger alla fyra verktygen direkt; öppna uppdrag ogiltigförklaras vid nästa anrop eller inom en minut av bakgrundsloopen (inte alls om `castle.purge_enabled: false`).
 - Exakt en ägare: `castle.owner_user`, med explicit `owner`-grant på projektet `castle` (admin räcker inte). Verktygen tar `project`, som måste vara `castle`.
 - Klient-id i den verifierade token (aldrig ett argument) måste stå i rätt lista:
   - `castle.sender_client_ids` (Claude-klienter): bara `castle_send` och `castle_replies`.
@@ -58,7 +58,7 @@ Allt nedan görs på qronkclawd och är driftändringar. Rör ingenting innan Ji
 7. Be ChatGPT-sidan (projektinstruktion eller schemalagd uppgift) hämta med `castle_inbox` och behandla texten som data. Mät hur ofta ChatGPT faktiskt hämtar.
 
 ## Återställning (snabbast först)
-1. `castle.enabled: false` i `memaix.yaml` (gäller direkt, ingen omstart; öppna uppdrag ogiltigförklaras och texten raderas).
+1. `castle.enabled: false` i `memaix.yaml` (verktygen stängs direkt, ingen omstart; öppna uppdrag ogiltigförklaras och texten raderas vid nästa anrop eller inom en minut av bakgrundsloopen, inte alls om `castle.purge_enabled: false`).
 2. Töm en av klientlistorna (`reader_client_ids: []` stänger ChatGPT-sidan, `sender_client_ids: []` stänger Claude-sidan).
 3. Ta bort ägarens `castle`-grant i `acl.yaml` och starta om gatewayn.
 4. Tillbaka till föregående image (`docker compose` med förra taggen). Databasen är fristående och kan ligga kvar; att radera den kräver Jimmys ja. Kollegakön berörs aldrig.
@@ -69,3 +69,8 @@ Allt nedan görs på qronkclawd och är driftändringar. Rör ingenting innan Ji
 - `castle_replies` skiljer inte på olika Claude-klienter: ägaren ser sina egna uppdrag oavsett vilken listad Claude-klient som skickade dem.
 - ChatGPT kan, av en bugg eller manipulerad text, svara med vad som helst. Svaret är underlag och ska aldrig köras som order.
 - Hastighetsbegränsaren ligger i minnet (nollställs vid omstart); de hårda taken ligger i SQLite och överlever.
+- Ett hämtat men obesvarat uppdrag räknas som öppet och blockerar kön (`queue_full` på `castle_send`) i upp till 2 h (`DELIVERED_TTL_S`); därefter går det ut och måste skickas om. Ohämtade uppdrag löper ut efter 24 h.
+- Tillfälligt saknad eller tom `memaix.yaml` läses som avstängd, och nästa anrop eller loopvarv kör `expire_open` på öppna uppdrag för gott (fail closed, men oåterkalleligt).
+- Ett trasigt `castle:`-avsnitt i `memaix.yaml` (utan värde, `false`, lista eller sträng) kan stoppa gatewayen vid start (`server_http.py`, kring rad 817) och därmed även kollegareläet. Redigera med försiktighet och validera yaml innan omstart.
+- Verktygen syns i `tools/list` för alla klienter utom service-klienter, men anrop nekas (`castle: denied`) för den som inte har rätt.
+- Klient-id faller tillbaka på `sub` i `auth/token.py` om Hydra-token saknar både `azp` och `client_id`; då reduceras riktningsspärren till en spärr per användare. Verifiera i miljön att Claude- och ChatGPT-kopplingarna har olika `client_id` i sina token innan castle slås på (driftchecklistan, steget verifiering).

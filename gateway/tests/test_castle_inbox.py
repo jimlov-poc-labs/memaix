@@ -380,17 +380,26 @@ def test_every_tool_is_throttled_before_authorisation(rig, tool):
 # ---------------------------------------------------------------- fail closed on broken input
 
 
-@pytest.mark.parametrize("topic", ["", "A", "-x", "a b", "a" * 41, "a\n", None, 5, ["a"]])
+@pytest.mark.parametrize("topic", ["", "A", "-x", "a b", "a" * 41, "a\n", None, 5, ["a"], "t\uff11", "t\u0661\u0662"])
 def test_topic_must_fullmatch(rig, topic):
     with pytest.raises(CastleError, match="bad_topic"):
         send(topic=topic)
     assert raw_rows(rig) == []
 
 
-@pytest.mark.parametrize("key", ["", "a b", "x" * 65, "k\n", 5, ["k"]])
+@pytest.mark.parametrize("key", ["", "a b", "x" * 65, "k\n", 5, ["k"], "k\uff11", "k\u0661\u0662"])
 def test_idempotency_key_must_fullmatch(rig, key):
     with pytest.raises(CastleError, match="bad_idempotency_key"):
         send(idempotency_key=key)
+
+
+@pytest.mark.parametrize("job_id", ["\uff11" * 32, "\u0661\u0662" * 16, "a" * 31 + "\uff11"])
+def test_job_id_must_be_ascii_hex(rig, job_id):
+    assert cstore.ID_RE.fullmatch(job_id) is None
+    with pytest.raises(CastleError, match="not_found"):
+        reply(job_id)
+    with pytest.raises(CastleError, match="not_found"):
+        replies(job_id)
 
 
 @pytest.mark.parametrize("msg", ["", "   \n", None, 5, b"x", ["x"], "ok\ud800"])
@@ -454,6 +463,19 @@ def test_idempotency_key_binds_to_request_and_never_returns_an_answer(rig):
 
 
 # ---------------------------------------------------------------- expiry and purge
+
+
+def test_delivered_but_unanswered_jobs_release_the_queue_after_two_hours(rig):
+    assert cstore.DELIVERED_TTL_S == 2 * 3600
+    assert cstore.QUEUED_TTL_S == 24 * 3600
+    now = time.time()
+    ids = [rig.store.enqueue("jimmy", f"t{i}", "q", None, max_open=2, daily_cap=50, now=now)["id"] for i in range(2)]
+    assert len(rig.store.inbox("jimmy", now=now + 10)) == 2
+    with pytest.raises(CastleError, match="queue_full"):
+        rig.store.enqueue("jimmy", "t3", "q", None, max_open=2, daily_cap=50, now=now + 3600)
+    later = now + 10 + cstore.DELIVERED_TTL_S + 1
+    assert rig.store.enqueue("jimmy", "t3", "q", None, max_open=2, daily_cap=50, now=later)["status"] == "queued"
+    assert all(rig.store.get(i, "jimmy")["status"] == "expired" for i in ids)
 
 
 def test_unfetched_and_unanswered_jobs_expire(rig):
