@@ -466,16 +466,47 @@ def test_idempotency_key_binds_to_request_and_never_returns_an_answer(rig):
 
 
 def test_delivered_but_unanswered_jobs_release_the_queue_after_two_hours(rig):
-    assert cstore.DELIVERED_TTL_S == 2 * 3600
-    assert cstore.QUEUED_TTL_S == 24 * 3600
-    now = time.time()
-    ids = [rig.store.enqueue("jimmy", f"t{i}", "q", None, max_open=2, daily_cap=50, now=now)["id"] for i in range(2)]
-    assert len(rig.store.inbox("jimmy", now=now + 10)) == 2
+    # Absolute offsets (seconds), deliberately not derived from DELIVERED_TTL_S, so a changed constant fails here.
+    t0 = 1_800_000_000.0
+    ids = [rig.store.enqueue("jimmy", f"t{i}", "q", None, max_open=2, daily_cap=50, now=t0)["id"] for i in range(2)]
+    assert len(rig.store.inbox("jimmy", now=t0 + 10)) == 2  # delivered at t0 + 10
+    delivered = t0 + 10
+    full_at = delivered + 1 * 3600 + 59 * 60  # 1 h 59 min after delivery
+    free_at = delivered + 2 * 3600 + 1 * 60  # 2 h 1 min after delivery
     with pytest.raises(CastleError, match="queue_full"):
-        rig.store.enqueue("jimmy", "t3", "q", None, max_open=2, daily_cap=50, now=now + 3600)
-    later = now + 10 + cstore.DELIVERED_TTL_S + 1
-    assert rig.store.enqueue("jimmy", "t3", "q", None, max_open=2, daily_cap=50, now=later)["status"] == "queued"
-    assert all(rig.store.get(i, "jimmy")["status"] == "expired" for i in ids)
+        rig.store.enqueue("jimmy", "t3", "q", None, max_open=2, daily_cap=50, now=full_at)
+    assert all(rig.store.get(i, "jimmy", now=full_at)["status"] == "delivered" for i in ids)
+    assert rig.store.enqueue("jimmy", "t3", "q", None, max_open=2, daily_cap=50, now=free_at)["status"] == "queued"
+    assert all(rig.store.get(i, "jimmy", now=free_at)["status"] == "expired" for i in ids)
+
+
+def test_get_reports_stale_jobs_as_expired_before_any_sweep(rig):
+    t0 = 1_800_000_000.0
+    q = rig.store.enqueue("jimmy", "t1", "q", None, max_open=5, daily_cap=50, now=t0)["id"]
+    assert rig.store.get(q, "jimmy", now=t0 + 23 * 3600 + 59 * 60)["status"] == "queued"
+    assert rig.store.get(q, "jimmy", now=t0 + 24 * 3600 + 60)["status"] == "expired"
+    # get() is read-only: the row itself is still not swept
+    with sqlite3.connect(rig.store.path) as c:
+        assert c.execute("SELECT status FROM castle_jobs WHERE id=?", (q,)).fetchone() == ("queued",)
+
+
+def test_get_reports_delivered_job_past_two_hours_as_expired_without_sweep(rig):
+    t0 = 1_800_000_000.0
+    j = rig.store.enqueue("jimmy", "t1", "q", None, max_open=5, daily_cap=50, now=t0)["id"]
+    assert len(rig.store.inbox("jimmy", now=t0 + 10)) == 1
+    assert rig.store.get(j, "jimmy", now=t0 + 10 + 3600 + 59 * 60)["status"] == "delivered"
+    assert rig.store.get(j, "jimmy", now=t0 + 10 + 2 * 3600 + 60)["status"] == "expired"
+    with sqlite3.connect(rig.store.path) as c:
+        assert c.execute("SELECT status FROM castle_jobs WHERE id=?", (j,)).fetchone() == ("delivered",)
+
+
+def test_message_text_is_nulled_when_the_answer_is_given(rig):
+    now = time.time()
+    j = rig.store.enqueue("jimmy", "t1", MSG, None, max_open=5, daily_cap=50, now=now)["id"]
+    rig.store.inbox("jimmy", now=now)
+    assert raw_rows(rig) == [("delivered", MSG, None)]
+    rig.store.reply(j, "jimmy", ANS, "done", now=now)
+    assert raw_rows(rig) == [("done", None, ANS)]
 
 
 def test_unfetched_and_unanswered_jobs_expire(rig):
