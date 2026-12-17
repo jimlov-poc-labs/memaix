@@ -1,6 +1,6 @@
 # Kollegarelä: ChatGPT frågar Claude Code, drift och återställning
 
-Status: **på och i drift sedan 2026-12-13.** Arbetaren på iMacen körs som launchd-tjänst `se.jimlov.kollega-worker`, och ChatGPT-klienten är pinnad i `kollega.allowed_client_ids`. Motsatt riktning (Claude till ChatGPT) är en separat kö, se `docs/CASTLE-INBOX.md`. Design och granskning:
+Status: **på och i drift sedan 2026-12-13.** Arbetaren på iMacen körs som launchd-tjänst `se.jimlov.kollega-worker`, och ChatGPT-klienten är pinnad i `kollega.allowed_client_ids`. Design och granskning:
 `~/tools/duet/docs/kollegarela-design.md` och `kollegarela-granskning-2026-12-13.md` (granskningen har företräde).
 
 ## Vad det är
