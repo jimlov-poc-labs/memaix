@@ -31,7 +31,7 @@ MAX_ANSWER_BYTES = 16 * 1024
 INBOX_BATCH = 2
 QUEUED_TTL_S = 24 * 3600  # not fetched by the ChatGPT side within a day -> expired
 DELIVERED_TTL_S = 2 * 3600  # fetched but not answered within 2 h (from delivery) -> expired; blocks the queue until then
-CONTENT_TTL_S = 3600
+CONTENT_TTL_S = 24 * 3600  # answer text kept 24 h after the final status, so the Claude side can fetch it the next day
 META_TTL_S = 7 * 86400
 
 OPEN = ("queued", "delivered")
@@ -128,7 +128,9 @@ class CastleStore:
         *, max_open: int, daily_cap: int, now: float | None = None,
     ) -> dict:
         """Queue one job. Caps are counted and the row inserted in the same transaction. The idempotency key only
-        ever returns the id and status of the original queueing, never an answer."""
+        ever returns the id and status of the original queueing, never an answer. A key whose job has EXPIRED is
+        released (set to NULL on the old row) and a fresh job is queued: a retry after expiry must not hand back a dead
+        id. Live jobs (queued, delivered, done, failed) keep returning their own id."""
         now = time.time() if now is None else now
         req_sha = _sha(topic, message)
         with self._tx() as conn:
@@ -137,7 +139,13 @@ class CastleStore:
                 row = conn.execute(
                     "SELECT id, status, req_sha FROM castle_jobs WHERE owner=? AND idem_key=?", (owner, idem_key)
                 ).fetchone()
-                if row is not None:
+                if row is not None and row["status"] == "expired":
+                    # Same transaction as the insert below, so the unique index never sees two owners of the key.
+                    conn.execute(
+                        "UPDATE castle_jobs SET idem_key=NULL WHERE id=? AND owner=? AND status='expired'",
+                        (row["id"], owner),
+                    )
+                elif row is not None:
                     if not _same(row["req_sha"], req_sha):
                         raise CastleError("idempotency_conflict")
                     return {"id": row["id"], "status": row["status"], "replayed": True}
