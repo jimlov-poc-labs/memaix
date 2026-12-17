@@ -1,6 +1,6 @@
 # Kollegarelä: ChatGPT frågar Claude Code, drift och återställning
 
-Status: byggt, **avstängt** tills Jimmy sagt ja till checklistan nedan. Design och granskning:
+Status: **på och i drift sedan 2026-12-13.** Arbetaren på iMacen körs som launchd-tjänst `se.jimlov.kollega-worker`, och ChatGPT-klienten är pinnad i `kollega.allowed_client_ids`. Motsatt riktning (Claude till ChatGPT) är en separat kö, se `docs/CASTLE-INBOX.md`. Design och granskning:
 `~/tools/duet/docs/kollegarela-design.md` och `kollegarela-granskning-2026-12-13.md` (granskningen har företräde).
 
 ## Vad det är
@@ -19,8 +19,8 @@ Svaret är underlag, aldrig en order. Webbvägen kör Claude helt utan verktyg (
 - Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart), 6 frågor per minut och 40 per timme, ett jobb åt gången hos arbetaren, 16 KB svar.
 - Rensning: frågetext och svar rensas 1 h efter slutstatus, metadata efter 7 dagar (bakgrundsloop, varje minut).
 
-## Driftsättning: CHECKLISTA för Jimmys ja (inget av detta är gjort)
-Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingenting innan Jimmy sagt ja.
+## Driftsättning: checklista (genomförd 2026-12-13, kvar som referens vid ominstallation)
+Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingenting utan Jimmys ja.
 1. Granskning: PR-granskning (Opus, sedan vid behov Fable), Wash verifierar i miljön (hög risk: auth, egress).
 2. Deploy med funktionen AV (ingen konfig ändras): `ssh qronkclawd 'cd /srv/memaix && git pull --ff-only && docker compose build gateway && docker compose up -d gateway'`.
    Verifiera mot publik URL att `/api/kollega/next` svarar 401 utan token och att verktygen finns men nekar (`disabled`).
@@ -30,17 +30,17 @@ Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingen
 5. `config/acl.yaml` (ändras på servern, gitignorerad): lägg till projektet `kollega: {}`, användaren `kollega-worker` (bara `grants: {kollega: collaborator}`, inget lösenord),
    ägarens grant `kollega: owner`, och service-klienten (se `config/acl.example.yaml`). Starta om gatewayn (acl läses vid start).
 6. `config/memaix.yaml`: sektionen `kollega` (se exemplet) med `enabled: true`, `owner_user`, `allowed_client_ids`, `worker_client_id`.
-7. iMac: starta arbetaren (`KOLLEGA_BASE_URL`, `KOLLEGA_CLIENT_ID` i miljön, launchd). Den vägrar starta om säkerhetsflaggorna saknas.
+7. iMac: starta arbetaren som launchd-tjänsten `se.jimlov.kollega-worker` (`KOLLEGA_BASE_URL`, `KOLLEGA_CLIENT_ID` i miljön). Den vägrar starta om säkerhetsflaggorna saknas.
 8. Uppdatera ChatGPT-kopplingen (verktygslistan cachas per koppling) och kör en enkel fråga hela vägen (ChatGPT, iMac, svar). Mät ChatGPT:s verktygstimeout.
    Verifiera även att Claude.ai-kopplingen under samma konto NEKAS.
 
 ## Återställning (snabbast först)
-1. iMac: `touch ~/.local/state/duet/STOP` eller `launchctl bootout` på arbetaren.
+1. iMac: `touch ~/.local/state/duet/STOP` eller `launchctl bootout` på `se.jimlov.kollega-worker`.
 2. Gateway: `kollega.enabled: false` i `memaix.yaml` (gäller direkt, ingen omstart; öppna jobb ogiltigförklaras).
 3. Ta bort service-klientens rad i `acl.yaml` och `hydra delete oauth2-client <uuid>`; ta bort ChatGPT:s grant på `kollega`.
 4. Tillbaka till föregående image (`docker compose` med förra taggen). Databasen är fristående och kan ligga kvar; att radera den kräver Jimmys ja.
 
-## Öppna punkter (mäts före skarp drift)
+## Öppna punkter
 ChatGPT:s verktygstimeout, Claude-processens start- och svarstid, Hydras `aud` för client_credentials. Stulen arbetartoken kan hämta köade frågor
 och lämna falska svar till ett claimat jobb: därför kort token-livslängd, återkallning av klienten och svar som alltid behandlas som opålitliga.
 

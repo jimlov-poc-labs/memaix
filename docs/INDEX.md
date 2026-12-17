@@ -68,7 +68,8 @@ Läs i den ordning som passar din roll.
    · [SECURITY_REVIEW_2026-07-25.md](SECURITY_REVIEW_2026-07-25.md) — extern granskning: 16 säkerhetsfynd, kodkvalitet, tester, drift. Åtgärdsordning sist.
    · [SECRETS.md](SECRETS.md) — hemligheter: lagring (env/file/vault/kms), kryptering i vila, rotation, scrubbing.
 5. [AI-CLIENTS.md](AI-CLIENTS.md) — koppla in Claude, ChatGPT, Mistral m.fl.
-   · [KOLLEGARELA.md](KOLLEGARELA.md) — ChatGPT frågar Claude Code via en kö: spärrar, driftsättningschecklista, återställning.
+   · [KOLLEGARELA.md](KOLLEGARELA.md) — ChatGPT frågar Claude Code via en kö (i drift): spärrar, driftsättningschecklista, återställning.
+   · [CASTLE-INBOX.md](CASTLE-INBOX.md) — Claude skickar uppdrag till ChatGPT-webben via en separat kö: fyra verktyg, spärrar, driftsättningschecklista, återställning.
    · [CHOOSE-YOUR-LLM.md](CHOOSE-YOUR-LLM.md) — **vilken LLM & hur** (beslutsguide för nedladdaren).
    · [ACCESS-MODES.md](ACCESS-MODES.md) — använda Memaix *utan* egen AI (server-modell, lokal modell, GUI).
    · [LOCAL-MODEL.md](LOCAL-MODEL.md) — lokal öppen modell: vilka modeller & hårdvara (utvärdering).
