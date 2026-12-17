@@ -770,15 +770,6 @@ def _kollega_loop():
     return purge_loop(_server._kollega_path, load_config)
 
 
-def _castle_loop():
-    """Upkeep of the castle inbox queue once a minute. Touches the database only if it exists; with castle.enabled
-    off it also invalidates every open job."""
-    from .castle.loop import purge_loop
-    from .castle.policy import load_config
-
-    return purge_loop(_server._castle_path, load_config)
-
-
 # (config-sektion, flagga, loop-fabrik) — ordningen avgör lindningsordningen.
 _BACKGROUND_LOOPS = (
     ("brief", "enabled", _brief_loop),
@@ -791,7 +782,6 @@ _BACKGROUND_LOOPS = (
     ("file_store", "sync_enabled", _file_store_sync_loop),  # only projects with the gate exactly true and the project active
     ("file_store", "health_enabled", _file_store_health_loop),  # likewise: probe and alarm
     ("kollega", "purge_enabled", _kollega_loop),  # only if the database exists
-    ("castle", "purge_enabled", _castle_loop),  # only if the database exists
 )
 
 
