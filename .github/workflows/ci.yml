@@ -54,7 +54,12 @@ jobs:
         run: |
           pip install pip-audit
           pip freeze --exclude-editable > /tmp/audit-reqs.txt
-          python -m pip_audit --strict --desc -r /tmp/audit-reqs.txt
+          # CVE-2026-137940 (Pillow 13.0.0, ImageMath: heltalsspill vid INT32_MIN delat med -1):
+          # ingen rättad version finns (13.0.0 är senaste utgåvan 2026-12-26), och
+          # Memaix anropar aldrig ImageMath (Pillow används bara av mail_pdf).
+          # Undantaget gäller ENBART detta ID; ta bort det när Pillow släppt en
+          # rättad version (granska om det är kvar efter 2027-02-01).
+          python -m pip_audit --strict --desc --ignore-vuln CVE-2026-137940 -r /tmp/audit-reqs.txt
 
   e2e:
     runs-on: ubuntu-latest

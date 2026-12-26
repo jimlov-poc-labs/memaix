@@ -3,3 +3,5 @@ bb551c1369c9c11d72a67033b705f22b9f3648d8:gateway/tests/test_nc_trash.py:generic-
 # Reviewed false positive: invented fake key literal in a test fixture (kollega secret-scan test, first commit of the
 # kollega v2 PR); the test file was later changed to assemble such strings at runtime (history cannot be rewritten on a shared PR branch).
 dc467a6e94cdcc9a60ce68f6d24b1e1c0500bedb:gateway/tests/test_kollega_v2.py:generic-api-key:442
+# Påhittad claim_token i testdata (kollega-worker), inte en hemlighet. Raden är numera märkt gitleaks:allow men historiken i första commiten skannas ändå.
+cd57939dde8d1c8a2ce4443741ef4976f293b324:kollega-worker/tests/test_kollega_worker.py:generic-api-key:20

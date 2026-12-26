@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Startskript: kör kollega_worker.py med `python3 -I` (isolerat läge: ignorerar PYTHON*-miljövariabler och användarens
+# site-packages). Följer symlänkar, så att du kan länka kommandot till t.ex. ~/.local/bin/kollega-worker.
+src="$0"
+while [ -h "$src" ]; do
+  dir=$(cd "$(dirname "$src")" && pwd -P)
+  src=$(readlink "$src")
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+here=$(cd "$(dirname "$src")" && pwd -P)
+exec python3 -I "$here/kollega_worker.py" "$@"
