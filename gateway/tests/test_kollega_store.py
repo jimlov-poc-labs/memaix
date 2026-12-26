@@ -18,11 +18,12 @@ T0 = 1_800_000_000.0
 KW = {"max_open": 2, "daily_cap": 50, "client_id": "c1", "sender_role": "web"}
 CLIENT = "c1"
 CLAUDE = frozenset({"claude"})
+PINS = ((CLIENT, "web"),)  # the current pinning of the sender client, as claim() wants it
 WEB_ROLES = frozenset({"web", "codex_cli"})  # the roles that may address target claude
 
 
 def claim(store, token, now):
-    return store.claim(hash_token(token), now, target="claude", owner="jimmy", roles=WEB_ROLES)
+    return store.claim(hash_token(token), now, target="claude", owner="jimmy", roles=WEB_ROLES, pins=PINS)
 
 
 @pytest.fixture()

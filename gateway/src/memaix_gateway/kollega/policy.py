@@ -62,7 +62,7 @@ def may_send(role: str, target: str) -> bool:
 class KollegaConfig:
     enabled: bool = False
     owner: str = ""
-    # (client id, role) pairs. Ids with an invalid role or two conflicting roles are dropped, never downgraded.
+    # (client id, role) pairs. Ids with an invalid role or conflicting roles between the two sources are dropped, never downgraded.
     clients: tuple[tuple[str, str], ...] = ()
     # (service client id, allowed targets). A worker can only ever fetch jobs for its own targets.
     workers: tuple[tuple[str, frozenset[str]], ...] = ()
@@ -94,7 +94,9 @@ def _positive(value, default: int) -> int:
 
 def _pin_clients(raw: dict) -> tuple[tuple[str, str], ...]:
     """Merge the legacy ``allowed_client_ids`` (role web) and the v2 ``clients`` map (id -> role).
-    Conflicting or invalid entries are removed altogether: an ambiguous pin is no pin."""
+    An id that the TWO sources disagree about, or with an invalid role, is removed altogether: an ambiguous pin is no pin.
+    Limit: this cannot see a key written twice INSIDE ``clients:``. YAML has already collapsed that to the LAST row
+    before this code runs (see "Kända risker" in docs/KOLLEGARELA.md), so a client can never be pinned to two roles."""
     pins: dict[str, set[str]] = {}
     legacy = raw.get("allowed_client_ids")
     if isinstance(legacy, list):

@@ -2,8 +2,9 @@
 """SQLite job queue for the kollegarelä (own file, never shared with another store).
 
 ONE queue serves every target (`claude`, `codex`): each job carries its `target`, the verified sender `client_id` and
-the sender's pinned `sender_role`. A worker only ever claims jobs for its own target AND for roles the send matrix
-allows to address that target (claim re-checks both, so a stale or tampered row is never handed out). Jobs and
+the sender's pinned `sender_role` at queueing time. A worker only ever claims jobs for its own target, for roles the
+send matrix allows to address that target, AND whose (client, role) pair is STILL pinned in the current config (claim
+re-derives both on every poll turn, so a re-pinned or removed client's job is never handed out, only denied). Jobs and
 threads belong to (owner, client_id): anything else is "not found", exactly like a missing id.
 
 Every state change is ONE conditional UPDATE inside ``BEGIN IMMEDIATE`` whose rowcount is checked, so two racing
@@ -21,7 +22,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -296,16 +297,37 @@ class KollegaStore:
 
     def claim(
         self, token_hash: str, now: float | None = None, *, target: str, owner: str, roles: frozenset[str] | set[str],
+        pins: Collection[tuple[str, str]],
     ) -> dict | None:
-        """Hand the oldest fresh queued job FOR THIS TARGET to its worker, one at a time per target. Only jobs of the
-        configured owner whose stored sender role is in ``roles`` (the roles the send matrix lets address this target)
-        are eligible: a row with a missing, stale or tampered role is never handed out. No roles = nothing."""
+        """Hand the oldest fresh queued job FOR THIS TARGET to its worker, one at a time per target.
+
+        A job is eligible only when BOTH hold right now (they are re-derived by the caller from the config on every
+        poll turn, never taken from what was true when the job was queued):
+          * ``roles``: the stored sender role is one the send matrix lets address this target;
+          * ``pins``: the pair (client_id, sender_role) of the job is still pinned in the CURRENT config. A client that
+            was re-pinned to another role or removed after it queued a job therefore never has that job handed out.
+        Queued jobs of this owner and target that fail the test are not left waiting for the TTL: they are marked
+        `expired` with the fixed error `denied` and their content is dropped at once. No roles = nothing is handed out
+        (and nothing is judged); no pins = every queued job of the owner/target is denied. Fail closed both ways."""
         now = time.time() if now is None else now
         wanted = sorted(roles)
         if not wanted or not target or not owner:
             return None
+        roles_json = json.dumps(wanted)
+        pinned = json.dumps(sorted([cid, role] for cid, role in pins if cid and role))
+        # roles and pins travel as JSON arrays read with json_each: both statements below are STATIC text, no SQL is ever
+        # built from config or request data. The eligibility test is written out in both (keep them identical).
         with self._tx() as conn:
             self._sweep_leases(conn, now)
+            conn.execute(
+                "UPDATE kollega_jobs SET status='expired', err='denied', question=NULL, context=NULL, expected_output=NULL,"
+                " done_at=?, content_purge_at=? WHERE status='queued' AND target=? AND owner=? AND NOT ("
+                " client_id IS NOT NULL"
+                " AND sender_role IN (SELECT value FROM json_each(?))"
+                " AND EXISTS (SELECT 1 FROM json_each(?) p WHERE json_extract(p.value, '$[0]') = client_id"
+                " AND json_extract(p.value, '$[1]') = sender_role))",
+                (now, now, target, owner, roles_json, pinned),
+            )
             busy = conn.execute(
                 "SELECT 1 FROM kollega_jobs WHERE status='claimed' AND target=? AND lease_until>?", (target, now)
             ).fetchone()
@@ -313,10 +335,13 @@ class KollegaStore:
                 return None
             row = conn.execute(
                 "SELECT id, topic, question, mode, thread_id, context, expected_output, sender_role, conversation_id FROM kollega_jobs"
-                " WHERE status='queued' AND target=? AND owner=? AND client_id IS NOT NULL"
-                " AND sender_role IN (SELECT value FROM json_each(?))"  # roles as a JSON array: static SQL, no string building
+                " WHERE status='queued' AND target=? AND owner=?"
+                " AND client_id IS NOT NULL"
+                " AND sender_role IN (SELECT value FROM json_each(?))"
+                " AND EXISTS (SELECT 1 FROM json_each(?) p WHERE json_extract(p.value, '$[0]') = client_id"
+                " AND json_extract(p.value, '$[1]') = sender_role)"
                 " AND created_at>? ORDER BY created_at LIMIT 1",
-                (target, owner, json.dumps(wanted), now - QUEUED_TTL_S),
+                (target, owner, roles_json, pinned, now - QUEUED_TTL_S),
             ).fetchone()
             if row is None:
                 return None
@@ -378,7 +403,8 @@ class KollegaStore:
                     return "replay"
                 raise KollegaError("conflict")
             cur = conn.execute(
-                "UPDATE kollega_jobs SET status=?, answer=?, a_len=?, a_sha=?, err=?, done_at=?, content_purge_at=?, question=NULL, context=NULL"
+                "UPDATE kollega_jobs SET status=?, answer=?, a_len=?, a_sha=?, err=?, done_at=?, content_purge_at=?,"
+                " question=NULL, context=NULL, expected_output=NULL"
                 " WHERE id=? AND status='claimed' AND claim_hash=? AND lease_until>?",
                 (
                     "done" if ok else "failed", text, len(text.encode("utf-8")) if text is not None else None, a_sha,
@@ -394,7 +420,8 @@ class KollegaStore:
     @staticmethod
     def _sweep_leases(conn: sqlite3.Connection, now: float) -> None:
         conn.execute(
-            "UPDATE kollega_jobs SET status='failed', err='worker_timeout', question=NULL, context=NULL, done_at=?, content_purge_at=?"
+            "UPDATE kollega_jobs SET status='failed', err='worker_timeout', question=NULL, context=NULL, expected_output=NULL,"
+            " done_at=?, content_purge_at=?"
             " WHERE status='claimed' AND lease_until<=?",
             (now, now, now),
         )
@@ -405,11 +432,13 @@ class KollegaStore:
         now = time.time() if now is None else now
         with self._tx() as conn:
             a = conn.execute(
-                "UPDATE kollega_jobs SET status='expired', err=?, question=NULL, context=NULL, done_at=?, content_purge_at=? WHERE status='queued'",
+                "UPDATE kollega_jobs SET status='expired', err=?, question=NULL, context=NULL, expected_output=NULL,"
+                " done_at=?, content_purge_at=? WHERE status='queued'",
                 (err, now, now),
             ).rowcount
             b = conn.execute(
-                "UPDATE kollega_jobs SET status='failed', err=?, question=NULL, context=NULL, done_at=?, content_purge_at=? WHERE status='claimed'",
+                "UPDATE kollega_jobs SET status='failed', err=?, question=NULL, context=NULL, expected_output=NULL,"
+                " done_at=?, content_purge_at=? WHERE status='claimed'",
                 (err, now, now),
             ).rowcount
         return a + b
@@ -420,13 +449,15 @@ class KollegaStore:
         with self._tx() as conn:
             self._sweep_leases(conn, now)
             conn.execute(
-                "UPDATE kollega_jobs SET status='expired', err='expired', question=NULL, context=NULL, done_at=?, content_purge_at=?"
+                "UPDATE kollega_jobs SET status='expired', err='expired', question=NULL, context=NULL, expected_output=NULL,"
+                " done_at=?, content_purge_at=?"
                 " WHERE status='queued' AND created_at<=?",
                 (now, now, now - QUEUED_TTL_S),
             )
             conn.execute(
-                "UPDATE kollega_jobs SET question=NULL, context=NULL, answer=NULL WHERE status IN ('done','failed','expired')"
-                " AND content_purge_at<=? AND (question IS NOT NULL OR context IS NOT NULL OR answer IS NOT NULL)",
+                "UPDATE kollega_jobs SET question=NULL, context=NULL, expected_output=NULL, answer=NULL"
+                " WHERE status IN ('done','failed','expired') AND content_purge_at<=?"
+                " AND (question IS NOT NULL OR context IS NOT NULL OR expected_output IS NOT NULL OR answer IS NOT NULL)",
                 (now,),
             )
             conn.execute("DELETE FROM kollega_jobs WHERE meta_purge_at<=?", (now,))

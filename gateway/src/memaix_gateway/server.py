@@ -5366,7 +5366,9 @@ def _kollega_throttle(user: str, client_id: str, tool: str) -> None:
     """Rate limit BEFORE the audited wrapper (L1): a throttled call is refused without an audit row, so a flood cannot
     grow the audit log without bound. The limiter lives in memory and restarts empty on deploy (L8, documented); the
     hard caps (open jobs, daily cap, threads) are in SQLite and survive."""
-    t_kollega.throttle(_rate_limiter.check, user, client_id, tool)
+    # Pinned or not is read from the current config (never from the request): pinned clients only have their own buckets.
+    pinned = bool(_kollega_policy.load_config().role_of(client_id))
+    t_kollega.throttle(_rate_limiter.check, user, client_id, tool, pinned=pinned)
 
 
 def main() -> None:

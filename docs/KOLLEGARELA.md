@@ -32,7 +32,7 @@ thread_expires_at, answer?, err?, note?}`; `status` är queued, claimed, done, f
 
 ### Policymatris (vem får rikta sig mot vem)
 Avsändarens roll är pinnad i konfigen per klient-id (`kollega.clients`) och avgörs av den verifierade tokenklienten, aldrig av en parameter.
-Allt som inte står i tabellen nekas. En obekant, opinnad, ogiltig eller dubbelt pinnad roll nekas (`AccessDenied`, fast text).
+Allt som inte står i tabellen nekas. En obekant, opinnad eller ogiltig roll nekas, och likaså ett id som den gamla `allowed_client_ids` och `clients` är oeniga om (`AccessDenied`, fast text).
 
 | Roll (klient) | target `claude` | target `codex` |
 |---|---|---|
@@ -42,8 +42,9 @@ Allt som inte står i tabellen nekas. En obekant, opinnad, ogiltig eller dubbelt
 | obekant / opinnad / ogiltig | nekas | nekas |
 
 Skälet: `codex` körs med full åtkomst på användarens maskin. Text som ChatGPT läst på webben får aldrig kunna styra den, därför når bara lokala, pinnade klienter `codex`.
-Samma matris gäller i andra änden: en arbetare hämtar bara jobb vars avsändarroll matrisen låter rikta sig mot arbetarens target (`claim` kontrollerar det om), och
-`kollega_result` visar inget jobb som rollen inte längre får rikta sig mot.
+Samma matris gäller i andra änden: en arbetare hämtar bara jobb vars avsändarroll matrisen låter rikta sig mot arbetarens target, **och** vars (klient, roll) fortfarande är pinnad i
+konfigen *just nu*. `claim` räknar om det i varje poll-varv ur konfigen, inte ur vad som gällde när jobbet köades: ompinnas en klient eller tas den bort lämnas dess köade jobb aldrig ut, de
+markeras `expired` med felkod `denied` och innehållet rensas direkt. `kollega_result` visar inget jobb som rollen inte längre får rikta sig mot.
 
 Ägande: exakt en ägare som i v1. Jobb och trådar tillhör (ägare, klient): ett id eller en tråd från en annan ägare eller klient är `not_found`, som ett saknat id.
 
@@ -69,7 +70,10 @@ kollega:
   max_open_per_target: 2         # valfritt, default = max_open
   daily_cap_per_target: 50       # valfritt, default = daily_cap
 ```
-v1-formen (`allowed_client_ids` = roll `web`, `worker_client_id` = target `claude`) gäller fortfarande. En id som står med olika roller eller olika target-listor på två ställen nekas helt.
+v1-formen (`allowed_client_ids` = roll `web`, `worker_client_id` = target `claude`) gäller fortfarande. Ett id som den gamla och den nya formen är oeniga om (olika roller eller target-listor) nekas helt. **Ett id som står två gånger inom `clients:` upptäcks inte**: YAML behåller tyst sista raden,
+så en klient kan aldrig vara pinnad till två roller, men en slarvig dubblett kan ge en annan roll än den du trodde (se "Kända risker"). Skriv varje klient-id exakt en gång.
+**Pinna aldrig webbkopplingen (ChatGPT i webbläsaren) som `claude_code` eller `codex_cli`**: då kan indata utifrån nå `codex`, som körs med full åtkomst.
+**Pinna inte `codex_cli` förrän en Codex-arbetare finns**: den nuvarande arbetaren kör alltid `--prefix gpt`, delar då Claude-session med webbrollen på samma topic och tappar `context` och `mode` tyst.
 
 ### Migrering och driftsättning av v2 (ändrar schemat)
 Gatewayn migrerar `/data/memaix-kollega.db` på plats vid start (nya kolumner, nytt idempotensindex, ny tabell `kollega_worker_seen`; idempotent). Jobb som fanns vid uppgraderingen (v1-rader) saknar klient och roll:
@@ -87,8 +91,10 @@ en oconfigurerad arbetare får 403 i stället för 503, och notisen i svaret är
 - Exakt de klienter som står i `kollega.clients` (eller v1-listan `allowed_client_ids`), var och en med en pinnad roll (tom = av). Jämförs mot klient-id i den verifierade token.
 - Arbetaren: en service-klient, `kollega.worker_client_id`, vars `tools` bara är `kollega_worker_poll`/`kollega_worker_answer`,
   vars `projects` bara är `kollega`, som agerar som en icke-admin med `collaborator`.
-- Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart, och tak per target), 6 frågor per minut och 40 per timme per klient (samt 90 per minut per användare över alla klienter, debiterat först när klientens egen hink släppt igenom anropet), ett jobb åt gången per target hos arbetaren, 16 KB svar.
-- Rensning: frågetext och svar rensas 1 h efter slutstatus, metadata efter 7 dagar (bakgrundsloop, varje minut).
+- Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart, och tak per target), ett jobb åt gången per target hos arbetaren, 16 KB svar.
+  Hastighet: en pinnad klient har bara egna hinkar (`kollega_ask` 6 per minut och 40 per timme, `kollega_result` 30 per minut och 40 per timme). Opinnade klienter har samma egna hinkar och delar dessutom en snäv
+  gemensam hink per användare (20 per minut, 120 per timme), så ingen mängd registrerade främlingar kan låsa ute en pinnad klient.
+- Rensning: frågetext, `context`, `expected_output` och svar rensas 1 h efter slutstatus (de tre första direkt vid svar, utgång och kill switch), metadata efter 7 dagar (bakgrundsloop, varje minut).
 
 ## Driftsättning: checklista (genomförd 2026-12-13, kvar som referens vid ominstallation)
 Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingenting utan Jimmys ja.
@@ -117,11 +123,15 @@ och lämna falska svar till ett claimat jobb: därför kort token-livslängd, å
 
 ## Kända risker
 - **L1, throttlade anrop fyllde auditen utan tak: ÅTGÄRDAT i v2.** Hastighetskontrollen sker nu i verktygsfunktionerna före `_audited`, så ett strypt anrop skriver ingen auditrad.
-  Dessutom finns en gemensam hink per användare över alla klienter (90/min), eftersom öppen klientregistrering annars låter en angripare multiplicera hinkarna. Avvägning: många registrerade klienter på ägarens konto kan tillsammans tömma den hinken och låsa ute de pinnade klienterna en stund. Kvar: ett anrop som passerar strypningen men nekas skriver en rad (högst 40 per timme och klient).
+  Öppen klientregistrering låter en angripare multiplicera hinkarna, så opinnade klienter delar en snäv gemensam hink per användare (20/min, 120/h) och pinnade klienter har bara egna hinkar (en tidigare gemensam hink på 90/min över alla klienter var i sig en DoS-yta mot de pinnade, och är borta).
+  Kvar: ett anrop som passerar strypningen men nekas skriver en auditrad. Per klient och timme är det högst 40 anrop (`kollega_ask`) respektive 40 (`kollega_result`), och för alla opinnade klienter tillsammans högst 120 per timme.
 - **L5, disabled avslöjades före identitetskontroll: ÅTGÄRDAT i v2.** Identiteten kontrolleras först, både på MCP-vägen och på arbetarvägarna; bara en fullt identifierad ägare (eller autentiserad arbetare) får veta att funktionen är avstängd, alla andra får samma fasta nekande. Följd: en ägare utan pinnad klient ser `denied`, inte `disabled`.
 - **L7, en köad fråga kunde löpa ut: ÅTGÄRDAT genom tid och kanaler.** Köad-TTL är nu 1200 s (hård deadline 1080 s + 120 s marginal), så ett jobb som väntar på ett upptaget jobb av samma target hinner få sin tur; target-kanalerna blockerar inte varandra.
   Arbetarens lease är oförändrad: 120 s, förnyas av hjärtslag, aldrig förbi den hårda deadlinen räknad från hämtningen. Ett jobb som ändå väntar längre blir synligt `expired`, aldrig tyst borta.
 - **L8, hastighetsbegränsaren ligger i minnet: DOKUMENTERAD, inte ändrad.** Den nollställs vid varje deploy eller omstart. De hårda taken (öppna jobb, dygnstak, per target, trådar) ligger i SQLite och överlever.
   Vill man ha strypningen över omstarter: `MEMAIX_RATELIMIT_BACKEND=sqlite` (gatewayns delade backend, se `safety/rate_limit.py`).
 - **Ny i v2, `codex` med full åtkomst.** Spärren mot att webbindata styr `codex` är policymatrisen ovan; den gäller bara så länge klientpinningen i konfigen stämmer. Pinna aldrig webbkopplingen (ChatGPT i webbläsaren) som `claude_code` eller `codex_cli`.
+- **Dubblettnyckel i YAML (`clients:`) upptäcks inte.** YAML tar sista raden tyst, så två rader för samma klient-id ger den sista rollen, inte ett nekande. Följden är att en klient aldrig kan få två roller, men en felskriven dubblett kan ge en annan roll än avsett.
+  Åtgärd nu: skriv varje id en gång och läs igenom `clients:` vid varje ändring. En strikt kontroll kräver en egen YAML-laddare för `memaix.yaml` (eller en omläsning av filen i `policy.load_config`) och ändrar hur hela konfigen läses, så den är inte gjord här.
+- **`expected_output`** rensas nu tillsammans med frågan och `context` (efter svar, utgång och kill switch), inte först när raden raderas efter 7 dygn.
 - **`claude` ligger under nvm.** Launchd har inte nvm i PATH, så arbetarens launchd-plist MÅSTE sätta `PATH` så att `claude` hittas, annars startar arbetaren men varje körning faller.

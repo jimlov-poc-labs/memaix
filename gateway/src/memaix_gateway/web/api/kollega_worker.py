@@ -130,7 +130,7 @@ async def api_kollega_next(request: Request) -> Response:
             raise _Deny("busy", 429, "denied: second concurrent poll", headers={"Retry-After": "5"})
         _polling.add(target)
         try:
-            return await _poll(user, wait, target, cfg.owner)
+            return await _poll(user, wait, target)
         finally:
             _polling.discard(target)
     except _Deny as deny:
@@ -140,15 +140,20 @@ async def api_kollega_next(request: Request) -> Response:
         return _err("internal_error", 500)
 
 
-async def _poll(user: str, wait: int, target: str, owner: str) -> Response:
+async def _poll(user: str, wait: int, target: str) -> Response:
+    """Long-poll for one job. EVERY turn re-reads the config (kill switch, owner AND the current client pinning) and hands
+    it to ``claim``: a job is only handed out while its (client, role) pair is still pinned right now, so re-pinning or
+    removing a client takes effect on the very next turn, also for jobs already queued."""
     store = _server()._get_kollega()
     await asyncio.to_thread(lambda: store.touch_worker(target=target))
     roles = policy.roles_for_target(target)  # only jobs from roles the send matrix lets address this target
     deadline = time.monotonic() + wait
     while True:
-        _check_enabled()  # every turn: a switch flipped mid-poll stops the hand-out
-        token = secrets.token_urlsafe(24)
-        job = await asyncio.to_thread(lambda: store.claim(hash_token(token), target=target, owner=owner, roles=roles))
+        cfg = _check_enabled()  # every turn: a switch flipped mid-poll stops the hand-out
+        token = secrets.token_urlsafe(32)
+        job = await asyncio.to_thread(
+            lambda: store.claim(hash_token(token), target=target, owner=cfg.owner, roles=roles, pins=cfg.clients)
+        )
         if job is not None:
             _audit(user, True, f"claimed job {job['id']}")
             return JSONResponse(

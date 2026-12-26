@@ -35,6 +35,8 @@ ISS = AUD = "https://mcp.example.test"
 _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 QUESTION = "HEMLIG-FRAGETEXT-4711"
 
+PINS = ((CHATGPT, "web"),)  # the pinning of the default rig, as claim() wants it
+
 ON = {"enabled": True, "owner_user": "jimmy", "allowed_client_ids": [CHATGPT], "worker_client_id": WORKER}
 
 
@@ -287,7 +289,7 @@ def test_worker_offline_queues_nothing(rig):
     rig.store.touch_worker(time.time() - 600)
     with pytest.raises(KollegaError, match="worker_offline"):
         ask()
-    assert rig.store.claim(hash_token("x"), target="claude", owner="jimmy", roles={"web"}) is None
+    assert rig.store.claim(hash_token("x"), target="claude", owner="jimmy", roles={"web"}, pins=PINS) is None
 
 
 def test_idempotency_key_binds_to_request_and_never_returns_an_answer(rig):
@@ -361,7 +363,7 @@ def test_worker_service_client_has_no_mcp_tools_and_cannot_call_kollega_ask(rig)
     )
     out = _mcp(WORKER, req)
     assert out.isError is True
-    assert rig.store.claim(hash_token("x"), target="claude", owner="jimmy", roles={"web"}) is None
+    assert rig.store.claim(hash_token("x"), target="claude", owner="jimmy", roles={"web"}, pins=PINS) is None
 
 
 # ---------------------------------------------------------------- REST: the bearer chain
