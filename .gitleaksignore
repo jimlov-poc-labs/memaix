@@ -1,2 +1,4 @@
 # Reviewed false positive: fake marker string in a test fixture, since replaced (history cannot be rewritten on a shared PR branch).
 bb551c1369c9c11d72a67033b705f22b9f3648d8:gateway/tests/test_nc_trash.py:generic-api-key:26
+# Påhittad claim_token i testdata (kollega-worker), inte en hemlighet. Raden är numera märkt gitleaks:allow men historiken i första commiten skannas ändå.
+cd57939dde8d1c8a2ce4443741ef4976f293b324:kollega-worker/tests/test_kollega_worker.py:generic-api-key:20
