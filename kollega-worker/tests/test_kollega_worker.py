@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kollega_worker as kw  # noqa: E402
 
 ASK = kw.ASK
-JOB = {"id": "a" * 32, "topic": "t1", "question": "Vad är 2+2?", "claim_token": "tok-123456789"}
+JOB = {"id": "a" * 32, "topic": "t1", "question": "Vad är 2+2?", "claim_token": "tok-123456789"}  # gitleaks:allow (påhittad testdata, inte en hemlighet)
 
 
 class FakeGateway:
