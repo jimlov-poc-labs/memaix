@@ -15,10 +15,11 @@ SÄKERHETSMODELL (granskning 2026-12-13; spärrarna nedan ska alla vara sanna sa
      `--permission-prompts none`. Det är inte `--cwd` som skyddar filer, det är att det inte finns några verktyg.
   2. ask_claude.py startas med `python3 -I`, och arbetaren vägrar starta om det skriptet saknar säkerhetsflaggorna
      (inklusive spärrarna mot `@/sökväg`-expansion och snedstrecksfrågor) eller är skrivbart för andra (check_ask_script).
-     Varje kommando kontrolleras en sista gång (assert_safe_cmd), och claude-binären och dess katalogkedja kontrolleras
-     före VARJE jobb (ClaudeGuard), inte bara vid start.
+     Varje kommando kontrolleras en sista gång (assert_safe_cmd). claude-binären kontrolleras vid start och i --check
+     (check_claude_bin: ägd av dig eller root, inte skrivbar för alla).
   3. Klienthemligheten läses bara ur en fil med rättigheter 600 (eller macOS-nyckelringen), aldrig ur argv, miljö eller logg.
-     Miljön som claude ärver är en allowlist (scrub_env), inte ett filter: inga proxy-, node- eller länkarvariabler.
+     Miljön som claude ärver är din miljö minus hemlighetsliknande variabler (SECRETISH) och en kort spärrlista (ENV_BLOCKLIST:
+     NODE_OPTIONS, LD_PRELOAD, DYLD_* m.fl.), se scrub_env. Proxyvariabler följer med så att inloggningen fungerar bakom proxy.
      Gatewayn nås utan att följa omdirigeringar (en 3xx är ett fel, aldrig en ny adress som får vår Authorization).
   4. Konfigfilen avgör vart hemligheten skickas och vilken binär som körs: den måste ägas av dig och inte vara skrivbar för andra.
   5. Svaret klipps till 16 KB, fel blir korta fasta koder (stderr från claude vidarebefordras aldrig).
@@ -36,7 +37,6 @@ import argparse
 import base64
 import getpass
 import glob
-import hashlib
 import http.client
 import json
 import os
@@ -79,10 +79,11 @@ SECRETISH = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|BW_|^KOLLE
 REQUIRED_ASK_MARKERS = ('"--tools"', '"--setting-sources"', '"--permission-prompts"', '"none"', "--no-tools",
                         '"--disable-slash-commands"', '"--settings"', """'{"permissions":{"deny":["Read"]}}'""",
                         'env["CLAUDE_CODE_DISABLE_ATTACHMENTS"] = "1"')
-# Miljön claude får ärva. MÅSTE vara identisk med ask_claude.ENV_ALLOWLIST (testet test_env_allowlists_are_in_sync).
-ENV_ALLOWLIST = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TERM",
-                 "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR")
-ENV_ALLOW_PREFIXES = ("LC_",)
+# Miljön claude får ärva: allt utom hemlighetsliknande variabler (SECRETISH) och en kort spärrlista över variabler som styr
+# vilken kod som laddas eller vart trafiken går. Proxyvariabler (HTTPS_PROXY m.fl.) släpps igenom, så att inloggningen fungerar
+# bakom en företagsproxy. ask_claude.py har samma regel (en egen kopia, filerna får inte importera varandra).
+ENV_BLOCKLIST = ("NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "ANTHROPIC_BASE_URL")
+ENV_BLOCK_PREFIXES = ("DYLD_",)
 STATE_MARKER = ".kollega-worker-state"  # skrivs bara av setup; purge raderar inget utan den
 STATE_MARKER_TEXT = "kollega-worker state dir v1: skapad av `kollega-worker setup`. Utan den här filen raderar `uninstall --purge` ingenting.\n"
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,4096}")  # en åtkomsttoken med radbrytning eller blanksteg är trasig indata
@@ -295,78 +296,10 @@ def check_ask_script(path: str = ASK) -> None:
         raise Refuse("ask_claude.py saknar säkerhetsflaggor")
 
 
-def _private_group(gid: int) -> bool:
-    """Sant om gruppen är vår egen primärgrupp utan andra medlemmar (Ubuntus "user private group", umask 002).
-    En grupp som delas med andra, t.ex. `admin` eller `staff`, räknas som andra och duger inte som skrivrätt."""
-    if gid != os.getgid():
-        return False
-    try:
-        import grp  # bara Unix; paketet stöder inte Windows
-        members = grp.getgrgid(gid).gr_mem
-    except (ImportError, KeyError):
-        return False
-    return all(m == getpass.getuser() for m in members)
-
-
-def _check_dir_entry(path: str, strict: bool, what: str) -> None:
-    """En katalog i kedjan. `strict` (katalogen som håller binären/PATH-posten): ingen skrivrätt för grupp eller andra.
-    Förfäder: andra får inte skriva (utom med sticky bit, som /tmp), och grupp bara om gruppen är vår privata eller ägaren root."""
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise Refuse(f"{what}: en katalog i kedjan går inte att läsa") from exc
-    if st.st_uid not in (0, os.getuid()):
-        raise Refuse(f"{what}: en katalog i kedjan ägs av någon annan")
-    if stat.S_ISLNK(st.st_mode):
-        return  # länken själv är ägarkontrollerad ovan; målets kedja kontrolleras separat via realpath
-    if not stat.S_ISDIR(st.st_mode):
-        raise Refuse(f"{what}: en post i kedjan är inte en katalog")
-    group_ok = _private_group(st.st_gid)
-    if strict:
-        if st.st_mode & 0o002 or (st.st_mode & 0o020 and not group_ok):
-            raise Refuse(f"{what}: katalogen är skrivbar för andra")
-        return
-    if st.st_mode & stat.S_ISVTX:
-        return  # sticky bit (som /tmp): andra kan skapa poster men inte byta ut eller ta bort våra
-    if st.st_mode & 0o002:
-        raise Refuse(f"{what}: en katalog i kedjan är skrivbar för andra")
-    if st.st_mode & 0o020 and not group_ok and st.st_uid != 0:
-        raise Refuse(f"{what}: en katalog i kedjan är skrivbar för en delad grupp")
-
-
-def check_dir_chain(directory: str, what: str) -> None:
-    """Hela kedjan upp till / för en katalog, både som den är skriven och efter att symlänkar lösts upp (en 0777-katalog
-    någonstans i kedjan låter vem som helst byta ut binären under oss). Bladkatalogen är strikt, förfäderna något mildare."""
-    if not os.path.isabs(directory):
-        raise Refuse(f"{what}: kräver absolut sökväg")
-    for leaf in dict.fromkeys((os.path.normpath(directory), os.path.realpath(directory))):
-        cur = leaf
-        while True:
-            _check_dir_entry(cur, strict=(cur == leaf), what=what)
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                break
-            cur = parent
-
-
-def _chain_dirs(path: str, what: str) -> list:
-    """Katalogerna som håller varje led i en symlänkskedja (claude -> .../cli.js -> ...), inklusive målet. Länkarna själva
-    måste ägas av oss eller root. Max 40 led (cykel = vägran)."""
-    dirs, cur = [], path
-    for _ in range(40):
-        dirs.append(os.path.dirname(cur))
-        if not os.path.islink(cur):
-            return dirs
-        if os.lstat(cur).st_uid not in (0, os.getuid()):
-            raise Refuse(f"{what}: en symlänk ägs av någon annan")
-        cur = os.path.normpath(os.path.join(os.path.dirname(cur), os.readlink(cur)))
-    raise Refuse(f"{what}: för många symlänkar")
-
-
 def check_claude_bin(path: str) -> str:
-    """claude-binären: absolut sökväg, en körbar vanlig fil (efter att symlänkar lösts upp), ägd av oss eller root och
-    inte skrivbar för grupp/andra, OCH varje katalog i kedjan (för varje symlänksled och målet) måste vara betrodd
-    (check_dir_chain). Under nvm är den en symlänk till ett node-skript; det är målet som kontrolleras."""
+    """claude-binären: absolut sökväg, en körbar vanlig fil (efter att symlänkar lösts upp), ägd av dig eller root och inte
+    skrivbar för alla. Under nvm är den en symlänk till ett node-skript; det är målet som kontrolleras. Körs vid start och i
+    `--check`, inte före varje jobb (normalsäker nivå: vi försöker inte stå emot någon som redan kan skriva i din hemkatalog)."""
     if not os.path.isabs(path):
         raise Refuse("claude-binären måste anges med absolut sökväg")
     real = os.path.realpath(path)
@@ -376,65 +309,9 @@ def check_claude_bin(path: str) -> str:
         raise Refuse("claude-binären finns inte") from exc
     if not stat.S_ISREG(st.st_mode) or not os.access(real, os.X_OK):
         raise Refuse("claude-binären är inte en körbar fil")
-    if st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o022:
-        raise Refuse("claude-binären ägs av någon annan eller är skrivbar för andra")
-    try:
-        chain = _chain_dirs(path, "claude-binären")
-    except OSError as exc:
-        raise Refuse("claude-binären går inte att granska") from exc
-    for directory in dict.fromkeys(chain + [os.path.dirname(real)]):
-        check_dir_chain(directory, "claude-binären")
+    if st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o002:
+        raise Refuse("claude-binären ägs av någon annan eller är skrivbar för alla")
     return path
-
-
-def check_service_path(path: str) -> None:
-    """Varje post i PATH som claude körs med måste vara en betrodd katalog: annars kan en planterad `node` (eller annat som
-    `claude` startar) i en skrivbar katalog köras i stället för den riktiga."""
-    for entry in path.split(":"):
-        check_dir_chain(entry, f"PATH-posten {entry}")
-
-
-def trusted_dirs(path: str) -> list:
-    """De poster i en PATH-sträng som klarar check_dir_chain. Används vid setup så att `which` aldrig hittar något i en
-    opålitlig katalog och så att tjänstens PATH bara innehåller betrodda kataloger."""
-    out = []
-    for entry in path.split(":"):
-        try:
-            if entry and os.path.isabs(entry):
-                check_dir_chain(entry, "PATH")
-                out.append(entry)
-        except Refuse:
-            continue
-    return out
-
-
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-class ClaudeGuard:
-    """Låser fast VILKEN claude som godkändes vid start (realpath, inode, storlek, ändringstid och sha256) och kontrollerar före
-    varje jobb att den är densamma och att hela kedjan fortfarande är betrodd. Ändras binären (t.ex. en uppdatering) vägrar
-    arbetaren jobb tills tjänsten startats om, hellre än att köra något som inte godkändes."""
-
-    def __init__(self, cfg: Config):
-        self.cfg = cfg
-        self.fingerprint = self._measure()
-
-    def _measure(self) -> tuple:
-        check_claude_bin(self.cfg.claude_bin)
-        check_service_path(self.cfg.path)
-        real = os.path.realpath(self.cfg.claude_bin)
-        st = os.stat(real)
-        return (real, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, _sha256_file(real))
-
-    def verify(self) -> None:
-        if self._measure() != self.fingerprint:
-            raise Refuse("claude-binären har ändrats sedan start")
 
 
 def check_sandbox(path: str, home: Optional[str] = None) -> str:
@@ -476,13 +353,13 @@ def assert_safe_cmd(cmd: list[str], sandbox: str, cfg: Config) -> None:
 
 
 def scrub_env(env: dict, secret: str = "", path: Optional[str] = None) -> dict:  # nosec B107 -- tom standard, inte en hemlighet
-    """Miljön som ask_claude.py (och därmed claude) ärver: en ALLOWLIST, så att NODE_OPTIONS, LD_PRELOAD, DYLD_*,
-    ANTHROPIC_BASE_URL, proxyvariabler och liknande aldrig följer med. Dessutom bort: allt som ser ut som nyckel/token/hemlighet
+    """Miljön som ask_claude.py (och därmed claude) ärver: allt utom spärrlistan (NODE_OPTIONS, LD_PRELOAD, DYLD_*,
+    ANTHROPIC_BASE_URL). Dessutom bort: allt som ser ut som nyckel/token/hemlighet
     och varje variabel som innehåller klienthemligheten. KW_DEPTH (loopskyddet) släpps igenom till ask_claude.py.
     PATH sätts från konfigen så att körningen är densamma oavsett hur arbetaren startades."""
-    allowed = set(ENV_ALLOWLIST) | {"KW_DEPTH"}
     out = {k: v for k, v in env.items()
-           if (k in allowed or k.startswith(ENV_ALLOW_PREFIXES)) and not SECRETISH.search(k) and not (secret and secret in v)}
+           if k not in ENV_BLOCKLIST and not k.startswith(ENV_BLOCK_PREFIXES) and not SECRETISH.search(k)
+           and not (secret and secret in v)}
     out["PATH"] = path or env.get("PATH", ":".join(DEFAULT_SYSTEM_PATH))
     return out
 
@@ -701,11 +578,10 @@ def _kill(proc) -> None:
 
 
 
-def run_job(gw: Gateway, job: dict, sandbox: str, secret: str, cfg: Config, runner=subprocess.Popen, heartbeat_s: float = HEARTBEAT_S,
-            guard: Optional[ClaudeGuard] = None) -> str:
+def run_job(gw: Gateway, job: dict, sandbox: str, secret: str, cfg: Config, runner=subprocess.Popen, heartbeat_s: float = HEARTBEAT_S) -> str:
     """Kör ett jobb och postar svar eller felkod. Returnerar den kod som postades ("ok" eller felkod).
-    Före varje start: STOP-filen, frågan går att koda, ask_claude.py och claude-binären (med hela kedjan) är fortfarande
-    betrodda och oförändrade, och kommandot har alla säkerhetsflaggor. Faller något av det postas en FAST felkod; arbetaren
+    Före varje start: STOP-filen, frågan går att koda, ask_claude.py är fortfarande betrott och kommandot har alla
+    säkerhetsflaggor. Faller något av det postas en FAST felkod; arbetaren
     kraschar aldrig av ett enskilt jobb."""
     path = "/api/kollega/answer/" + job["id"]
     token = job["claim_token"]
@@ -715,11 +591,10 @@ def run_job(gw: Gateway, job: dict, sandbox: str, secret: str, cfg: Config, runn
         return post(gw, path, token, "error", "bad_input")
     try:
         check_ask_script()
-        (guard or ClaudeGuard(cfg)).verify()  # utan guard: åtminstone full kedjekontroll nu (ingen jämförelse med start)
         cmd = build_cmd(job["topic"], sandbox, cfg)
         assert_safe_cmd(cmd, sandbox, cfg)
     except (Refuse, OSError):
-        print("jobb nekat: säkerhetskontroll föll (claude/ask_claude/kommando)", file=sys.stderr, flush=True)
+        print("jobb nekat: säkerhetskontroll föll (ask_claude/kommando)", file=sys.stderr, flush=True)
         return post(gw, path, token, "error", "claude_untrusted")
     try:
         proc = runner(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -793,8 +668,7 @@ def post(gw: Gateway, path: str, token: str, status: str, text: str) -> str:
 
 # ----------------------------------------------------------------------------- huvudloop
 
-def poll_once(gw: Gateway, sandbox: str, secret: str, backoff: float, cfg: Config, sleep=time.sleep,
-              guard: Optional[ClaudeGuard] = None) -> float:
+def poll_once(gw: Gateway, sandbox: str, secret: str, backoff: float, cfg: Config, sleep=time.sleep) -> float:
     """Ett varv i huvudloopen. Returnerar nästa backoff. Allt utom 200 med giltigt jobb och 204 ger paus, så att
     401/403/oväntade koder aldrig blir en tät loop mot gatewayn."""
     try:
@@ -804,7 +678,7 @@ def poll_once(gw: Gateway, sandbox: str, secret: str, backoff: float, cfg: Confi
         sleep(backoff)
         return min(backoff * 2, 60.0)
     if status == 200 and valid_job(body):
-        run_job(gw, body, sandbox, secret, cfg, guard=guard)
+        run_job(gw, body, sandbox, secret, cfg)
         return 1.0
     if status == 200 and job_envelope_ok(body):
         post(gw, "/api/kollega/answer/" + body["id"], body["claim_token"], "error", "bad_input")  # trasigt jobb: svara nej, låt det inte ligga
@@ -821,7 +695,6 @@ def preflight(cfg: Config) -> tuple:
     Returnerar (sandbox, hemlighet)."""
     check_ask_script()
     check_claude_bin(cfg.claude_bin)
-    check_service_path(cfg.path)
     check_state_dir(cfg.state_dir)
     sandbox = check_sandbox(cfg.sandbox_dir)
     return sandbox, read_secret(cfg)
@@ -837,7 +710,6 @@ def cmd_run() -> int:
         check_python()
         cfg = load_config()
         sandbox, secret = preflight(cfg)
-        guard = ClaudeGuard(cfg)
         gw = make_gateway(cfg, secret)
     except Refuse as exc:
         print(f"vägrar starta: {exc}", file=sys.stderr)
@@ -850,7 +722,7 @@ def cmd_run() -> int:
         if os.path.exists(cfg.stop_file):
             time.sleep(30)
             continue
-        backoff = poll_once(gw, sandbox, secret, backoff, cfg, guard=guard)
+        backoff = poll_once(gw, sandbox, secret, backoff, cfg)
 
 
 # ----------------------------------------------------------------------------- stopp / återuppta
@@ -928,7 +800,7 @@ def discover_claude(home: str, environ: Mapping[str, str]) -> list:
     """Alla plausibla `claude`-sökvägar, i prioritetsordning: PATH först, sedan vanliga installationsplatser. Anrop till
     `claude --version` avgör senare vilka som faktiskt fungerar; här listas bara det som finns som körbar fil."""
     found: list = []
-    on_path = shutil.which("claude", path=":".join(trusted_dirs(environ.get("PATH", ""))))  # bara betrodda PATH-kataloger
+    on_path = shutil.which("claude", path=environ.get("PATH", ""))
     if on_path:
         found.append(on_path)
     nvm = environ.get("NVM_DIR") or os.path.join(home, ".nvm")
@@ -954,8 +826,7 @@ def service_path_for(claude_path: str, environ: Mapping[str, str], platform_name
     node-skript (`#!/usr/bin/env node`) och node ligger i samma katalog. Finns node någon annanstans (volta, homebrew)
     läggs även dess katalog till. Sedan standardkatalogerna. Allt absolut, inga dubbletter."""
     dirs = [os.path.dirname(claude_path)]
-    # `node` letas bara i betrodda kataloger: en planterad node i en skrivbar PATH-katalog får aldrig köras under setup.
-    node = shutil.which("node", path=":".join(trusted_dirs(environ.get("PATH", ""))))
+    node = shutil.which("node", path=environ.get("PATH", ""))
     if node:
         dirs.append(os.path.dirname(node))
     if platform_name == "darwin":
@@ -965,7 +836,7 @@ def service_path_for(claude_path: str, environ: Mapping[str, str], platform_name
     for d in dirs:
         if d not in out:
             out.append(d)
-    return ":".join(trusted_dirs(":".join(out)) or out[:1])  # ej betrodda poster (skrivbara av andra) tas bort ur tjänstens PATH
+    return ":".join(out)
 
 
 def claude_version(claude_bin: str, path: str, home: str, runner: Callable = subprocess.run) -> str:
