@@ -61,8 +61,9 @@ def throttle(check_rate: Callable[[str, int, int], bool], user: str, client_id: 
     audit row (L1). Per user AND client, and per user overall. Raises KollegaError('rate_limited')."""
     who = f"{user}:{client_id or '-'}"
     limits = [(f"{tool}:{who}", ASK_LIMIT), (f"{tool}_h:{who}", ASK_HOURLY)] if tool == "kollega_ask" else [(f"{tool}:{who}", RESULT_LIMIT)]
-    ok = all(check_rate(key, *limit) for key, limit in limits)
-    if not check_rate(f"kollega_user:{user}", *USER_LIMIT) or not ok:
+    # The per-user bucket is charged only for a call the per-client buckets let through, so a refused client cannot
+    # spend the budget of the pinned ones; it still caps what many registered clients can add together.
+    if not all(check_rate(key, *limit) for key, limit in limits) or not check_rate(f"kollega_user:{user}", *USER_LIMIT):
         raise KollegaError("rate_limited")
 
 

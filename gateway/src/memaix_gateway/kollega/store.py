@@ -304,7 +304,6 @@ class KollegaStore:
         wanted = sorted(roles)
         if not wanted or not target or not owner:
             return None
-        marks = ",".join("?" for _ in wanted)
         with self._tx() as conn:
             self._sweep_leases(conn, now)
             busy = conn.execute(
@@ -314,9 +313,10 @@ class KollegaStore:
                 return None
             row = conn.execute(
                 "SELECT id, topic, question, mode, thread_id, context, expected_output, sender_role, conversation_id FROM kollega_jobs"
-                f" WHERE status='queued' AND target=? AND owner=? AND client_id IS NOT NULL AND sender_role IN ({marks})"
+                " WHERE status='queued' AND target=? AND owner=? AND client_id IS NOT NULL"
+                " AND sender_role IN (SELECT value FROM json_each(?))"  # roles as a JSON array: static SQL, no string building
                 " AND created_at>? ORDER BY created_at LIMIT 1",
-                (target, owner, *wanted, now - QUEUED_TTL_S),
+                (target, owner, json.dumps(wanted), now - QUEUED_TTL_S),
             ).fetchone()
             if row is None:
                 return None

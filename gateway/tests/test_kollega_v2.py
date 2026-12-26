@@ -17,6 +17,7 @@ from memaix_gateway.acl import AccessDenied, Acl
 from memaix_gateway.kollega import policy
 from memaix_gateway.kollega import store as ks
 from memaix_gateway.kollega.store import KollegaError, KollegaStore, hash_token
+from memaix_gateway.tools import kollega as tk
 
 from .test_kollega_access import (  # noqa: F401  (rig is a fixture used by name)
     CHATGPT,
@@ -115,7 +116,9 @@ def test_matrix_constant_is_exactly_the_decided_one():
     }
     assert policy.roles_for_target("codex") == {"claude_code"}
     assert policy.roles_for_target("claude") == {"web", "codex_cli"}
-    assert not policy.may_send("", "claude") and not policy.may_send("admin", "codex") and not policy.may_send("web", "")
+    assert not policy.may_send("", "claude")
+    assert not policy.may_send("admin", "codex")
+    assert not policy.may_send("web", "")
 
 
 @pytest.mark.parametrize("target", ["claude", "codex"])
@@ -284,7 +287,8 @@ def test_claim_filters_on_target_by_itself_not_only_through_the_roles(v2):
     )
     new = v2.store.enqueue("jimmy", "t1", None, "q", None, client_id=CHATGPT, sender_role="web", target="claude", **base)
     got = v2.store.claim(hash_token("y"), target="claude", owner="jimmy", roles=wide)
-    assert got is not None and got["id"] == new["id"]
+    assert got is not None
+    assert got["id"] == new["id"]
 
 
 def test_target_lanes_do_not_block_each_other_but_each_is_one_at_a_time(v2):
@@ -491,36 +495,40 @@ def test_caps_are_also_counted_per_target(v2):
         ask(CHATGPT)
 
 
+def _outcome(client: str) -> str:
+    """What one raw kollega_ask call from `client` ends in: ok, denied, or the fixed error code."""
+    try:
+        call(server.kollega_ask, client=client, topic="t1", question="q")
+    except AccessDenied:
+        return "denied"
+    except KollegaError as exc:
+        return exc.code
+    return "ok"
+
+
 def test_throttled_calls_write_no_audit_rows_l1(v2):
-    attempts = ks_attempts = 0
-    for _ in range(40):
-        try:
-            call(server.kollega_ask, client="not-pinned", topic="t1", question="q")
-        except AccessDenied:
-            attempts += 1
-        except KollegaError as exc:
-            assert "rate_limited" in str(exc)
-            ks_attempts += 1
-    assert ks_attempts > 0
-    rows = audit_text(v2).count("kollega: denied")
-    assert rows == attempts  # one row per refused call that was NOT throttled
+    server._rate_limiter._reset()
+    outcomes = [_outcome("not-pinned") for _ in range(40)]
+    assert "rate_limited" in outcomes
+    assert audit_text(v2).count("kollega: denied") == outcomes.count("denied")  # one row per refused, NOT throttled, call
     before = audit_text(v2)
-    for _ in range(10):
-        with pytest.raises(KollegaError, match="rate_limited"):
-            call(server.kollega_ask, client="not-pinned", topic="t1", question="q")
+    flood = [_outcome("not-pinned") for _ in range(10)]
+    assert set(flood) == {"rate_limited"}
     assert audit_text(v2) == before  # a throttled flood adds nothing
 
 
 def test_many_clients_share_one_per_user_bucket(v2):
-    refused = 0
-    for i in range(200):
-        try:
-            call(server.kollega_ask, client=f"dcr-{i}", topic="t1", question="q")
-        except KollegaError:
-            refused += 1
-        except AccessDenied:
-            pass
-    assert refused > 0  # registering new clients does not reset the budget
+    server._rate_limiter._reset()
+    outcomes = [_outcome(f"dcr-{i}") for i in range(200)]
+    assert "rate_limited" in outcomes  # registering new clients does not reset the budget
+    assert outcomes[:90] == ["denied"] * 90  # until the shared bucket is spent, each unpinned client is merely refused
+
+
+def test_a_refused_client_does_not_spend_the_pinned_clients_per_user_budget(v2):
+    server._rate_limiter._reset()
+    flood = [_outcome("not-pinned") for _ in range(tk.USER_LIMIT[0] + 30)]  # hammers its own per-client bucket only
+    assert flood.count("denied") == tk.ASK_LIMIT[0]
+    assert _outcome(CHATGPT) == "ok"  # the pinned client is unaffected
 
 
 def test_a_queued_job_survives_the_job_in_front_of_it_l7(v2):
@@ -530,7 +538,8 @@ def test_a_queued_job_survives_the_job_in_front_of_it_l7(v2):
     assert first["id"] == jobs[0]["id"]
     later = 1002.0 + ks.HARD_DEADLINE_S + 1  # the predecessor timed out at its hard deadline
     second = v2.store.claim(hash_token("tok2"), later, target="claude", owner="jimmy", roles={"web"})
-    assert second is not None and second["id"] == jobs[1]["id"]
+    assert second is not None
+    assert second["id"] == jobs[1]["id"]
 
 
 def test_v1_database_is_migrated_in_place_and_v1_rows_stay_inert(tmp_path):
