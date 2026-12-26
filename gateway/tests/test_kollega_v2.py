@@ -773,17 +773,20 @@ def test_expected_output_cleared_when_a_lease_runs_out(v2):
     job = _enq(v2)
     assert v2.store.claim(hash_token("t"), 1001.0, target="claude", owner="jimmy", roles={"web"}, pins=PINS)["id"] == job
     assert _content(v2, job)[2] == "E"  # still there while the worker holds it
-    v2.store.sweep(now=1001.0 + ks.LEASE_S + 1)
+    # The next claim() sweeps the dead lease on its own (no purge pass runs in that path), so this checks the lease sweep itself.
+    assert v2.store.claim(hash_token("u"), 1001.0 + ks.LEASE_S + 1, target="claude", owner="jimmy", roles={"web"}, pins=PINS) is None
     assert _content(v2, job) == (None, None, None)
     assert _job_row(v2, job)[:2] == ("failed", "worker_timeout")
 
 
 def test_expected_output_cleared_by_the_kill_switch_queued_and_claimed(v2):
-    queued, claimed = _enq(v2, 1000.0), _enq(v2, 1001.0)
-    v2.store.enqueue("jimmy", "t1", None, "Q", None, client_id=CHATGPT, sender_role="web", max_open=9, daily_cap=9, now=999.0)
+    claimed, queued = _enq(v2, 1000.0), _enq(v2, 1001.0)  # the older job is the one the claim picks
     first = v2.store.claim(hash_token("t"), 1002.0, target="claude", owner="jimmy", roles={"web"}, pins=PINS)
-    assert first is not None
-    assert v2.store.expire_open(now=1003.0) == 3
+    assert first["id"] == claimed
+    assert _content(v2, claimed)[2] == "E"
+    assert v2.store.expire_open(now=1003.0) == 2
+    assert _job_row(v2, claimed)[0] == "failed"
+    assert _job_row(v2, queued)[0] == "expired"
     for job in (queued, claimed):
         assert _content(v2, job) == (None, None, None)
 
