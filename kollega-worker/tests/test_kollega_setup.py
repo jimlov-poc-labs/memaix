@@ -287,8 +287,8 @@ def test_service_path_puts_the_dir_where_claude_was_found_first_not_its_realpath
     parts = path.split(":")
     assert parts[0] == str(shim.parent)
     assert str(realdir) not in parts
-    assert "/opt/homebrew/bin" in parts
-    assert parts[-3:] == ["/usr/local/bin", "/usr/bin", "/bin"]
+    # /opt/homebrew/bin och /usr/local/bin är med bara om de finns och är betrodda (inte skrivbara för en delad grupp) på den här maskinen.
+    assert parts[-2:] == ["/usr/bin", "/bin"]
     assert len(parts) == len(set(parts))
     assert all(os.path.isabs(p) for p in parts)
 
@@ -398,7 +398,9 @@ def test_install_service_linux_writes_the_unit_starts_it_and_prints_linger_advic
     notes = kw.install_service(good_cfg, "linux", str(home), runner=runner, python="/usr/bin/python3", script="/opt/kw/kollega_worker.py")
     unit = home / ".config/systemd/user" / kw.UNIT
     assert "ExecStart=" in unit.read_text()
-    assert runner.calls == [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", kw.UNIT]]
+    # `enable --now` startar inte om en redan körande tjänst: ny hemlighet/konfig skulle aldrig laddas. Därför `restart` efteråt.
+    assert runner.calls == [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", kw.UNIT],
+                            ["systemctl", "--user", "restart", kw.UNIT]]
     assert any("loginctl enable-linger" in n for n in notes)
     assert not any("enable-linger" in " ".join(c) for c in runner.calls)  # vi kör inte sudo-kommandot åt användaren
 
@@ -428,22 +430,106 @@ def test_uninstall_service_stops_and_removes_the_file_and_leaves_config_and_secr
     assert os.path.exists(good_cfg.config_path)
 
 
-def test_purge_removes_config_secret_and_state(good_cfg):
-    os.makedirs(good_cfg.sandbox_dir)
-    kw.purge_files(good_cfg)
-    assert not os.path.exists(good_cfg.state_dir)
-    assert not os.path.exists(good_cfg.secret_file)
-    assert not os.path.exists(good_cfg.config_path)
+@pytest.fixture()
+def installed(tmp_path):
+    """En installation som `setup` skulle ha lämnat den: hemlighet på standardplatsen, markör i tillståndskatalogen."""
+    xdg = tmp_path / "xdg"
+    cfgdir = xdg / "kollega-worker"
+    cfgdir.mkdir(parents=True, mode=0o700)
+    claude = make_exe(tmp_path / "bin" / "claude")
+    state = tmp_path / "xstate" / "kollega-worker"
+    secret = str(cfgdir / "secret")
+    kw.write_secret_file(secret, SECRET)
+    cfg = kw.Config(base_url="https://gw.example", client_id="worker-1", secret_file=secret, state_dir=str(state), claude_bin=claude,
+                    path=f"{os.path.dirname(claude)}:/usr/bin:/bin", config_path=str(cfgdir / "config.json"))
+    kw.write_config(cfg)
+    os.makedirs(cfg.sandbox_dir, mode=0o700)
+    kw.write_state_marker(cfg.state_dir)
+    return SimpleNamespace(cfg=cfg, env={"XDG_CONFIG_HOME": str(xdg)}, tmp=tmp_path)
 
 
-def test_purge_never_removes_a_state_dir_with_another_name(good_cfg, tmp_path):
+def test_purge_removes_config_secret_and_state(installed):
+    kw.purge_files(installed.cfg, installed.env)
+    assert not os.path.exists(installed.cfg.state_dir)
+    assert not os.path.exists(installed.cfg.secret_file)
+    assert not os.path.exists(installed.cfg.config_path)
+
+
+def test_purge_never_removes_a_state_dir_with_another_name(installed, tmp_path):
     keep = tmp_path / "precious"
     keep.mkdir()
     (keep / "file").write_text("x")
-    other = kw.Config(**{**good_cfg.__dict__, "state_dir": str(keep)})
-    notes = kw.purge_files(other)
+    kw.write_state_marker(str(keep))  # även med markör: fel namn raderas aldrig
+    other = kw.Config(**{**installed.cfg.__dict__, "state_dir": str(keep)})
+    notes = kw.purge_files(other, installed.env)
     assert (keep / "file").exists()
-    assert any("lämnades kvar" in n for n in notes)
+    assert any("inget raderades" in n for n in notes)
+
+
+def test_purge_deletes_nothing_without_the_marker_file(installed):
+    os.remove(os.path.join(installed.cfg.state_dir, kw.STATE_MARKER))
+    notes = kw.purge_files(installed.cfg, installed.env)
+    assert os.path.isdir(installed.cfg.state_dir)
+    assert os.path.exists(installed.cfg.secret_file)
+    assert os.path.exists(installed.cfg.config_path)
+    assert any("inget raderades" in n for n in notes)
+
+
+def test_purge_refuses_a_forged_marker(installed):
+    marker = os.path.join(installed.cfg.state_dir, kw.STATE_MARKER)
+    with open(marker, "w", encoding="utf-8") as fh:
+        fh.write("något annat\n")
+    kw.purge_files(installed.cfg, installed.env)
+    assert os.path.isdir(installed.cfg.state_dir)
+
+
+def test_purge_never_deletes_an_unrelated_file_named_as_secret_file(installed, tmp_path):
+    """Fall 1: en felkonfigurerad secret_file som pekar på en helt annan fil raderas inte (bara standardplatsen får gå)."""
+    other = tmp_path / "important.txt"
+    other.write_text("spara mig")
+    cfg = kw.Config(**{**installed.cfg.__dict__, "secret_file": str(other)})
+    notes = kw.purge_files(cfg, installed.env)
+    assert other.read_text() == "spara mig"
+    assert any("standardplatsen" in n for n in notes)
+    assert not os.path.exists(cfg.state_dir)  # det som ÄR vårt (markerad katalog) togs bort
+
+
+def test_purge_never_deletes_a_foreign_directory_that_happens_to_be_named_kollega_worker(tmp_path, installed):
+    """Fall 2: en främmande katalog som heter kollega-worker men saknar vår markör rörs inte."""
+    foreign = tmp_path / "elsewhere" / "kollega-worker"
+    foreign.mkdir(parents=True)
+    (foreign / "data.db").write_text("kundens data")
+    cfg = kw.Config(**{**installed.cfg.__dict__, "state_dir": str(foreign)})
+    kw.purge_files(cfg, installed.env)
+    assert (foreign / "data.db").read_text() == "kundens data"
+
+
+def test_purge_never_follows_a_symlink_or_a_trailing_slash_to_the_target(installed, tmp_path):
+    """Fall 3: en symlänk (eller en avslutande /) som pekar på en markerad katalog får inte få purge att radera målet."""
+    target = tmp_path / "real-target" / "kollega-worker"
+    target.mkdir(parents=True)
+    (target / "data.db").write_text("viktigt")
+    kw.write_state_marker(str(target))
+    link = tmp_path / "linkdir"
+    link.symlink_to(target.parent)
+    dotdot = str(target.parent / ".." / "real-target" / "kollega-worker")
+    for state in (str(link / "kollega-worker"), str(link / "kollega-worker") + "/", str(target) + "/", str(target) + "//", dotdot):
+        cfg = kw.Config(**{**installed.cfg.__dict__, "state_dir": state})
+        kw.purge_files(cfg, installed.env)
+        assert (target / "data.db").read_text() == "viktigt", state
+    link2 = tmp_path / "kollega-worker"
+    link2.symlink_to(target)  # själva state_dir är en symlänk
+    kw.purge_files(kw.Config(**{**installed.cfg.__dict__, "state_dir": str(link2)}), installed.env)
+    assert (target / "data.db").read_text() == "viktigt"
+
+
+def test_purge_does_not_delete_a_symlinked_secret_or_config(installed, tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kvar")
+    os.remove(installed.cfg.secret_file)
+    os.symlink(victim, installed.cfg.secret_file)
+    kw.purge_files(installed.cfg, installed.env)
+    assert victim.read_text() == "kvar"
 
 
 # ----------------------------------------------------------------------------- --check
@@ -585,18 +671,21 @@ def test_a_stop_file_makes_a_job_refuse_to_start(good_cfg, sandbox_for):
 
 # ----------------------------------------------------------------------------- setup-guiden (allt injicerat, tmp som hem)
 
+EXTRA_ENV: dict = {}  # extra miljövariabler till cmd_setup (sätts med monkeypatch.setitem i enskilda tester)
+
+
 def setup_args(**over):
-    base = {"claude_bin": "", "base_url": "", "client_id": "", "secret_stdin": False, "no_start": False}
+    base = {"claude_bin": "", "base_url": "", "client_id": "", "secret_stdin": False, "no_start": False, "audience": "", "token_url": ""}
     return SimpleNamespace(**{**base, **over})
 
 
-def run_setup(home, platform_name="darwin", args=None, transport=good_transport, runner=None, inputs=("https://gw.example", "worker-1"),
+def run_setup(home, platform_name="darwin", args=None, transport=good_transport, runner=None, inputs=("https://gw.example", "worker-1", ""),
               claude=True, secret=SECRET):
     if claude:
         make_exe(home / ".nvm/versions/node/v20.20.0/bin/claude")
     out, runner = [], runner or Runner()
     feed = iter(inputs)
-    code = kw.cmd_setup(args or setup_args(), environ={"PATH": "/usr/bin:/bin"}, home=str(home), platform_name=platform_name, runner=runner,
+    code = kw.cmd_setup(args or setup_args(), environ={"PATH": "/usr/bin:/bin", **EXTRA_ENV}, home=str(home), platform_name=platform_name, runner=runner,
                         input_fn=lambda prompt: next(feed), secret_fn=lambda: secret, transport=transport, say=out.append)
     return code, out, runner
 
@@ -630,7 +719,8 @@ def test_setup_end_to_end_on_linux_installs_a_systemd_user_unit_and_mentions_lin
     code, out, runner = run_setup(home, "linux")
     assert code == 0
     assert (home / ".config/systemd/user" / kw.UNIT).exists()
-    assert ["systemctl", "--user", "enable", "--now", kw.UNIT] in runner.calls
+    systemctl = [c for c in runner.calls if c[0] == "systemctl"]
+    assert systemctl[-1] == ["systemctl", "--user", "restart", kw.UNIT]
     assert any("enable-linger" in line for line in out)
 
 
@@ -643,7 +733,7 @@ def test_setup_stops_before_installing_a_service_when_the_check_fails(home):
 
 
 def test_setup_refuses_plain_http_and_writes_nothing(home):
-    code, _, _ = run_setup(home, "linux", inputs=("http://gw.example", "worker-1"))
+    code, _, _ = run_setup(home, "linux", inputs=("http://gw.example", "worker-1", ""))
     assert code == 1
     assert not (home / ".config").exists()
 
@@ -720,3 +810,69 @@ def test_python_version_gate():
     kw.check_python((3, 9, 0))
     with pytest.raises(kw.Refuse):
         kw.check_python((3, 8, 18))
+
+
+# ----------------------------------------------------------------------------- audience och token_url (granskning varv 1)
+
+def recording_transport(seen):
+    def transport(method, url, headers, body, timeout):
+        seen.append((url, body.decode() if body else ""))
+        return 200, b'{"access_token":"AT","expires_in":300}'
+    return transport
+
+
+def test_setup_asks_for_the_audience_saves_it_and_uses_it_in_the_check(home):
+    """Gatewayn kräver `aud` i token (auth/token.py): setup måste fråga efter, spara och använda den i --check."""
+    seen: list = []
+    code, _, _ = run_setup(home, "linux", transport=recording_transport(seen), inputs=("https://gw.example", "worker-1", "https://gw.example/mcp"))
+    assert code == 0
+    cfg = kw.load_config(str(home / ".config/kollega-worker/config.json"), environ={})
+    assert cfg.audience == "https://gw.example/mcp"
+    assert "audience=https%3A%2F%2Fgw.example%2Fmcp" in seen[0][1]
+
+
+def test_setup_blank_audience_answer_defaults_to_the_base_url(home):
+    code, _, _ = run_setup(home, "linux")
+    assert code == 0
+    assert kw.load_config(str(home / ".config/kollega-worker/config.json"), environ={}).audience == "https://gw.example"
+
+
+def test_setup_secret_stdin_has_no_prompt_so_it_uses_the_flag_or_the_base_url(home):
+    code, _, _ = run_setup(home, "linux", args=setup_args(secret_stdin=True, base_url="https://gw.example", client_id="w", audience="https://aud.example"),
+                           inputs=())
+    assert code == 0
+    assert kw.load_config(str(home / ".config/kollega-worker/config.json"), environ={}).audience == "https://aud.example"
+
+
+def test_setup_reads_audience_and_token_url_from_the_environment(home, monkeypatch):
+    seen: list = []
+    monkeypatch.setitem(EXTRA_ENV, "KOLLEGA_AUDIENCE", "https://env-aud.example")
+    monkeypatch.setitem(EXTRA_ENV, "KOLLEGA_TOKEN_URL", "https://auth.example/token")
+    code, _, _ = run_setup(home, "linux", transport=recording_transport(seen), inputs=("https://gw.example", "worker-1"))
+    assert code == 0
+    cfg = kw.load_config(str(home / ".config/kollega-worker/config.json"), environ={})
+    assert (cfg.audience, cfg.token_url) == ("https://env-aud.example", "https://auth.example/token")
+    assert seen[0][0] == "https://auth.example/token"
+
+
+def test_setup_rerun_keeps_audience_and_token_url_instead_of_deleting_them(home):
+    first = setup_args(audience="https://aud.example", token_url="https://auth.example/token")
+    assert run_setup(home, "linux", args=first, transport=recording_transport([]))[0] == 0
+    seen: list = []
+    code, _, _ = run_setup(home, "linux", args=setup_args(no_start=True), transport=recording_transport(seen), inputs=("", ""))  # bara Enter
+    assert code == 0
+    cfg = kw.load_config(str(home / ".config/kollega-worker/config.json"), environ={})
+    assert (cfg.audience, cfg.token_url, cfg.base_url, cfg.client_id) == ("https://aud.example", "https://auth.example/token", "https://gw.example", "worker-1")
+    assert seen[0][0] == "https://auth.example/token"
+    assert "audience=https%3A%2F%2Faud.example" in seen[0][1]
+
+
+def test_setup_refuses_an_audience_with_control_characters_and_writes_no_service(home):
+    code, _, runner = run_setup(home, "linux", args=setup_args(audience="https://a\nb"))
+    assert code == 1
+    assert not [c for c in runner.calls if c[0] == "systemctl"]
+
+
+def test_setup_writes_the_state_marker_that_purge_requires(home):
+    assert run_setup(home, "linux")[0] == 0
+    assert kw.marker_ok(str(home / ".local/state/kollega-worker"))
