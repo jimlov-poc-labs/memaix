@@ -17,7 +17,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kollega_worker as kw  # noqa: E402
 
-JOB = {"id": "b" * 32, "topic": "t1", "question": "Vad är 2+2?", "target": "claude", "mode": "ask", "sender_role": "web", "claim_token": "tok-" + "x" * 12}  # gitleaks:allow (påhittad testdata)
+JOB = {"id": "b" * 32, "topic": "t1", "question": "Vad är 2+2?", "target": "claude", "mode": "ask", "sender_role": "web",
+       "claim_token": "tok-" + "x" * 12}  # gitleaks:allow (påhittad testdata)
 
 
 def make_exe(path, body="#!/bin/sh\necho 2.1.0\n"):

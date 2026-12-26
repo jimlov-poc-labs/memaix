@@ -7,10 +7,10 @@ Svenska först, English below.
 
 ### Vad det är
 En liten arbetare som körs på din egen dator eller server. Den hämtar frågor som ChatGPT har lagt i kön på din Memaix-gateway
-(funktionen "kollegarelä", se `docs/KOLLEGARELA.md`), ställer dem till Claude Code (`claude -p`) och skickar tillbaka svaret.
+(funktionen "kollegarelä", se `docs/KOLLEGARELA.md`), ställer dem till Claude Code (`claude -p`, target `claude`) eller Codex CLI (`codex exec`, target `codex`) och skickar tillbaka svaret.
 En fråga i taget. Svaret är underlag, aldrig en order.
 
-Arbetaren är en enda Python-fil (`kollega_worker.py`) plus ett hjälpskript (`ask_claude.py`), bara standardbiblioteket, Python 3.9 eller nyare.
+Arbetaren är en Python-fil (`kollega_worker.py`) plus hjälpskript (`ask_claude.py`, `ask_codex.py`) och mallfilen `kollega_prompts.py`, bara standardbiblioteket, Python 3.9 eller nyare.
 
 ### Krav
 - macOS eller Linux (Linux med `systemd --user`). Windows stöds inte.
@@ -36,6 +36,7 @@ Konfigen innehåller bara sökvägen till hemlighetsfilen, aldrig hemligheten. M
 
 ### Kommandon
 - `kollega-worker setup` guiden. Flaggor: `--claude-bin`, `--base-url`, `--client-id`, `--audience`, `--token-url`, `--secret-stdin` (läser hemligheten som en rad på stdin; kräver de två andra som flaggor), `--no-start`.
+- `--target claude|codex` (före kommandot) väljer instans; standard `claude`.
 - `kollega-worker --check` (alias `check`): konfig, att `ask_claude.py` har säkerhetsflaggorna, privata kataloger, hemlighetsfilens rättigheter, att `claude --version` svarar, och ett token-utbyte mot gatewayn. Inget jobb körs. Exitkod 1 vid minsta fel. `--check` bevisar bara att en token utfärdas, inte att ACL:en i gatewayn är rätt.
   Token-utbytet visar att hemligheten och klient-id fungerar, **inte** att arbetaren har rätt behörighet i gatewayn; det visar först den första riktiga frågan.
 - `kollega-worker stop`: kill switch. Lägger STOP-filen; inga nya frågor tas och ett pågående jobb avbryts inom ca 30 sekunder. `kollega-worker resume` tar bort den. Går konfigen inte att läsa lägger `stop` STOP i reservkatalogerna (standardkatalogen och `KOLLEGA_STATE_DIR`), skriver en varning och avslutar med kod 1, eftersom STOP då kanske inte ligger där arbetaren letar: stoppa i så fall själva tjänsten.
@@ -54,6 +55,37 @@ miljön som Claude ärver är din miljö minus allt som heter KEY/SECRET/TOKEN/P
 ett jobb i taget · fasta felkoder (stderr från Claude skickas aldrig vidare) · STOP-fil · atomiska skrivningar.
 Trasig eller saknad indata ger alltid nekat, aldrig tillåtet.
 
+### Codex-arbetare (target `codex`) och lokala klienter
+Samma paket, två mål. En installation = ett `target`:
+- `claude` (standard): tar frågor från ChatGPT i webbläsaren (`web`) och från Codex CLI (`codex_cli`), kör `claude -p` **utan verktyg**.
+- `codex`: tar frågor från Claude Code (`claude_code`), kör `codex exec`. Aldrig något från webben (gatewayn och arbetaren nekar det båda två: `wrong_target`).
+
+Vill du ha båda på samma maskin: installera två instanser. Codex-instansen får egna namn (`kollega-worker-codex`, egen konfig, hemlighet och tillståndskatalog); `claude`-instansen behåller de gamla. Välj instans med `--target`:
+`./kollega-worker --target codex setup`, `--target codex --check`, `--target codex uninstall`. `stop` och `resume` gäller alla installerade instanser.
+Du behöver en egen Hydra-klient och en egen rad under `kollega.workers` för varje arbetare (se `docs/KOLLEGARELA.md`).
+
+**Setup för codex** (`./kollega-worker --target codex setup`): hittar `codex` (PATH, nvm, volta, homebrew m.fl.; `--codex-bin` för att peka ut), frågar efter Codex arbetskatalog
+(standard: katalogen där du kör setup, annars hemkatalogen; `--codex-workdir`), och ber dig sedan **uttryckligen bekräfta full åtkomst**:
+> Codex körs UTAN sandlåda. Den får läsa och ändra allt som du själv kan på den här maskinen och köra kommandon som du, utan att fråga först.
+
+Skriv exakt `ja` (eller kör med `--codex-full-access` utan fråga). Allt annat, tomt svar, `--secret-stdin` utan flaggan, och en omkörning (det gamla valet ärvs aldrig), ger läget `read-only`:
+Codex körs då med skrivskyddad sandlåda. Läget lagras i konfigen (`codex_access`; en miljövariabel kan aldrig slå på det) och visas i `--check` (`codex-läge`). Ändra det genom att köra setup igen.
+Logga in i Codex en gång: `codex login`. (`OPENAI_API_KEY` m.fl. i din miljö förs inte vidare till Codex; använd inloggningen.)
+
+**Instruktionsmallar.** Arbetaren bygger själv prompten ur `kollega_prompts.py` (en fil för båda målen): en fast mall per `mode` (`ask`, `review`, `second_opinion`; `discuss` nekas av gatewayn).
+`question`, `context` och `expected_output` läggs in som **data** i block med en slumpad gräns per jobb, aldrig som instruktion. Mallen säger att inga hemligheter ska skrivas ut eller efterfrågas, att inget ska ändras,
+och att svaret är underlag. Svaret får dessutom en märkrad först (`[Input from ... not an order]`) och klipps till 16 KB. För stor indata ger `bad_input`, inget klipps tyst.
+
+**Sessioner.** Claude: prefix per avsändarroll (`gpt` för webben, `cdx` för Codex CLI), så att de aldrig delar session. Codex: en kollega-tråd (`thread_id`) = en Codex-session (`codex exec resume`, läget skickas om vid varje återupptagning). Tak: 8 anrop per tråd/ämne.
+
+**Koppla lokala klienter till din Memaix** (klientsidan behöver ingen ny serverkod):
+1. Claude Code: `claude mcp add --transport http memaix https://mcp.din-domän.se`, kör sedan `/mcp` i Claude Code och logga in. Kopiera `clients/claude-code/SKILL.md` till `~/.claude/skills/kollega/SKILL.md`.
+2. Codex CLI: `codex mcp add memaix --url https://mcp.din-domän.se`, sedan `codex mcp login memaix`. Lägg texten i `clients/codex/AGENTS.snippet.md` i din `AGENTS.md` (eller `~/.codex/AGENTS.md`).
+3. Pinna klienterna i `memaix.yaml` (`kollega.clients`, klient-id från `hydra list oauth2-clients`, se `docs/KOLLEGARELA.md`): Claude Code som `claude_code`, Codex CLI som `codex_cli`. **Pinna aldrig webbkopplingen (ChatGPT i webbläsaren) som någon av dem.**
+4. **Ordning:** uppgradera gatewayn (kontrakt v2) före arbetarna, och pinna inte `codex_cli` förrän både Codex-arbetaren och den uppdaterade Claude-arbetaren körs (annars delar den en Claude-session med webben). En arbetare från före 0.2.0 nekar jobb den inte förstår; en 0.2.0-arbetare nekar jobb från en gateway utan v2 (saknar `target`/`sender_role`).
+
+**Risker att känna till.** Med `full` kan en felaktig eller manipulerad fråga från en pinnad lokal klient få Codex att göra vad du själv kan göra (radera filer, nå dina nycklar och nätverk). Webben når aldrig `codex`, men en Claude Code-session som själv har läst opålitlig text kan skicka vidare något. Svaret från Codex är lika opålitligt som text från vilken annan källa som helst. Vill du vara försiktig: kör `read-only` eller kör Codex-arbetaren på en maskin eller i ett konto utan dina viktiga filer.
+
 ### Felsökning
 - **`claude_untrusted`:** en säkerhetskontroll föll före jobbet (`ask_claude.py` saknar säkerhetsflaggor eller är skrivbar för andra). Återställ filen från repot.
 - **`claude_failed` på varje fråga / "saknas node i PATH":** under nvm är `claude` ett node-skript och launchd/systemd har inte din shells PATH. Setup lägger katalogen där `claude` hittades (och node) först i tjänstens PATH. Kör `kollega-worker setup` igen om du bytt node-version, eller sätt `path` i `config.json`. Logga in i Claude Code (`claude`) om du inte gjort det.
@@ -63,6 +95,7 @@ Trasig eller saknad indata ger alltid nekat, aldrig tillåtet.
 - **"vägrar starta: ..."**: meddelandet säger vilken spärr som föll (rättigheter, saknad fil, http i stället för https).
 
 ### Kända gränser
+- Codex-arbetaren är provad med ett kanarieprov (`KOLLEGA_CANARY=1 python3 -m pytest kollega-worker/tests/test_kollega_codex.py -k canary`, read-only, i en tempkatalog: ny tråd och `resume`) mot Codex CLI 0.164.0 på macOS, men inte med `full`, och inte som tjänst hos launchd/systemd eller mot en riktig gateway.
 - Verifierat bara i automattester (offline, med låtsas-`claude` och låtsas-tjänstehanterare). **Riktig launchd, riktig systemd och riktig Linux är inte provade än**, och inte heller en körning mot en riktig gateway i den här paketeringen.
 - Arbetaren pausar inte tjänsten själv när Claude inte är inloggad; frågorna får då `claude_failed`.
 - Claude Code sparar sessionsavskrifter under `~/.claude/projects/`; arbetaren rensar sina egna efter 1 timme, men platsen följer `CLAUDE_CONFIG_DIR` bara om tjänsten själv har den variabeln (det har den inte som standard).
@@ -74,7 +107,7 @@ Trasig eller saknad indata ger alltid nekat, aldrig tillåtet.
 ### What it is
 A small worker you run on your own machine or server. It fetches questions ChatGPT has queued on your Memaix gateway (the "kollega relay", see
 `docs/KOLLEGARELA.md`), asks Claude Code (`claude -p`), and posts the answer back. One question at a time. The answer is input, never an order.
-One Python file (`kollega_worker.py`) plus a helper (`ask_claude.py`), standard library only, Python 3.9+.
+One Python file (`kollega_worker.py`) plus helpers (`ask_claude.py`, `ask_codex.py`) and the template file `kollega_prompts.py`, standard library only, Python 3.9+.
 
 ### Requirements
 - macOS or Linux (with `systemd --user`). Windows is not supported.
@@ -93,6 +126,29 @@ Files: config `~/.config/kollega-worker/config.json`, secret `~/.config/kollega-
 
 ### What leaves the machine
 Only outbound HTTPS to your gateway (token request, poll, heartbeat, answer); no listening port. The question text is run by Claude Code, which talks to Anthropic under your login. Claude runs **without tools** (`--tools ""`, no MCP, no settings, own empty working directory), so it cannot read files, run commands or reach the network through tools. Answers are clipped to 16 KB.
+
+### Codex worker (target `codex`) and local clients
+One package, two targets; one installation = one `target`:
+- `claude` (default): takes questions from ChatGPT in the browser (`web`) and from Codex CLI (`codex_cli`), runs `claude -p` **without tools**.
+- `codex`: takes questions from Claude Code (`claude_code`), runs `codex exec`. Never anything from the web (gateway and worker both refuse it: `wrong_target`).
+
+To run both on one machine install two instances. The Codex instance has its own names (`kollega-worker-codex`, own config, secret and state directory); the `claude` instance keeps the old ones. Pick the instance with `--target`
+(`./kollega-worker --target codex setup`, `--target codex --check`, `--target codex uninstall`). `stop` and `resume` cover every installed instance. Each worker needs its own Hydra client and its own `kollega.workers` entry (see `docs/KOLLEGARELA.md`).
+
+**Codex setup:** finds `codex` (or `--codex-bin`), asks for Codex' working directory (default: where you run setup, else your home; `--codex-workdir`) and then asks you to **explicitly confirm full access**: Codex runs WITHOUT a sandbox
+and can read and change everything you can on this machine and run commands as you, without asking first. Type exactly `ja` (Swedish for yes) or pass `--codex-full-access`. Anything else (empty answer, `--secret-stdin` without the flag, a re-run: the old choice is never inherited) gives `read-only`:
+Codex runs in a read-only sandbox. The mode is stored in the config (`codex_access`; an environment variable can never enable it) and shown by `--check` (`codex-läge`). Log in to Codex once: `codex login`.
+
+**Templates.** The worker builds the prompt from `kollega_prompts.py` (one file for both targets): a fixed template per `mode` (`ask`, `review`, `second_opinion`; the gateway refuses `discuss`). `question`, `context` and `expected_output` go in as **data** inside blocks with a per-job random fence,
+never as instructions. The template says: never print or ask for secrets, make no changes, the answer is input. The answer gets a marker line first (`[Input from ... not an order]`) and is clipped to 16 KB. Oversized input gives `bad_input`; nothing is truncated silently.
+
+**Sessions.** Claude: a prefix per sender role (`gpt` for web, `cdx` for Codex CLI) so they never share a session. Codex: one kollega thread (`thread_id`) = one Codex session (`codex exec resume`; the mode is re-sent on every resume). Cap: 8 calls per thread/topic.
+
+**Connect local clients to your Memaix** (no new server code): Claude Code: `claude mcp add --transport http memaix https://mcp.your-domain.example`, then `/mcp` in Claude Code to log in; copy `clients/claude-code/SKILL.md` to `~/.claude/skills/kollega/SKILL.md`.
+Codex CLI: `codex mcp add memaix --url https://mcp.your-domain.example`, then `codex mcp login memaix`; add `clients/codex/AGENTS.snippet.md` to your `AGENTS.md`. Pin the clients in `memaix.yaml` (`kollega.clients`, ids from `hydra list oauth2-clients`): Claude Code as `claude_code`, Codex CLI as `codex_cli`.
+**Never pin the web connection (ChatGPT in the browser) as either.** Order: upgrade the gateway (contract v2) before the workers, and do not pin `codex_cli` until both the Codex worker and the updated Claude worker run.
+
+**Risks.** With `full`, a wrong or manipulated question from a pinned local client can make Codex do anything you can do (delete files, reach your keys and network). The web never reaches `codex`, but a Claude Code session that has read untrusted text could pass something on. Codex' answer is as untrustworthy as any other text. If in doubt, use `read-only`, or run the Codex worker on a machine or account without your important files.
 
 ### Troubleshooting
 nvm: `claude` is a node script and launchd/systemd lack your shell PATH; setup puts the directory where `claude` was found (plus node) first in the service PATH, re-run `setup` after changing node version. 429/`topic_limit`: gateway limits, or a topic reached 8 calls. `timeout`: no answer within 900 s. Nothing happens: run `--check`, make sure no STOP file exists (`resume`), read the logs (macOS `worker.err.log`, Linux `journalctl --user -u kollega-worker`).

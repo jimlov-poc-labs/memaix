@@ -18,7 +18,8 @@ import ask_claude  # noqa: E402
 import kollega_worker as kw  # noqa: E402
 
 ASK = kw.ASK
-JOB = {"id": "a" * 32, "topic": "t1", "question": "Vad är 2+2?", "target": "claude", "mode": "ask", "sender_role": "web", "claim_token": "tok-123456789"}  # gitleaks:allow (påhittad testdata, inte en hemlighet)
+JOB = {"id": "a" * 32, "topic": "t1", "question": "Vad är 2+2?", "target": "claude", "mode": "ask", "sender_role": "web",
+       "claim_token": "tok-123456789"}  # gitleaks:allow (påhittad testdata, inte en hemlighet)
 
 
 class FakeGateway:
