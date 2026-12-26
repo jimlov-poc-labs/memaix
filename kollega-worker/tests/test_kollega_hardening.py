@@ -212,9 +212,17 @@ def test_a_world_writable_ancestor_without_sticky_bit_is_refused_but_a_sticky_on
 def test_a_binary_owned_by_someone_else_is_refused(tmp_path, monkeypatch):
     exe = make_exe(tmp_path / "bin" / "claude")
     kw.check_claude_bin(exe)
+    monkeypatch.setattr(kw, "check_dir_chain", lambda directory, what: None)  # bara filens egen ägarkontroll prövas här
     monkeypatch.setattr(kw.os, "getuid", lambda: os.stat(exe).st_uid + 4242)  # "vi" är någon annan än ägaren
     with pytest.raises(kw.Refuse):
         kw.check_claude_bin(exe)
+
+
+def test_a_directory_in_the_chain_owned_by_someone_else_is_refused(tmp_path, monkeypatch):
+    exe = make_exe(tmp_path / "bin" / "claude")
+    monkeypatch.setattr(kw.os, "getuid", lambda: os.stat(exe).st_uid + 4242)
+    with pytest.raises(kw.Refuse):
+        kw.check_dir_chain(str(tmp_path / "bin"), "test")
 
 
 def test_a_group_writable_directory_is_refused_when_the_group_is_shared(tmp_path, monkeypatch):
@@ -378,16 +386,22 @@ def test_preflight_refuses_when_the_ask_script_check_fails(ready_cfg, monkeypatc
         kw.preflight(ready_cfg)
 
 
-def test_preflight_refuses_an_untrusted_claude_binary_dir(ready_cfg):
+def test_preflight_refuses_an_untrusted_claude_binary_dir(ready_cfg, monkeypatch):
+    # PATH-kontrollen stängs av här så att det är check_claude_bin ensam som måste fälla (annars fångar den andra spärren samma sak).
+    monkeypatch.setattr(kw, "check_service_path", lambda path: None)
     os.chmod(os.path.dirname(ready_cfg.claude_bin), 0o777)
     with pytest.raises(kw.Refuse):
         kw.preflight(ready_cfg)
 
 
 def test_preflight_refuses_a_binary_owned_by_someone_else(ready_cfg, monkeypatch):
+    # Katalogkedjans egen ägarkontroll stängs av så att det är binärens ägarkontroll ensam som fäller.
+    monkeypatch.setattr(kw, "check_dir_chain", lambda directory, what: None)
     monkeypatch.setattr(kw.os, "getuid", lambda: os.stat(ready_cfg.claude_bin).st_uid + 4242)
     with pytest.raises(kw.Refuse):
-        kw.preflight(ready_cfg)
+        kw.check_claude_bin(ready_cfg.claude_bin)
+    monkeypatch.undo()
+    assert kw.check_claude_bin(ready_cfg.claude_bin) == ready_cfg.claude_bin
 
 
 def test_preflight_refuses_an_untrusted_service_path_entry(ready_cfg, tmp_path):
