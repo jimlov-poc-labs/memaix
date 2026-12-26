@@ -3,7 +3,7 @@
 """kollega_worker.py: arbetaren som låter agenter (ChatGPT på webben, Claude Code, Codex CLI) fråga Claude Code eller Codex CLI på DIN maskin.
 
 Vad den gör: hämtar frågor från din Memaix-gateway (long-poll, bara UTGÅENDE https-anrop, ingen port öppnas) och kör varje
-fråga mot ask_claude.py (`claude -p` UTAN verktyg) eller ask_codex.py (`codex exec`), beroende på target. Svaret (högst 16 KB) postas tillbaka. Ett jobb i taget.
+fråga mot ask_claude.py (`claude -p` UTAN verktyg) eller ask_codex.py (`codex exec`), beroende på target. Svaret postas tillbaka. Ett jobb i taget.
 Samma fil är också kommandoraden: `kollega-worker [--target claude|codex] setup | --check | stop | resume | uninstall | run`.
 
 FILEN ÄR MEDVETET EN ENDA FIL: tjänsten startas med `python3 -I`, och -I tar bort skriptkatalogen ur sys.path, så en
