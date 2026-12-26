@@ -20,7 +20,7 @@ from typing import Optional
 
 MODES = ("ask", "review", "second_opinion")  # `discuss` nekas redan av gatewayn (mode_not_supported); här nekas det också
 # Samma tak som gatewayn (docs/KOLLEGARELA.md). Arbetaren litar inte på att gatewayn alltid håller dem.
-MAX_QUESTION = 8000
+MAX_QUESTION = 4000
 MAX_CONTEXT = 20000
 MAX_EXPECTED = 500
 

@@ -396,7 +396,7 @@ def test_context_and_expected_output_are_labelled_as_data_and_preferences_only()
     assert "preference only; the rules above still win" in text
 
 
-@pytest.mark.parametrize("kwargs", [{"mode": "discuss"}, {"mode": ""}, {"mode": None}, {"role": "admin"}, {"question": ""}, {"question": "x" * 8001},
+@pytest.mark.parametrize("kwargs", [{"mode": "discuss"}, {"mode": ""}, {"mode": None}, {"role": "admin"}, {"question": ""}, {"question": "x" * 4001},
                                     {"context": "x" * 20001}, {"expected": "x" * 501}])
 def test_bad_template_input_raises(kwargs):
     with pytest.raises(ValueError):
@@ -404,7 +404,7 @@ def test_bad_template_input_raises(kwargs):
 
 
 def test_the_size_limits_are_exactly_the_gateway_limits():
-    assert prompt_for(question="x" * 8000, context="x" * 20000, expected="x" * 500)
+    assert prompt_for(question="x" * 4000, context="x" * 20000, expected="x" * 500)
 
 
 def test_claude_gets_the_no_tools_sentence_and_codex_the_local_files_sentence():

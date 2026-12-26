@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""kollega_worker.py: arbetaren som låter ChatGPT (på webben) fråga Claude Code på DIN dator eller server.
+"""kollega_worker.py: arbetaren som låter agenter (ChatGPT på webben, Claude Code, Codex CLI) fråga Claude Code eller Codex CLI på DIN maskin.
 
 Vad den gör: hämtar frågor från din Memaix-gateway (long-poll, bara UTGÅENDE https-anrop, ingen port öppnas) och kör varje
-fråga mot ask_claude.py, som startar `claude -p` UTAN verktyg. Svaret (högst 16 KB) postas tillbaka. Ett jobb i taget.
-Samma fil är också kommandoraden: `kollega-worker setup | --check | stop | resume | uninstall | run`.
+fråga mot ask_claude.py (`claude -p` UTAN verktyg) eller ask_codex.py (`codex exec`), beroende på target. Svaret (högst 16 KB) postas tillbaka. Ett jobb i taget.
+Samma fil är också kommandoraden: `kollega-worker [--target claude|codex] setup | --check | stop | resume | uninstall | run`.
 
 FILEN ÄR MEDVETET EN ENDA FIL: tjänsten startas med `python3 -I`, och -I tar bort skriptkatalogen ur sys.path, så en
 modul bredvid hade inte gått att importera under launchd/systemd. Ändra inte till flera moduler utan att lösa det.
 Samma skäl gäller ask_claude.py, som därför inte importerar något av oss.
+
+TVÅ MÅL, EN FIL (S3): arbetaren har inställningen `target`, claude eller codex, en per installation/tjänst (set_target ger varje
+instans egna namn och kataloger; claude behåller de gamla). Den hämtar bara jobb för sitt target (`next?target=`) och kontrollerar
+dessutom själv (job_route) att jobbets target och avsändarroll passar, annars körs inget (`wrong_target`):
+  claude: tar `web` och `codex_cli`, kör ask_claude.py (claude -p utan verktyg).
+  codex:  tar bara `claude_code`, kör ask_codex.py (`codex exec`, UTAN sandlåda om användaren bekräftat det i setup, annars read-only).
+Prompten byggs här ur fasta mallar (kollega_prompts.py) och skickas på stdin; gatewayn bär bara data. Svaret märks som underlag.
 
 SÄKERHETSMODELL (granskning 2026-12-13; spärrarna nedan ska alla vara sanna samtidigt, annars körs ingenting):
   1. Claude körs utan verktyg (`--no-tools`), i en egen TOM arbetskatalog, med `--setting-sources ""` och
@@ -1508,7 +1515,7 @@ def cmd_uninstall(args: argparse.Namespace, platform_name: str = sys.platform, h
 # ----------------------------------------------------------------------------- kommandorad
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="kollega-worker", description="Låter ChatGPT fråga Claude Code på din maskin (utan verktyg).")
+    ap = argparse.ArgumentParser(prog="kollega-worker", description="Låter agenter fråga Claude Code (utan verktyg) eller Codex CLI på din maskin.")
     ap.add_argument("--version", action="version", version=f"kollega-worker {VERSION}")
     ap.add_argument("--target", choices=TARGETS, default=None,
                     help="vilken instans: claude (standard) eller codex. En installation = ett target; stop/resume gäller alla installerade")

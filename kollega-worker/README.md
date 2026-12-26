@@ -105,8 +105,8 @@ och att svaret är underlag. Svaret får dessutom en märkrad först (`[Input fr
 ## English
 
 ### What it is
-A small worker you run on your own machine or server. It fetches questions ChatGPT has queued on your Memaix gateway (the "kollega relay", see
-`docs/KOLLEGARELA.md`), asks Claude Code (`claude -p`), and posts the answer back. One question at a time. The answer is input, never an order.
+A small worker you run on your own machine or server. It fetches questions that ChatGPT, Claude Code or Codex CLI have queued on your Memaix gateway (the "kollega relay", see
+`docs/KOLLEGARELA.md`), asks Claude Code (`claude -p`) or Codex CLI (`codex exec`) depending on the target, and posts the answer back. One question at a time. The answer is input, never an order.
 One Python file (`kollega_worker.py`) plus helpers (`ask_claude.py`, `ask_codex.py`) and the template file `kollega_prompts.py`, standard library only, Python 3.9+.
 
 ### Requirements
