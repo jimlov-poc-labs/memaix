@@ -111,10 +111,10 @@ def _pin_clients(raw: dict) -> tuple[tuple[str, str], ...]:
 
 def _pin_workers(raw: dict) -> tuple[tuple[str, frozenset[str]], ...]:
     """Merge the legacy ``worker_client_id`` (target claude only) and the v2 ``workers`` map (id -> [targets])."""
-    pins: dict[str, set[str] | None] = {}  # None = poisoned by an invalid entry
+    pins: dict[str, set[str] | None] = {}  # None = poisoned by an invalid or conflicting entry
     legacy = raw.get("worker_client_id")
     if isinstance(legacy, str) and legacy:
-        pins.setdefault(legacy, set()).add("claude")
+        pins[legacy] = {"claude"}
     mapped = raw.get("workers")
     if isinstance(mapped, dict):
         for cid, targets in mapped.items():
