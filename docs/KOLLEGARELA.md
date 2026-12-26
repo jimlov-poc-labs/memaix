@@ -1,22 +1,88 @@
-# Kollegarelä: ChatGPT frågar Claude Code, drift och återställning
+# Kollegarelä: agenter frågar varandra via en gemensam kö, drift och återställning
 
-Status: **på och i drift sedan 2026-12-13.** Arbetaren på iMacen körs som launchd-tjänst `se.jimlov.kollega-worker`, och ChatGPT-klienten är pinnad i `kollega.allowed_client_ids`. Design och granskning:
+Status: **på och i drift sedan 2026-12-13 (kontrakt v1).** Kontrakt v2 (duplex, två mottagare, policymatris, se nedan) är byggt i gatewayn
+(skiva S2 i planen `plan/kollega-paket-2026-12-26`) men inte driftsatt; arbetarna för `codex` och instruktionsmallarna per `mode` hör till andra skivor. Arbetaren på iMacen körs som launchd-tjänst `se.jimlov.kollega-worker`, och ChatGPT-klienten är pinnad i `kollega.allowed_client_ids`. Design och granskning:
 `~/tools/duet/docs/kollegarela-design.md` och `kollegarela-granskning-2026-12-13.md` (granskningen har företräde).
 
 ## Vad det är
-Två MCP-verktyg för ChatGPT, `kollega_ask` (lägger frågan i kön och svarar direkt med ett jobb-id, väntar aldrig) och
+Två MCP-verktyg, `kollega_ask` (lägger frågan i kön och svarar direkt med ett jobb-id, väntar aldrig) och
 `kollega_result(id)`. Frågan hämtas av en arbetare på iMacen via två REST-vägar, `GET /api/kollega/next` (long-poll) och
 `POST /api/kollega/answer/{id}` (svar, eller `status: "working"` som hjärtslag). Arbetaren är medvetet **inte** ett MCP-verktyg,
 så ChatGPT kan aldrig förfalska ett svar. Kön är en egen SQLite-fil, `/data/memaix-kollega.db` (rättigheter 600).
 Svaret är underlag, aldrig en order. Webbvägen kör Claude helt utan verktyg (`ask_claude.py --no-tools`).
 
+## Kontrakt v2 (duplex: en kö, två mottagare)
+Bakåtkompatibelt: ett v1-anrop (bara `topic` + `question`) är `mode: ask`, `target: claude`, utan tråd, med samma beteende som förut.
+
+`kollega_ask(topic, question, target="claude"|"codex", mode="ask"|"review"|"second_opinion"|"discuss", thread_id?, context?, expected_output?, idempotency_key?, conversation_id?)`
+svarar direkt `{id, thread_id, status, target, mode, note}` (väntar aldrig). `kollega_result(id)` ger `{id, status, target, mode, thread_id, thread_turns_left,
+thread_expires_at, answer?, err?, note?}`; `status` är queued, claimed, done, failed eller expired.
+- `topic`: `[a-z0-9][a-z0-9-]{0,39}` (v1-regeln behålls). `question` max 4000 tecken, `context` max 20000, `expected_output` max 500.
+- Kontrolltecken (utom tab, radbrytning, CR), lösa surrogater och dubbelriktade styrtecken nekas (`bad_chars`). Hemlighetsskanning av alla tre textfält:
+  kända nyckelformer, JWT, privata nycklar, `password=`-liknande tilldelningar nekas med `secret_suspected`, och texten lagras inte. Skanningen är en hjälp, inte en garanti.
+- `thread_id`: utelämnad = ny tråd (servern skapar 32 hex). Satt = fortsätt: samma ägare, samma klient, samma topic och samma target, annars `not_found`.
+  Högst 4 fråga/svar-par (`thread_full`), inget jobb får vara öppet i tråden (`thread_busy`), och tråden dör 1 h efter senaste aktivitet (`thread_expired`).
+- `idempotency_key`: bunden till ägare, klient och en hash av hela begäran (topic, tråd, target, mode, fråga, context, expected_output, roll). Samma nyckel och annan hash
+  ger `idempotency_conflict`; samma begäran ger tillbaka samma id utan nytt jobb. Nyckeln returnerar aldrig ett svar.
+- `mode`: `ask`, `review`, `second_opinion` stöds. `discuss` är ett giltigt värde men nekas med `mode_not_supported` tills båda mottagarna körs i drift.
+  Fasta instruktionsmallar per mode hör till ARBETAREN; gatewayn bär bara data och bygger aldrig en prompt.
+- Arbetaren får vid hämtning `id, topic, question, target, mode, thread_id, turn, context, expected_output, sender_role, deadline, claim_token`.
+  **Kontrakt mot arbetaren:** verktygspolicyn härleds ur `sender_role`, inte ur något annat. `web` betyder indata utifrån och körs utan verktyg.
+- Inte byggt i S2 (kvar): `structured`/`responses[]` med agent och modell, `wait_ms`, `kollega_cancel`, `target: both`.
+
+### Policymatris (vem får rikta sig mot vem)
+Avsändarens roll är pinnad i konfigen per klient-id (`kollega.clients`) och avgörs av den verifierade tokenklienten, aldrig av en parameter.
+Allt som inte står i tabellen nekas. En obekant, opinnad, ogiltig eller dubbelt pinnad roll nekas (`AccessDenied`, fast text).
+
+| Roll (klient) | target `claude` | target `codex` |
+|---|---|---|
+| `web` (ChatGPT i webbläsaren, indata utifrån) | tillåtet (körs utan verktyg) | **nekas**: `target_forbidden_for_sender` |
+| `claude_code` (lokal) | nekas (självslinga) | tillåtet |
+| `codex_cli` (lokal) | tillåtet | nekas (självslinga) |
+| obekant / opinnad / ogiltig | nekas | nekas |
+
+Skälet: `codex` körs med full åtkomst på användarens maskin. Text som ChatGPT läst på webben får aldrig kunna styra den, därför når bara lokala, pinnade klienter `codex`.
+Samma matris gäller i andra änden: en arbetare hämtar bara jobb vars avsändarroll matrisen låter rikta sig mot arbetarens target (`claim` kontrollerar det om), och
+`kollega_result` visar inget jobb som rollen inte längre får rikta sig mot.
+
+Ägande: exakt en ägare som i v1. Jobb och trådar tillhör (ägare, klient): ett id eller en tråd från en annan ägare eller klient är `not_found`, som ett saknat id.
+
+### En kö, en arbetare per target
+`GET /api/kollega/next?target=claude|codex` hämtar bara jobb för det targetet; `answer` och hjärtslag är bundna till jobbets target. Arbetarens service-klient har en tillåten
+target-lista i konfigen (`kollega.workers`), och ett target utanför listan ger 403. Utelämnad `target` betyder `claude` (en v1-arbetare fungerar oförändrad) och kontrolleras mot samma lista,
+så en codex-arbetare som glömmer parametern nekas. Varje target har sin egen kanal i kön: en arbetare i taget per target, egen liveness (`worker_offline` per target) och egna tak.
+
+### Konfig (memaix.yaml, se `config/memaix.example.yaml`)
+```yaml
+kollega:
+  enabled: false                 # kill switch, exakt true krävs
+  owner_user: jimmy
+  clients:                       # klient-id -> roll
+    "<ChatGPT-klient>": web
+    "<Claude Code-klient>": claude_code
+    "<Codex CLI-klient>": codex_cli
+  workers:                       # arbetarens service-klient -> targets
+    "<claude-arbetare uuid>": [claude]
+    "<codex-arbetare uuid>": [codex]
+  max_open: 2                    # öppna jobb per ägare
+  daily_cap: 50
+  max_open_per_target: 2         # valfritt, default = max_open
+  daily_cap_per_target: 50       # valfritt, default = daily_cap
+```
+v1-formen (`allowed_client_ids` = roll `web`, `worker_client_id` = target `claude`) gäller fortfarande. En id som står med olika roller eller olika target-listor på två ställen nekas helt.
+
+### Migrering och driftsättning av v2 (ändrar schemat)
+Gatewayn migrerar `/data/memaix-kollega.db` på plats vid start (nya kolumner, nytt idempotensindex, ny tabell `kollega_worker_seen`; idempotent). Jobb som fanns vid uppgraderingen (v1-rader) saknar klient och roll:
+ingen kan läsa dem och ingen arbetare får dem, de förfaller som vanligt. Liveness-raden från v1 läses inte längre; arbetaren markeras levande vid sin första poll efter uppgraderingen.
+Konfig utan `clients`/`workers` fungerar som förut (v1-formen). Återställning: tidigare image läser den migrerade filen (nya kolumner har default).
+
 ## Spärrar (alla ska vara sanna samtidigt)
 - `memaix.yaml kollega.enabled` är exakt `true` (läses vid varje anrop; `false` stänger alla fyra vägar och ogiltigförklarar öppna jobb).
 - Exakt en ägare: `kollega.owner_user`, med explicit `owner`-grant på projektet `kollega` (admin räcker inte).
-- Exakt de klienter som står i `kollega.allowed_client_ids` (tom lista = av). Jämförs mot klient-id i den verifierade token.
+- Exakt de klienter som står i `kollega.clients` (eller v1-listan `allowed_client_ids`), var och en med en pinnad roll (tom = av). Jämförs mot klient-id i den verifierade token.
 - Arbetaren: en service-klient, `kollega.worker_client_id`, vars `tools` bara är `kollega_worker_poll`/`kollega_worker_answer`,
   vars `projects` bara är `kollega`, som agerar som en icke-admin med `collaborator`.
-- Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart), 6 frågor per minut och 40 per timme, ett jobb åt gången hos arbetaren, 16 KB svar.
+- Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart, och tak per target), 6 frågor per minut och 40 per timme per klient (samt 90 per minut per användare över alla klienter), ett jobb åt gången per target hos arbetaren, 16 KB svar.
 - Rensning: frågetext och svar rensas 1 h efter slutstatus, metadata efter 7 dagar (bakgrundsloop, varje minut).
 
 ## Driftsättning: checklista (genomförd 2026-12-13, kvar som referens vid ominstallation)
@@ -45,8 +111,12 @@ ChatGPT:s verktygstimeout, Claude-processens start- och svarstid, Hydras `aud` f
 och lämna falska svar till ett claimat jobb: därför kort token-livslängd, återkallning av klienten och svar som alltid behandlas som opålitliga.
 
 ## Kända risker
-- **L1, throttlade anrop skriver en auditrad var utan tak.** Strypta anrop skriver en auditrad var och har inget tak; en angripare med giltig token kan fylla auditloggen. Orsak: `check_rate` kastar inne i `fn` och `_audited` (server.py) loggar varje undantag. Riktig fix (egen ändring, ändrar beteende): gör hastighetskontrollen före `_audited`, som `_rl`.
-- **L5, disabled avslöjas före identitetskontroll.** Omkopplaren kontrolleras före arbetarens behörighet, så en giltig token från vem som helst får 503 "disabled" när funktionen är av. Det avslöjar att funktionen finns, inget mer.
-- **L7, en köad fråga kan löpa ut.** En fråga som köas medan arbetaren är upptagen med ett annat jobb kan löpa ut efter 5 minuter innan den hinner hämtas. Ställ om frågan.
-- **L8, hastighetsbegränsaren ligger i minnet.** Den nollställs vid varje deploy eller omstart. De hårda taken (öppna jobb, dagstak) ligger i SQLite och överlever.
+- **L1, throttlade anrop fyllde auditen utan tak: ÅTGÄRDAT i v2.** Hastighetskontrollen sker nu i verktygsfunktionerna före `_audited`, så ett strypt anrop skriver ingen auditrad.
+  Dessutom finns en gemensam hink per användare över alla klienter, eftersom öppen klientregistrering annars låter en angripare multiplicera hinkarna. Kvar: ett anrop som passerar strypningen men nekas skriver en rad (högst 40 per timme och klient).
+- **L5, disabled avslöjades före identitetskontroll: ÅTGÄRDAT i v2.** Identiteten kontrolleras först, både på MCP-vägen och på arbetarvägarna; bara en fullt identifierad ägare (eller autentiserad arbetare) får veta att funktionen är avstängd, alla andra får samma fasta nekande. Följd: en ägare utan pinnad klient ser `denied`, inte `disabled`.
+- **L7, en köad fråga kunde löpa ut: ÅTGÄRDAT genom tid och kanaler.** Köad-TTL är nu 1200 s (hård deadline 1080 s + 120 s marginal), så ett jobb som väntar på ett upptaget jobb av samma target hinner få sin tur; target-kanalerna blockerar inte varandra.
+  Arbetarens lease är oförändrad: 120 s, förnyas av hjärtslag, aldrig förbi den hårda deadlinen räknad från hämtningen. Ett jobb som ändå väntar längre blir synligt `expired`, aldrig tyst borta.
+- **L8, hastighetsbegränsaren ligger i minnet: DOKUMENTERAD, inte ändrad.** Den nollställs vid varje deploy eller omstart. De hårda taken (öppna jobb, dygnstak, per target, trådar) ligger i SQLite och överlever.
+  Vill man ha strypningen över omstarter: `MEMAIX_RATELIMIT_BACKEND=sqlite` (gatewayns delade backend, se `safety/rate_limit.py`).
+- **Ny i v2, `codex` med full åtkomst.** Spärren mot att webbindata styr `codex` är policymatrisen ovan; den gäller bara så länge klientpinningen i konfigen stämmer. Pinna aldrig webbkopplingen (ChatGPT i webbläsaren) som `claude_code` eller `codex_cli`.
 - **`claude` ligger under nvm.** Launchd har inte nvm i PATH, så arbetarens launchd-plist MÅSTE sätta `PATH` så att `claude` hittas, annars startar arbetaren men varje körning faller.

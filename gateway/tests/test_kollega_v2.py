@@ -269,6 +269,24 @@ def test_claim_hands_out_only_roles_the_matrix_allows_for_the_target(v2):
     assert v2.store.claim(hash_token("x"), target="claude", owner="someone-else", roles={"web"}) is None
 
 
+def test_claim_filters_on_target_by_itself_not_only_through_the_roles(v2):
+    # roles passed on purpose too wide: the target filter alone must keep a codex job away from the claude lane
+    v2.store.enqueue(
+        "jimmy", "t1", None, "q", None, max_open=9, daily_cap=9, client_id=CLAUDE_CODE, sender_role="claude_code", target="codex"
+    )
+    wide = {"web", "claude_code", "codex_cli"}
+    assert v2.store.claim(hash_token("x"), target="claude", owner="jimmy", roles=wide) is None
+    assert v2.store.claim(hash_token("x"), target="codex", owner="jimmy", roles=wide) is not None
+    # an older job of the other target must not starve the lane either (the select, not only the update, filters)
+    base = {"max_open": 9, "daily_cap": 9}
+    v2.store.enqueue(
+        "jimmy", "t1", None, "q", None, client_id=CLAUDE_CODE, sender_role="claude_code", target="codex", now=time.time() - 50, **base
+    )
+    new = v2.store.enqueue("jimmy", "t1", None, "q", None, client_id=CHATGPT, sender_role="web", target="claude", **base)
+    got = v2.store.claim(hash_token("y"), target="claude", owner="jimmy", roles=wide)
+    assert got is not None and got["id"] == new["id"]
+
+
 def test_target_lanes_do_not_block_each_other_but_each_is_one_at_a_time(v2):
     ask(CHATGPT)
     ask(CODEX_CLI)
