@@ -137,13 +137,31 @@ onboarding:
 # and a duplicated key silently keeps the last one.
 # require_files: true
 
-# Kollegarelä (docs/KOLLEGARELA.md). OFF unless `enabled` is the real boolean true. Read on every call, so
-# `enabled: false` is the kill switch (no restart); it also invalidates every open job. An empty or missing
-# `allowed_client_ids` means the tools are off, never open.
+# Kollegarelä (docs/KOLLEGARELA.md), contract v2. OFF unless `enabled` is the real boolean true. Read on every call, so
+# `enabled: false` is the kill switch (no restart); it also invalidates every open job. No pinned client = off, never open.
+# Every sender client is pinned to ONE role; the role comes from the verified token client, never from a request:
+#   web          ChatGPT in the browser (input from outside). May only address `claude` (run WITHOUT tools).
+#   claude_code  local Claude Code. May only address `codex`.
+#   codex_cli    local Codex CLI. May only address `claude`.
+# An id with an unknown role gets no role and is refused, and so does an id that the legacy `allowed_client_ids` and
+# `clients` disagree about. A key written TWICE inside `clients:` is NOT detected: YAML silently keeps the LAST row, so
+# write each client id exactly once (a client can only ever have one role).
+# NEVER pin the web connection (ChatGPT in the browser) as claude_code or codex_cli: that role would let outside web
+# input address `codex`, which runs with full access. Do not pin `codex_cli` until a Codex worker exists: today's worker
+# always runs `--prefix gpt`, shares a Claude session with the web role on the same topic and silently drops `context`/`mode`.
 # kollega:
 #   enabled: false
 #   owner_user: jimmy                      # exactly one user (needs an explicit owner grant on project kollega)
-#   allowed_client_ids: ["<ChatGPT Hydra client id>"]   # exactly the connection that may ask
-#   worker_client_id: "<worker Hydra client uuid>"      # the one service client for /api/kollega/*
+#   clients:                               # sender client id -> role
+#     "<ChatGPT Hydra client id>": web
+#     "<Claude Code Hydra client id>": claude_code
+#     "<Codex CLI Hydra client id>": codex_cli
+#   # allowed_client_ids: ["<id>"]         # v1 form, still accepted: each id gets the role `web`
+#   workers:                               # worker service client uuid -> the targets it may fetch jobs for
+#     "<claude worker uuid>": [claude]
+#     "<codex worker uuid>": [codex]
+#   # worker_client_id: "<uuid>"           # v1 form, still accepted: that worker serves target `claude` only
 #   max_open: 2                            # open jobs per owner
 #   daily_cap: 50                          # jobs per owner and UTC day
+#   max_open_per_target: 2                 # optional, defaults to max_open (counted per target)
+#   daily_cap_per_target: 50               # optional, defaults to daily_cap

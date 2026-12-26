@@ -35,6 +35,8 @@ ISS = AUD = "https://mcp.example.test"
 _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 QUESTION = "HEMLIG-FRAGETEXT-4711"
 
+PINS = ((CHATGPT, "web"),)  # the pinning of the default rig, as claim() wants it
+
 ON = {"enabled": True, "owner_user": "jimmy", "allowed_client_ids": [CHATGPT], "worker_client_id": WORKER}
 
 
@@ -75,7 +77,7 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setenv("MEMAIX_TRANSPORT", "http")
     monkeypatch.setattr(config, "load", lambda: {"memaix": cfg, "acl": {}, "brand": {}})
     server._rate_limiter._reset()
-    kw._polling = False
+    kw._polling.clear()
     verifier = HydraTokenVerifier("http://jwks.invalid/jwks.json", ISS, [AUD, AUD + "/"])
     verifier._jwks_client = SimpleNamespace(get_signing_key_from_jwt=lambda t: SimpleNamespace(key=_KEY.public_key()))
     monkeypatch.setattr(server.mcp, "_token_verifier", verifier, raising=False)
@@ -140,13 +142,13 @@ def test_ask_returns_at_once_without_waiting(rig):
     ],
 )
 def test_everyone_else_is_denied(rig, fn, who):
-    job = rig.store.enqueue("jimmy", "t1", None, "q", None, max_open=5, daily_cap=5)
+    job = rig.store.enqueue("jimmy", "t1", None, "q", None, max_open=5, daily_cap=5, client_id=CHATGPT, sender_role="web")
     with pytest.raises(AccessDenied):
         if fn == "ask":
             ask(**who)
         else:
             result(job["id"], **who)
-    assert rig.store.get(job["id"], "jimmy")["status"] == "queued"
+    assert rig.store.get(job["id"], "jimmy", CHATGPT)["status"] == "queued"
 
 
 @pytest.mark.parametrize("ids", [[], None, "chatgpt", [""], [1, None]])
@@ -177,7 +179,7 @@ def test_other_project_and_disabled_owner_are_denied(rig):
 
 
 def test_result_of_foreign_or_missing_job_is_the_same_error(rig):
-    foreign = rig.store.enqueue("carol", "t1", None, "q", None, max_open=5, daily_cap=5)
+    foreign = rig.store.enqueue("carol", "t1", None, "q", None, max_open=5, daily_cap=5, client_id=CHATGPT, sender_role="web")
     with pytest.raises(KollegaError, match="not_found"):
         result(foreign["id"])
     with pytest.raises(KollegaError, match="not_found"):
@@ -210,7 +212,7 @@ def test_switch_off_invalidates_open_jobs_and_blocks_all_four_paths(rig):
     rig.cfg["kollega"]["enabled"] = False
     with pytest.raises(KollegaError, match="disabled"):
         result(queued)
-    assert rig.store.get(queued, "jimmy")["status"] == "expired"
+    assert rig.store.get(queued, "jimmy", CHATGPT)["status"] == "expired"
     tok = {"Authorization": f"Bearer {mint(WORKER)}"}
     assert rig.client.get("/api/kollega/next?wait=0", headers=tok).status_code == 503
     body = {"claim_token": "x" * 10, "status": "ok", "answer": "a"}
@@ -287,7 +289,7 @@ def test_worker_offline_queues_nothing(rig):
     rig.store.touch_worker(time.time() - 600)
     with pytest.raises(KollegaError, match="worker_offline"):
         ask()
-    assert rig.store.claim(hash_token("x")) is None
+    assert rig.store.claim(hash_token("x"), target="claude", owner="jimmy", roles={"web"}, pins=PINS) is None
 
 
 def test_idempotency_key_binds_to_request_and_never_returns_an_answer(rig):
@@ -327,9 +329,9 @@ def test_tools_are_registered_as_internal_for_the_capability_check():
 def test_policy_parse_fails_closed():
     assert not policy.parse(None).enabled
     assert not policy.parse({"enabled": "true"}).enabled
-    assert policy.parse({"enabled": True}).client_ids == ()
+    assert policy.parse({"enabled": True}).clients == ()
     assert policy.parse({"enabled": True, "max_open": True}).max_open == policy.DEFAULT_MAX_OPEN
-    assert not policy.client_pinned(policy.parse({"enabled": True}), "anything")
+    assert policy.parse({"enabled": True}).role_of("anything") == ""
 
 
 def test_tool_functions_use_constant_time_compare():
@@ -361,7 +363,7 @@ def test_worker_service_client_has_no_mcp_tools_and_cannot_call_kollega_ask(rig)
     )
     out = _mcp(WORKER, req)
     assert out.isError is True
-    assert rig.store.claim(hash_token("x")) is None
+    assert rig.store.claim(hash_token("x"), target="claude", owner="jimmy", roles={"web"}, pins=PINS) is None
 
 
 # ---------------------------------------------------------------- REST: the bearer chain
@@ -435,7 +437,7 @@ def test_poll_only_client_cannot_answer_and_missing_pin_is_off(rig):
     assert nxt(rig, "svc-poll-only").status_code == 204
     assert answer(rig, "a" * 32, "x" * 10, sub="svc-poll-only").status_code == 403
     rig.cfg["kollega"]["worker_client_id"] = ""
-    assert nxt(rig).status_code == 503
+    assert nxt(rig).status_code == 403  # no configured worker: refused as unauthorised, even with the feature on
 
 
 def test_rate_limit_comes_before_authorisation(rig):
@@ -444,11 +446,11 @@ def test_rate_limit_comes_before_authorisation(rig):
 
 
 def test_second_concurrent_poll_is_refused(rig):
-    kw._polling = True
+    kw._polling.add("claude")
     try:
         assert nxt(rig).status_code == 429
     finally:
-        kw._polling = False
+        kw._polling.clear()
     assert nxt(rig).status_code == 204
 
 

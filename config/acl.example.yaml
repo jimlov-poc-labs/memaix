@@ -46,6 +46,7 @@ users:
 #   service_clients:
 #     <worker Hydra client uuid>: {acts_as: kollega-worker, tools: [kollega_worker_poll, kollega_worker_answer], projects: [kollega]}
 #   projects: kollega: {}
+# One worker service client per target (claude, codex), each listed under `kollega.workers` in memaix.yaml with its targets.
 
 projects:
   acme:
