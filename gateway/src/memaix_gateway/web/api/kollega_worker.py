@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """REST routes for the kollegarelä worker (NOT MCP tools, so ChatGPT can never forge an answer):
 
-  GET  /api/kollega/next              long-poll, hands out one queued job
+  GET  /api/kollega/next?target=...   long-poll, hands out one queued job for THAT target (default claude)
   POST /api/kollega/answer/{id}       the answer (status ok|error), or a heartbeat (status working)
 
 Same bearer chain as the upload route (web/api/files_upload.py, which supplies _authenticate): valid Hydra JWT with
@@ -9,7 +9,13 @@ aud and exp, then the subject must be the ONE service client pinned in memaix.ya
 ``tools`` are only the two pseudo-tools below and whose ``projects`` are only ``kollega``, acting as a non-admin
 collaborator. Rate limit per subject BEFORE authorisation. The kill switch is read on every request and on every
 turn of the long-poll; when it is off nothing is handed out or accepted and open jobs are invalidated. Errors carry a
-short code only, never content."""
+short code only, never content.
+
+Targets: the worker's service client has an allowed-target list in the config (``kollega.workers`` or the legacy
+``worker_client_id`` = claude only). ``?target=`` must be one of them, else 403; a missing ``target`` means ``claude``
+(so a v1 worker keeps working) and is checked against the same list, so a codex-only worker that forgets the parameter is
+refused rather than served. Heartbeat and answer are bound to the job's target the same way. Identity is checked BEFORE
+the kill switch (L5): an unauthorised caller gets 403 whether the feature is on or off."""
 
 from __future__ import annotations
 
@@ -37,7 +43,8 @@ RATE_LIMIT = 60  # per subject and route, per window
 RATE_WINDOW_S = 60
 MAX_BODY_BYTES = 64 * 1024
 _POLL_STEP_S = 1.0
-_polling = False  # one long-poll at a time (set and cleared with no await in between check and set)
+DEFAULT_TARGET = "claude"
+_polling: set[str] = set()  # targets with a long-poll in flight: one per target (checked and set with no await between)
 
 
 def _audit(user: str, ok: bool, msg: str) -> None:
@@ -47,12 +54,14 @@ def _audit(user: str, ok: bool, msg: str) -> None:
         logger.exception("kollega worker audit write failed")
 
 
-def _authorise(acl: Acl, access, tool: str, cfg: policy.KollegaConfig) -> ServiceClient:
+def _authorise(acl: Acl, access, tool: str, cfg: policy.KollegaConfig) -> tuple[ServiceClient, frozenset[str]]:
+    """The worker identity. Returns the service client and the targets it may serve (never empty)."""
     sc = acl.service_client(access.subject)
     if sc is None:
         raise _Deny("forbidden", 403, f"subject {access.subject} is not a service client")
-    if not policy.same(sc.client_id, cfg.worker_client_id):
-        raise _Deny("forbidden", 403, "service client is not the configured kollega worker")
+    targets = cfg.worker_targets(sc.client_id)
+    if not targets:
+        raise _Deny("forbidden", 403, "service client is not a configured kollega worker")
     if tool not in sc.tools or sc.tools - WORKER_TOOLS:
         raise _Deny("forbidden", 403, f"service client {sc.client_id} must hold only the kollega worker tools")
     if sc.projects != frozenset({policy.PROJECT}):
@@ -63,32 +72,36 @@ def _authorise(acl: Acl, access, tool: str, cfg: policy.KollegaConfig) -> Servic
         acl.enforce(sc.acts_as, policy.PROJECT, "collaborator")
     except AccessDenied as exc:
         raise _Deny("forbidden", 403, str(exc)) from exc
-    return sc
+    return sc, targets
 
 
-def _check_enabled() -> policy.KollegaConfig:
-    """The kill switch. Off: open jobs are invalidated and the request is refused with 503."""
-    cfg = policy.load_config()
-    if not cfg.enabled or not cfg.worker_client_id:
+def _check_enabled(cfg: policy.KollegaConfig | None = None) -> policy.KollegaConfig:
+    """The kill switch. Off: open jobs are invalidated and the request is refused with 503. Called AFTER the identity
+    check on the request path, and at every turn of a long-poll."""
+    cfg = policy.load_config() if cfg is None else cfg
+    if not cfg.enabled:
         expire_if_exists(_server()._kollega_path())
         raise _Deny("disabled", 503, "denied: disabled", headers={"Retry-After": "60"})
     return cfg
 
 
-async def _gate(request: Request, tool: str, rate_key: str) -> tuple[ServiceClient, policy.KollegaConfig]:
+async def _gate(request: Request, tool: str, rate_key: str) -> tuple[ServiceClient, policy.KollegaConfig, frozenset[str]]:
     access = await _authenticate(request)
     # Per verified subject and BEFORE authorise (a valid but unauthorised token can't flood anything).
     if not _server()._rate_limiter.check(f"{rate_key}:{access.subject}", RATE_LIMIT, RATE_WINDOW_S):
         raise _Deny("rate_limited", 429, log_audit=False)
-    cfg = _check_enabled()
+    cfg = policy.load_config()
+    if not cfg.enabled:
+        expire_if_exists(_server()._kollega_path())  # housekeeping for any caller, reveals nothing
     try:
-        sc = _authorise(_server()._get_acl(), access, tool, cfg)
+        sc, targets = _authorise(_server()._get_acl(), access, tool, cfg)
     except _Deny as deny:
         if deny.status == 403:
             # Subject and reason only, never request content.
             logger.warning("kollega worker denied: subject=%r reason=%r", access.subject, deny.audit)
         raise
-    return sc, cfg
+    _check_enabled(cfg)  # identity first (L5): only an authorised worker is told the switch is off
+    return sc, cfg, targets
 
 
 def _deny_response(deny: _Deny, user: str) -> JSONResponse:
@@ -100,7 +113,6 @@ def _deny_response(deny: _Deny, user: str) -> JSONResponse:
 
 
 async def api_kollega_next(request: Request) -> Response:
-    global _polling
     user = "-"
     try:
         try:
@@ -108,15 +120,19 @@ async def api_kollega_next(request: Request) -> Response:
         except ValueError as exc:
             raise _Deny("bad_wait", 400) from exc
         wait = max(0, min(wait, MAX_WAIT_S))
-        sc, _cfg = await _gate(request, POLL_TOOL, "kollega_next")
+        sc, cfg, targets = await _gate(request, POLL_TOOL, "kollega_next")
         user = sc.acts_as
-        if _polling:
+        target = request.query_params.get("target", DEFAULT_TARGET)
+        # The requested target must be one of THIS worker's configured targets (also when it is the default).
+        if target not in targets:
+            raise _Deny("forbidden", 403, f"service client {sc.client_id} may not serve the requested target")
+        if target in _polling:
             raise _Deny("busy", 429, "denied: second concurrent poll", headers={"Retry-After": "5"})
-        _polling = True
+        _polling.add(target)
         try:
-            return await _poll(user, wait)
+            return await _poll(user, wait, target, cfg.owner)
         finally:
-            _polling = False
+            _polling.discard(target)
     except _Deny as deny:
         return _deny_response(deny, user)
     except Exception:  # noqa: BLE001
@@ -124,18 +140,19 @@ async def api_kollega_next(request: Request) -> Response:
         return _err("internal_error", 500)
 
 
-async def _poll(user: str, wait: int) -> Response:
+async def _poll(user: str, wait: int, target: str, owner: str) -> Response:
     store = _server()._get_kollega()
-    await asyncio.to_thread(store.touch_worker)
+    await asyncio.to_thread(lambda: store.touch_worker(target=target))
+    roles = policy.roles_for_target(target)  # only jobs from roles the send matrix lets address this target
     deadline = time.monotonic() + wait
     while True:
         _check_enabled()  # every turn: a switch flipped mid-poll stops the hand-out
         token = secrets.token_urlsafe(24)
-        job = await asyncio.to_thread(store.claim, hash_token(token))
+        job = await asyncio.to_thread(lambda: store.claim(hash_token(token), target=target, owner=owner, roles=roles))
         if job is not None:
             _audit(user, True, f"claimed job {job['id']}")
             return JSONResponse(
-                {"id": job["id"], "topic": job["topic"], "question": job["question"], "claim_token": token, "deadline": job["deadline"]},
+                {**job, "claim_token": token},
                 headers={"Cache-Control": "no-store"},
             )
         if time.monotonic() >= deadline:
@@ -194,7 +211,7 @@ async def api_kollega_answer(request: Request) -> Response:
     user = "-"
     job_id = request.path_params.get("id", "")
     try:
-        sc, _cfg = await _gate(request, ANSWER_TOOL, "kollega_answer")
+        sc, _cfg, targets = await _gate(request, ANSWER_TOOL, "kollega_answer")
         user = sc.acts_as
         if not isinstance(job_id, str) or not ID_RE.fullmatch(job_id):
             raise _Deny("not_found", 404)
@@ -204,7 +221,7 @@ async def api_kollega_answer(request: Request) -> Response:
         digest = hash_token(token)
         try:
             if status == "working":
-                if not await asyncio.to_thread(store.heartbeat, job_id, digest):
+                if not await asyncio.to_thread(lambda: store.heartbeat(job_id, digest, targets=targets)):
                     raise KollegaError("conflict")
                 return JSONResponse({"status": "working"}, headers={"Cache-Control": "no-store"})
             if status == "ok":
@@ -212,7 +229,7 @@ async def api_kollega_answer(request: Request) -> Response:
             else:
                 err = answer if ERR_RE.fullmatch(answer) else "error"
             outcome = await asyncio.to_thread(
-                lambda: store.complete(job_id, digest, ok=status == "ok", answer=answer if status == "ok" else None, err=err)
+                lambda: store.complete(job_id, digest, ok=status == "ok", answer=answer if status == "ok" else None, err=err, targets=targets)
             )
         except KollegaError as exc:
             raise _Deny("conflict", 409, f"refused answer for job {job_id}: {exc.code}") from exc
