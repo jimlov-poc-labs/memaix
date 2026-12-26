@@ -44,7 +44,8 @@ Konfigen innehåller bara sökvägen till hemlighetsfilen, aldrig hemligheten. M
 
 ### Vad som lämnar maskinen
 - Bara **utgående https** till din gateway: token-begäran (med klient-id och hemlighet i Authorization-huvud), poll efter nästa fråga, hjärtslag och svar. Arbetaren öppnar ingen port.
-- Frågan körs av Claude Code, som själv pratar med Anthropic enligt din inloggning. Frågetexten går alltså dit. Det är den enda vägen frågan tar utöver din gateway.
+- **Claude-arbetaren:** frågan körs av Claude Code, som själv pratar med Anthropic enligt din inloggning. Frågetexten går alltså dit. Det är den enda vägen frågan tar utöver din gateway.
+- **Codex-arbetaren:** frågan körs av Codex CLI, som pratar med OpenAI enligt din inloggning. Frågetexten, och i `full`-läget alla filer Codex väljer att läsa, går alltså dit. Claude-arbetaren läser inga filer (se nedan), men Codex-arbetaren kan det.
 - Claude körs **utan verktyg**: `--tools ""`, ingen MCP, inga användar- eller projektinställningar, egen tom arbetskatalog. Eftersom `--tools ""` ensamt inte stoppar att Claude Code expanderar `@/sökväg` i frågan, eller kör en fråga som börjar med `/` som kommando, stängs även det: `CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, `--disable-slash-commands` och `--settings` som nekar Read. Claude kan inte läsa filer, köra kommandon eller nå nätet via verktyg. Svaret klipps till 16 KB.
 
 ### Säkerhetsspärrar (alla ska vara sanna, annars körs inget)
@@ -125,7 +126,7 @@ Files: config `~/.config/kollega-worker/config.json`, secret `~/.config/kollega-
 `setup` (flags `--claude-bin --base-url --client-id --secret-stdin --no-start`), `--check` (nothing is run; exit code 1 on any failure; the token exchange proves the credentials, not the gateway-side permissions), `stop` (kill switch: STOP file, running job aborted within ~30 s) and `resume`, `uninstall` (`--purge` also removes config, secret and state).
 
 ### What leaves the machine
-Only outbound HTTPS to your gateway (token request, poll, heartbeat, answer); no listening port. The question text is run by Claude Code, which talks to Anthropic under your login. Claude runs **without tools** (`--tools ""`, no MCP, no settings, own empty working directory), so it cannot read files, run commands or reach the network through tools. Answers are clipped to 16 KB.
+Only outbound HTTPS to your gateway (token request, poll, heartbeat, answer); no listening port. For the **Claude worker** the question text is run by Claude Code, which talks to Anthropic under your login; for the **Codex worker** it is run by Codex CLI, which talks to OpenAI under your login, and in `full` mode any file Codex chooses to read goes there too. The Claude worker runs **without tools** (`--tools ""`, no MCP, no settings, own empty working directory), so it cannot read files, run commands or reach the network through tools (the Codex worker is different, see below). Answers are clipped to 16 KB.
 
 ### Codex worker (target `codex`) and local clients
 One package, two targets; one installation = one `target`:
