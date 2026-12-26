@@ -61,6 +61,10 @@ def _value_looks_secret(value: str, quoted: bool) -> bool:
     a symbol in it (random-looking), or quoted and 12+ characters. Identifiers and type names (`string`,
     `get_access_token`, `process.env.TOKEN`) have neither digits nor symbols, so they pass."""
     value = value.rstrip(".!?:")  # sentence punctuation after a value in prose is not part of it
+    # A URL, a file path or a dotted attribute chain (`self.token_v2`, `process.env.TOKEN`) is code or a reference, not a
+    # secret value.
+    if re.match(r"(?i)https?://|[/~]|\./", value) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", value):
+        return False
     if len(value) < 8 or any(ch in _CODEISH for ch in value):
         return False
     if any(ch.isdigit() for ch in value) or any(ch in _SYMBOLS for ch in value):
@@ -70,8 +74,8 @@ def _value_looks_secret(value: str, quoted: bool) -> bool:
 
 def normalise(text: str) -> str:
     """The text as the scanner sees it: NFKC (fullwidth letters become ASCII) with every format character (Unicode
-    category Cf: zero-width space/joiner, soft hyphen, BOM, word joiner, tag characters ...) removed, so a key split
-    with invisible characters is still found. Only used for scanning: the stored text is exactly what was sent, so an
+    category Cf: zero-width space/joiner, soft hyphen, BOM, word joiner, tag characters ...) removed, so a key padded
+    with such invisible characters is still found (other tricks, such as homoglyphs, are not handled). Only used for scanning: the stored text is exactly what was sent, so an
     emoji sequence with a joiner still reaches the colleague intact."""
     return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
 
@@ -102,8 +106,9 @@ def scan_secret(text: str) -> None:
 
 
 def scan_fields(*fields: str | None) -> None:
-    """Scan every free-text field on its own AND all of them joined: a secret split over two fields (or hidden by what
-    the joining makes adjacent) is still caught. Empty and missing fields are skipped."""
+    """Scan every free-text field on its own AND all of them joined, so an assignment whose NAME ends one field and
+    whose VALUE starts the next is still seen. This is a help against careless pasting, not a guarantee: a key split
+    in the middle by the sender is not found. Empty and missing fields are skipped."""
     present = [f for f in fields if f]
     for text in present:
         scan_secret(text)

@@ -92,7 +92,7 @@ en oconfigurerad arbetare får 403 i stället för 503, och notisen i svaret är
 - Arbetaren: en service-klient, `kollega.worker_client_id`, vars `tools` bara är `kollega_worker_poll`/`kollega_worker_answer`,
   vars `projects` bara är `kollega`, som agerar som en icke-admin med `collaborator`.
 - Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart, och tak per target), ett jobb åt gången per target hos arbetaren, 16 KB svar.
-  Hastighet: en pinnad klient har bara egna hinkar (`kollega_ask` 6 per minut och 40 per timme, `kollega_result` 30 per minut och 40 per timme). Opinnade klienter har samma egna hinkar och delar dessutom en snäv
+  Hastighet: en pinnad klient har bara egna hinkar (`kollega_ask` 6 per minut och 40 per timme, `kollega_result` 30 per minut utan timtak, eftersom klienten pollar efter svar). Opinnade klienter har samma egna hinkar och delar dessutom en snäv
   gemensam hink per användare (20 per minut, 120 per timme), så ingen mängd registrerade främlingar kan låsa ute en pinnad klient.
 - Rensning: frågetext, `context`, `expected_output` och svar rensas 1 h efter slutstatus (de tre första direkt vid svar, utgång och kill switch), metadata efter 7 dagar (bakgrundsloop, varje minut).
 
@@ -124,7 +124,7 @@ och lämna falska svar till ett claimat jobb: därför kort token-livslängd, å
 ## Kända risker
 - **L1, throttlade anrop fyllde auditen utan tak: ÅTGÄRDAT i v2.** Hastighetskontrollen sker nu i verktygsfunktionerna före `_audited`, så ett strypt anrop skriver ingen auditrad.
   Öppen klientregistrering låter en angripare multiplicera hinkarna, så opinnade klienter delar en snäv gemensam hink per användare (20/min, 120/h) och pinnade klienter har bara egna hinkar (en tidigare gemensam hink på 90/min över alla klienter var i sig en DoS-yta mot de pinnade, och är borta).
-  Kvar: ett anrop som passerar strypningen men nekas skriver en auditrad. Per klient och timme är det högst 40 anrop (`kollega_ask`) respektive 40 (`kollega_result`), och för alla opinnade klienter tillsammans högst 120 per timme.
+  Kvar: ett anrop som passerar strypningen men nekas skriver en auditrad. Per pinnad klient och timme är det högst 40 anrop (`kollega_ask`) och för `kollega_result` högst 30 per minut, och för alla opinnade klienter tillsammans högst 120 per timme.
 - **L5, disabled avslöjades före identitetskontroll: ÅTGÄRDAT i v2.** Identiteten kontrolleras först, både på MCP-vägen och på arbetarvägarna; bara en fullt identifierad ägare (eller autentiserad arbetare) får veta att funktionen är avstängd, alla andra får samma fasta nekande. Följd: en ägare utan pinnad klient ser `denied`, inte `disabled`.
 - **L7, en köad fråga kunde löpa ut: ÅTGÄRDAT genom tid och kanaler.** Köad-TTL är nu 1200 s (hård deadline 1080 s + 120 s marginal), så ett jobb som väntar på ett upptaget jobb av samma target hinner få sin tur; target-kanalerna blockerar inte varandra.
   Arbetarens lease är oförändrad: 120 s, förnyas av hjärtslag, aldrig förbi den hårda deadlinen räknad från hämtningen. Ett jobb som ändå väntar längre blir synligt `expired`, aldrig tyst borta.

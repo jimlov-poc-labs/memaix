@@ -547,13 +547,14 @@ def test_throttle_keys_pinned_clients_have_no_shared_bucket():
     assert [k for k, *_ in seen] == ["kollega_ask:u:c", "kollega_ask_h:u:c"]
     seen.clear()
     tk.throttle(record, "u", "c", "kollega_result", pinned=False)
-    assert [k for k, *_ in seen] == ["kollega_result:u:c", "kollega_result_h:u:c", "kollega_unpinned:u", "kollega_unpinned_h:u"]
-    assert ("kollega_result_h:u:c", 40, 3600) in seen
+    assert [k for k, *_ in seen] == ["kollega_result:u:c", "kollega_unpinned:u", "kollega_unpinned_h:u"]
     assert ("kollega_unpinned:u", 20, 60) in seen
+    seen.clear()
+    tk.throttle(record, "u", "c", "kollega_result", pinned=True)  # a pinned client has NO hourly cap on result polling
+    assert [k for k, *_ in seen] == ["kollega_result:u:c"]
 
 
-@pytest.mark.parametrize("tool", ["kollega_ask", "kollega_result"])
-def test_hourly_cap_per_client_applies_to_both_tools(tool):
+def test_hourly_cap_per_client_applies_to_ask():
     hits: dict[str, int] = {}
 
     def fake(key, limit, window):  # only the hourly buckets count; the minute ones always pass
@@ -563,9 +564,22 @@ def test_hourly_cap_per_client_applies_to_both_tools(tool):
         return hits[key] <= limit
 
     for _ in range(40):
-        tk.throttle(fake, "u", "c", tool, pinned=True)
+        tk.throttle(fake, "u", "c", "kollega_ask", pinned=True)
     with pytest.raises(KollegaError, match="rate_limited"):
-        tk.throttle(fake, "u", "c", tool, pinned=True)
+        tk.throttle(fake, "u", "c", "kollega_ask", pinned=True)
+
+
+def test_pinned_client_can_poll_for_results_all_hour():
+    """The owner's own pinned client polls kollega_result every few seconds while it waits; an hourly cap would lock it
+    out for most of an hour (and the answer is purged after an hour)."""
+    hits: dict[str, int] = {}
+
+    def fake(key, limit, window):
+        hits[(key, window)] = hits.get((key, window), 0) + 1
+        return not (window == 3600 and hits[(key, window)] > 40)
+
+    for _ in range(360):  # one poll every 10 s for an hour
+        tk.throttle(fake, "u", "c", "kollega_result", pinned=True)
 
 
 def test_a_queued_job_survives_the_job_in_front_of_it_l7(v2):
@@ -930,3 +944,24 @@ def test_secret_scan_is_not_quadratic_on_long_hostile_input():
     for hostile in ("a" * 20000 + "token", "pass" * 5000, "token_" * 3300, "_" * 20000 + "=", "x" * 19990 + "token = "):
         screen.scan_fields(hostile)
     assert time.monotonic() - started < 3.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'TOKEN_URL = "https://auth.example.com/oauth/token"',
+        "token = self.token_v2",
+        "private_key_path = /etc/ssl/private/server.pem",
+        "api_key = process.env.API_KEY",
+        "secret_file = ./secrets/local.txt",
+    ],
+)
+def test_code_and_references_are_not_mistaken_for_secrets(text):
+    """Normal code in mode=review: URLs, paths and dotted attribute chains are references, not secret values."""
+    screen.scan_secret(text)
+
+
+@pytest.mark.parametrize("text", ["DB_PASSWORD=hunter2hunter2", 'password: "Xk9fQ2mZ7vLp"', "AWS_SECRET_ACCESS_KEY=abcd1234efgh5678"])
+def test_real_looking_assignments_are_still_refused(text):
+    with pytest.raises(KollegaError, match="secret_suspected"):
+        screen.scan_secret(text)
