@@ -75,8 +75,9 @@ def _value_looks_secret(value: str, quoted: bool) -> bool:
 def normalise(text: str) -> str:
     """The text as the scanner sees it: NFKC (fullwidth letters become ASCII) with every format character (Unicode
     category Cf: zero-width space/joiner, soft hyphen, BOM, word joiner, tag characters ...) removed, so a key padded
-    with such invisible characters is still found (other tricks, such as homoglyphs, are not handled). Only used for scanning: the stored text is exactly what was sent, so an
-    emoji sequence with a joiner still reaches the colleague intact."""
+    with such invisible characters is still found (other tricks, such as homoglyphs, are not handled). Only used for
+    scanning: the stored text is exactly what was sent, so an emoji sequence with a joiner still reaches the colleague
+    intact."""
     return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
 
 
