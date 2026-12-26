@@ -69,6 +69,7 @@ Läs i den ordning som passar din roll.
    · [SECRETS.md](SECRETS.md) — hemligheter: lagring (env/file/vault/kms), kryptering i vila, rotation, scrubbing.
 5. [AI-CLIENTS.md](AI-CLIENTS.md) — koppla in Claude, ChatGPT, Mistral m.fl.
    · [KOLLEGARELA.md](KOLLEGARELA.md) — ChatGPT frågar Claude Code via en kö (i drift): spärrar, driftsättningschecklista, återställning.
+   · [kollega-worker/README.md](../kollega-worker/README.md) — installerbar arbetare som kör Claude Code åt ChatGPT på din egen maskin (macOS/Linux): setup, `--check`, STOP, avinstallation.
    · [CHOOSE-YOUR-LLM.md](CHOOSE-YOUR-LLM.md) — **vilken LLM & hur** (beslutsguide för nedladdaren).
    · [ACCESS-MODES.md](ACCESS-MODES.md) — använda Memaix *utan* egen AI (server-modell, lokal modell, GUI).
    · [LOCAL-MODEL.md](LOCAL-MODEL.md) — lokal öppen modell: vilka modeller & hårdvara (utvärdering).
