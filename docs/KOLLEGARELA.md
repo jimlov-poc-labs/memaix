@@ -74,7 +74,12 @@ v1-formen (`allowed_client_ids` = roll `web`, `worker_client_id` = target `claud
 ### Migrering och driftsättning av v2 (ändrar schemat)
 Gatewayn migrerar `/data/memaix-kollega.db` på plats vid start (nya kolumner, nytt idempotensindex, ny tabell `kollega_worker_seen`; idempotent). Jobb som fanns vid uppgraderingen (v1-rader) saknar klient och roll:
 ingen kan läsa dem och ingen arbetare får dem, de förfaller som vanligt. Liveness-raden från v1 läses inte längre; arbetaren markeras levande vid sin första poll efter uppgraderingen.
-Konfig utan `clients`/`workers` fungerar som förut (v1-formen). Återställning: tidigare image läser den migrerade filen (nya kolumner har default).
+Konfig utan `clients`/`workers` fungerar som förut (v1-formen). Migreringen körs vid gatewayns start även när funktionen är avstängd, så den kräver Jimmys ja före driftsättning.
+Rekommenderad ordning: stäng av `kollega.enabled` först (öppna jobb ogiltigförklaras), kopiera `/data/memaix-kollega.db` som säkerhetskopia, driftsätt, slå på igen.
+**Återställning till v1-imagen är inte gratis:** v1 återskapar det unika idempotensindexet per ägare, och det misslyckas (`UNIQUE constraint failed`) så snart två klienter använt samma nyckel i en v2-databas;
+v1-koden ignorerar dessutom `target`. Återställ därför säkerhetskopian av databasfilen (eller radera filen, vilket kräver Jimmys ja) när du går tillbaka, och håll `kollega.enabled: false` tills det är gjort.
+Övriga beteendeändringar mot v1: köad-TTL 300 till 1200 s, resultat är begränsade till den klient som köade jobbet, en ägare utan pinnad klient ser `denied` i stället för `disabled`,
+en oconfigurerad arbetare får 403 i stället för 503, och notisen i svaret är omformulerad.
 
 ## Spärrar (alla ska vara sanna samtidigt)
 - `memaix.yaml kollega.enabled` är exakt `true` (läses vid varje anrop; `false` stänger alla fyra vägar och ogiltigförklarar öppna jobb).
@@ -82,7 +87,7 @@ Konfig utan `clients`/`workers` fungerar som förut (v1-formen). Återställning
 - Exakt de klienter som står i `kollega.clients` (eller v1-listan `allowed_client_ids`), var och en med en pinnad roll (tom = av). Jämförs mot klient-id i den verifierade token.
 - Arbetaren: en service-klient, `kollega.worker_client_id`, vars `tools` bara är `kollega_worker_poll`/`kollega_worker_answer`,
   vars `projects` bara är `kollega`, som agerar som en icke-admin med `collaborator`.
-- Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart, och tak per target), 6 frågor per minut och 40 per timme per klient (samt 90 per minut per användare över alla klienter), ett jobb åt gången per target hos arbetaren, 16 KB svar.
+- Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart, och tak per target), 6 frågor per minut och 40 per timme per klient (samt 90 per minut per användare över alla klienter, debiterat först när klientens egen hink släppt igenom anropet), ett jobb åt gången per target hos arbetaren, 16 KB svar.
 - Rensning: frågetext och svar rensas 1 h efter slutstatus, metadata efter 7 dagar (bakgrundsloop, varje minut).
 
 ## Driftsättning: checklista (genomförd 2026-12-13, kvar som referens vid ominstallation)
@@ -112,7 +117,7 @@ och lämna falska svar till ett claimat jobb: därför kort token-livslängd, å
 
 ## Kända risker
 - **L1, throttlade anrop fyllde auditen utan tak: ÅTGÄRDAT i v2.** Hastighetskontrollen sker nu i verktygsfunktionerna före `_audited`, så ett strypt anrop skriver ingen auditrad.
-  Dessutom finns en gemensam hink per användare över alla klienter, eftersom öppen klientregistrering annars låter en angripare multiplicera hinkarna. Kvar: ett anrop som passerar strypningen men nekas skriver en rad (högst 40 per timme och klient).
+  Dessutom finns en gemensam hink per användare över alla klienter (90/min), eftersom öppen klientregistrering annars låter en angripare multiplicera hinkarna. Avvägning: många registrerade klienter på ägarens konto kan tillsammans tömma den hinken och låsa ute de pinnade klienterna en stund. Kvar: ett anrop som passerar strypningen men nekas skriver en rad (högst 40 per timme och klient).
 - **L5, disabled avslöjades före identitetskontroll: ÅTGÄRDAT i v2.** Identiteten kontrolleras först, både på MCP-vägen och på arbetarvägarna; bara en fullt identifierad ägare (eller autentiserad arbetare) får veta att funktionen är avstängd, alla andra får samma fasta nekande. Följd: en ägare utan pinnad klient ser `denied`, inte `disabled`.
 - **L7, en köad fråga kunde löpa ut: ÅTGÄRDAT genom tid och kanaler.** Köad-TTL är nu 1200 s (hård deadline 1080 s + 120 s marginal), så ett jobb som väntar på ett upptaget jobb av samma target hinner få sin tur; target-kanalerna blockerar inte varandra.
   Arbetarens lease är oförändrad: 120 s, förnyas av hjärtslag, aldrig förbi den hårda deadlinen räknad från hämtningen. Ett jobb som ändå väntar längre blir synligt `expired`, aldrig tyst borta.
