@@ -17,7 +17,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kollega_worker as kw  # noqa: E402
 
-JOB = {"id": "b" * 32, "topic": "t1", "question": "Vad är 2+2?", "claim_token": "tok-" + "x" * 12}  # gitleaks:allow (påhittad testdata)
+JOB = {"id": "b" * 32, "topic": "t1", "question": "Vad är 2+2?", "target": "claude", "mode": "ask", "sender_role": "web", "claim_token": "tok-" + "x" * 12}  # gitleaks:allow (påhittad testdata)
 
 
 def make_exe(path, body="#!/bin/sh\necho 2.1.0\n"):
@@ -204,8 +204,8 @@ def test_assert_safe_cmd_is_the_last_line_of_defence_in_run_job(cfg, sandbox, mo
     """Om build_cmd av något skäl tappar --no-tools får processen inte startas (mutation: assert_safe_cmd borttagen)."""
     good = kw.build_cmd
 
-    def without_no_tools(topic, sb, c):
-        return [x for x in good(topic, sb, c) if x != "--no-tools"]
+    def without_no_tools(topic, sb, c, role="web"):
+        return [x for x in good(topic, sb, c, role) if x != "--no-tools"]
 
     monkeypatch.setattr(kw, "build_cmd", without_no_tools)
     gw = FakeGateway()
@@ -481,7 +481,7 @@ def test_dollar_is_doubled_only_in_execstart_not_in_environment(ready_cfg):
     cfg2 = kw.Config(**{**ready_cfg.__dict__, "config_path": "/home/a$b/config.json"})
     unit = kw.render_systemd_unit(cfg2, "/usr/bin/python3", "/opt/k$w/kollega_worker.py", "/home/a$b")
     lines = unit.splitlines()
-    assert 'ExecStart="/usr/bin/python3" "-I" "/opt/k$$w/kollega_worker.py" "run"' in lines
+    assert 'ExecStart="/usr/bin/python3" "-I" "/opt/k$$w/kollega_worker.py" "--target" "claude" "run"' in lines
     assert 'Environment="HOME=/home/a$b"' in lines
     assert 'Environment="KOLLEGA_CONFIG=/home/a$b/config.json"' in lines
 

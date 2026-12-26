@@ -18,7 +18,7 @@ import ask_claude  # noqa: E402
 import kollega_worker as kw  # noqa: E402
 
 ASK = kw.ASK
-JOB = {"id": "a" * 32, "topic": "t1", "question": "Vad är 2+2?", "claim_token": "tok-123456789"}  # gitleaks:allow (påhittad testdata, inte en hemlighet)
+JOB = {"id": "a" * 32, "topic": "t1", "question": "Vad är 2+2?", "target": "claude", "mode": "ask", "sender_role": "web", "claim_token": "tok-123456789"}  # gitleaks:allow (påhittad testdata, inte en hemlighet)
 
 
 class FakeGateway:
@@ -677,7 +677,7 @@ def test_heartbeat_in_the_air_when_the_job_finishes_never_kills(sandbox, cfg, mo
     gw = SlowGw()
     assert kw.run_job(gw, JOB, sandbox, "s", cfg, runner=lambda *a, **k: GroupProc(out="svar", hang=0.15), heartbeat_s=0.05) == "ok"
     assert killed == []
-    assert gw.finals()[0]["answer"] == "svar"
+    assert gw.finals()[0]["answer"].endswith("\nsvar")  # märkt som underlag, sedan svaret
 
 
 def test_stop_file_aborts_a_run_even_when_the_gateway_is_unreachable(sandbox, cfg, tmp_path, monkeypatch):
