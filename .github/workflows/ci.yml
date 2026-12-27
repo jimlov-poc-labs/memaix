@@ -76,6 +76,21 @@ jobs:
         working-directory: gateway
         run: python -m pytest -q tests_e2e
 
+  # Kollega-arbetaren är medvetet bara standardbibliotek: testerna körs här utan gatewayn installerad, så ett
+  # oavsiktligt beroende på något annat syns som ett importfel.
+  kollega-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Installera pytest (arbetaren i sig behöver inget)
+        run: pip install pytest
+      - name: Kollega-arbetarens tester
+        working-directory: kollega-worker
+        run: python -m pytest tests -q
+
   container-smoke:
     runs-on: ubuntu-latest
     steps:
@@ -104,7 +119,7 @@ jobs:
       # TODO: lägg image-scanning (t.ex. trivy/grype) när images byggs.
 
   release:
-    needs: [checks, e2e, container-smoke, sbom]
+    needs: [checks, e2e, kollega-worker, container-smoke, sbom]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

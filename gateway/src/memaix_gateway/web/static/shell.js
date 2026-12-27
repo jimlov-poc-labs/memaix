@@ -91,6 +91,8 @@
       if (badge) badge.textContent = role ? `${me.user} · ${role}` : me.user;
     }
     document.querySelectorAll('.nav-admin').forEach((el) => { el.hidden = !me.is_admin; });
+    // The relay owner is normally an admin; the page itself is guarded by the API (owner only, relay on).
+    document.querySelectorAll('.nav-kollega').forEach((el) => { el.hidden = !me.is_admin; });
     return me;
   }).catch(() => null);
 

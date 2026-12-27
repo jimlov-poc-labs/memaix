@@ -149,6 +149,9 @@ onboarding:
 # NEVER pin the web connection (ChatGPT in the browser) as claude_code or codex_cli: that role would let outside web
 # input address `codex`, which runs with full access. Do not pin `codex_cli` until a Codex worker exists: today's worker
 # always runs `--prefix gpt`, shares a Claude session with the web role on the same topic and silently drops `context`/`mode`.
+# Pairing: instead of writing `clients:` by hand, leave a new client unpinned. When it calls once it appears under
+# "Colleague relay" in the web UI (/app/kollega, owner only), where you approve it with an explicit role. Approvals are
+# stored in the queue database and read together with `clients:`; if the two disagree about a client it gets no role.
 # kollega:
 #   enabled: false
 #   owner_user: jimmy                      # exactly one user (needs an explicit owner grant on project kollega)

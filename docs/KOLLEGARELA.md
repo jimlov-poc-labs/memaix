@@ -48,6 +48,23 @@ markeras `expired` med felkod `denied` och innehållet rensas direkt. `kollega_r
 
 Ägande: exakt en ägare som i v1. Jobb och trådar tillhör (ägare, klient): ett id eller en tråd från en annan ägare eller klient är `not_found`, som ett saknat id.
 
+### Parkoppling: godkänn en ny klient med ett klick (skiva S4)
+I stället för att slå upp klient-id med `hydra list oauth2-clients` och skriva `kollega.clients` för hand kan ägaren godkänna en ny klient i webbgränssnittet.
+1. En **opinnad klient som tillhör ägaren** (t.ex. en nyregistrerad ChatGPT-koppling) anropar `kollega_ask` eller `kollega_result`. Den nekas som förut (`kollega: denied`), men klient-id:t noteras som **väntande**:
+   klient-id, först sedd, senast sedd och antal anrop. **Ingen frågetext sparas** (anropet nekas före kön). Visningsnamn sparas inte: Hydra-namnet är registrantens eget och slås inte upp på nekad väg, så sidan visar klient-id.
+   Bara ägarens egen, verifierade och ACL-kontrollerade klient noteras, och bara när `kollega.enabled: true`; en annan användare, en tjänsteklient eller ett avstängt relä lämnar inget spår.
+2. Ägaren öppnar **Kollegarelä** i webbgränssnittet (`/app/kollega`, i menyn för admin). Där visas väntande klienter, rollerna i klartext (med varning att webbkopplingen aldrig ska få `claude_code`/`codex_cli`)
+   och en rollväljare **utan förval**. **Godkänn** (efter en bekräftelseruta med rollens följder) eller **Avvisa** (glöm; klienten dyker upp igen om den anropar igen). Godkända klienter kan få ändrad roll eller tas bort på samma sida.
+3. Ett godkännande lagras i tabellen `kollega_pins` (ägare, roll, tid, vem som godkände) i kön `memaix-kollega.db`. `policy.load_config` läser **både** `kollega.clients`/`allowed_client_ids` och tabellen vid varje anrop.
+   Samma roll i båda är OK. **Olika roller för samma id nekar klienten helt** (fail closed), och ett id som står i `memaix.yaml` kan inte godkännas eller ändras i sidan (`pinned_in_config`): filen har företräde. Pins för en annan ägare än `owner_user` är overksamma.
+4. Ändrad roll eller borttagen pin gäller vid nästa anrop. Jobb som redan ligger köade under den gamla rollen markeras `expired`/`denied` direkt och texten rensas (och `claim` nekar dem ändå, eftersom den läser den nya kombinerade pinningen i varje poll-varv).
+5. Tak och livslängd: högst **20 väntande per ägare** (en full lista släpper nya id, den kastar ingen ut) och **7 dygn** utan nytt anrop (TTL tillämpas vid läsning, inte bara av städningen, så en gammal post kan aldrig godkännas).
+
+Skydd på sidan: bara en inloggad webbsession (signerad kaka) kan godkänna, **aldrig** ett MCP- eller bearer-anrop, så webbkopplingen kan inte godkänna sig själv. Användaren måste vara den konfigurerade ägaren med uttrycklig `owner`-grant
+(admin räcker inte), inte avstängd, och en admin-ägare måste ha giltig MFA-kaka som vid övriga adminskrivningar. Alla andra får samma 403 oavsett om reläet är på eller av. Skrivande anrop kräver dessutom en CSRF-token (hämtas av sidan med GET,
+bunden till användaren), `Origin` från samma värd och JSON-innehåll; övriga adminsidor förlitar sig på SameSite-kakan ensam. Varje ändring loggas (klient-id och roll). Funktionen är av tills `kollega.enabled: true`.
+**Schema:** två nya tabeller (`kollega_pending`, `kollega_pins`) skapas i `memaix-kollega.db` när gatewayn startar, även med funktionen avstängd. Det kräver Jimmys ja före driftsättning (som v2-migreringen).
+
 ### En kö, en arbetare per target
 `GET /api/kollega/next?target=claude|codex` hämtar bara jobb för det targetet; `answer` och hjärtslag är bundna till jobbets target. Arbetarens service-klient har en tillåten
 target-lista i konfigen (`kollega.workers`), och ett target utanför listan ger 403. Utelämnad `target` betyder `claude` (en v1-arbetare fungerar oförändrad) och kontrolleras mot samma lista,
@@ -95,21 +112,36 @@ en oconfigurerad arbetare får 403 i stället för 503, och notisen i svaret är
 ## Spärrar (alla ska vara sanna samtidigt)
 - `memaix.yaml kollega.enabled` är exakt `true` (läses vid varje anrop; `false` stänger alla fyra vägar och ogiltigförklarar öppna jobb).
 - Exakt en ägare: `kollega.owner_user`, med explicit `owner`-grant på projektet `kollega` (admin räcker inte).
-- Exakt de klienter som står i `kollega.clients` (eller v1-listan `allowed_client_ids`), var och en med en pinnad roll (tom = av). Jämförs mot klient-id i den verifierade token.
+- Exakt de klienter som står i `kollega.clients` (eller v1-listan `allowed_client_ids`) **eller som ägaren godkänt i webbgränssnittet** (tabellen `kollega_pins`, se Parkoppling), var och en med en pinnad roll (tom = av).
+  Jämförs mot klient-id i den verifierade token. Är de två källorna oeniga om ett id nekas det.
 - Arbetaren: en service-klient, `kollega.worker_client_id`, vars `tools` bara är `kollega_worker_poll`/`kollega_worker_answer`,
   vars `projects` bara är `kollega`, som agerar som en icke-admin med `collaborator`.
 - Tak: 2 öppna jobb, 50 jobb per dygn (konfigurerbart, och tak per target), ett jobb åt gången per target hos arbetaren, 16 KB svar.
   Hastighet: en pinnad klient har bara egna hinkar (`kollega_ask` 6 per minut och 40 per timme, `kollega_result` 30 per minut utan timtak, eftersom klienten pollar efter svar). Opinnade klienter har samma egna hinkar och delar dessutom en snäv
   gemensam hink per användare (20 per minut, 120 per timme), så ingen mängd registrerade främlingar kan låsa ute en pinnad klient.
-- Rensning: frågetext, `context`, `expected_output` och svar rensas 1 h efter slutstatus (de tre första direkt vid svar, utgång och kill switch), metadata efter 7 dagar (bakgrundsloop, varje minut).
+- Rensning: frågetext, `context`, `expected_output` och svar rensas 1 h efter slutstatus (de tre första direkt vid svar, utgång och kill switch), metadata efter 7 dagar, väntande klienter efter 7 dagar utan anrop (bakgrundsloop, varje minut).
+
+## Serverns engångssteg med ett kommando: `scripts/kollega-setup.py` (skiva S4)
+`make kollega-setup ARGS="--owner jimmy --dry-run"` (eller `python3 scripts/kollega-setup.py ...`) ersätter steg 4-6 i checklistan nedan. Körs i Memaix-katalogen på servern. `--dry-run` visar en diff och rör varken Hydra eller filerna.
+1. Skapar arbetarens Hydra-klient med `docker compose exec -T hydra hydra create oauth2-client` (`client_credentials`, Hydras standardlivslängd på token, audience = gatewayns adress med och utan avslutande snedstreck, `client_secret_basic`).
+   **Hydra genererar hemligheten.** Skriptet läser den ur Hydras JSON-svar och skriver den till en fil med rättigheter 600 (standard `./kollega-worker-<target>.secret`, skapas med `O_EXCL`, skrivs aldrig över).
+   Hemligheten visas aldrig i terminalen, ligger aldrig i argv, i konfigfilerna eller i någon logg.
+2. Lägger i `config/acl.yaml`: projektet `kollega`, användaren `kollega-worker` (bara `collaborator`, inget lösenord), service-klienten (bara de två arbetarverktygen, bara projektet `kollega`) och ägarens uttryckliga `owner`-grant.
+3. Lägger sektionen `kollega:` i `config/memaix.yaml` med **`enabled: false`**, `owner_user` och arbetaren i `workers` (inga `clients:`, de godkänns via parkoppling). En befintlig `enabled`-flagga rörs aldrig.
+4. Skriver ut kommandot för arbetsmaskinen (`kollega-worker setup --base-url ... --client-id ... --audience ... --secret-stdin < hemlighetsfilen`), att gatewayn ska startas om (görs **inte** av skriptet) och hur reläet slås på.
+Idempotent: det som redan finns lämnas orört, och en arbetare som redan står i `kollega.workers` för targetet ger ingen ny Hydra-klient och ingen ny hemlighetsfil. Ett motstridigt befintligt värde (t.ex. användaren `kollega-worker` med annan roll, annan `owner_user`) stoppar körningen **före** Hydra och före alla ändringar.
+Filerna redigeras som text (kommentarer och layout bevaras), resultatet läses om och måste vara exakt "gamla data + våra tillägg", annars skrivs ingenting; en kopia sparas som `<fil>.bak-kollega`.
+Filerna skrivs **på plats** (samma inode, samma ägare och rättigheter): `config/acl.yaml` monteras som en enskild fil i login-appen, och en ersatt fil skulle lämna den läsande den gamla för alltid. Går något fel efter att klienten skapats återställs redan skrivna filer och klienten och hemlighetsfilen tas bort igen.
+Kräver PyYAML (som `bootstrap.py`). Ett andra target körs med `--target codex` (egen klient, egen hemlighetsfil).
+**Inte provat mot riktig Hydra eller Docker** (testerna använder en låtsas-Hydra): flaggorna ska verifieras på en riktig installation före första skarpa körning.
 
 ## Driftsättning: checklista (genomförd 2026-12-13, kvar som referens vid ominstallation)
 Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingenting utan Jimmys ja.
 1. Granskning: PR-granskning (Opus, sedan vid behov Fable), Wash verifierar i miljön (hög risk: auth, egress).
 2. Deploy med funktionen AV (ingen konfig ändras): `ssh qronkclawd 'cd /srv/memaix && git pull --ff-only && docker compose build gateway && docker compose up -d gateway'`.
    Verifiera mot publik URL att `/api/kollega/next` svarar 401 utan token och att verktygen finns men nekar (`disabled`).
-3. ChatGPT:s Hydra-klient-id: slå upp (`hydra list oauth2-clients` på qronkclawd) och notera exakt vilken som är ChatGPT-kopplingen.
-4. Skapa Hydra-klient för arbetaren (client_credentials, ingen redirect, kort token-livslängd, rätt `audience`). Hemligheten läggs på iMacen i
+3. ChatGPT:s Hydra-klient-id: lämna den opinnad och låt den anropa en gång, godkänn sedan i webbgränssnittet (se Parkoppling). Alternativ för hand: `hydra list oauth2-clients` på qronkclawd och skriv `kollega.clients`.
+4. (Görs av `scripts/kollega-setup.py`, se ovan.) Skapa Hydra-klient för arbetaren (client_credentials, ingen redirect, kort token-livslängd, rätt `audience`). Hemligheten läggs på iMacen i
    `~/.config/kollega/worker-secret` (rättigheter 600) eller nyckelringen (konto `kollega`, tjänst `kollega-worker`), aldrig i repo eller argv.
 5. `config/acl.yaml` (ändras på servern, gitignorerad): lägg till projektet `kollega: {}`, användaren `kollega-worker` (bara `grants: {kollega: collaborator}`, inget lösenord),
    ägarens grant `kollega: owner`, och service-klienten (se `config/acl.example.yaml`). Starta om gatewayn (acl läses vid start).
@@ -121,7 +153,7 @@ Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingen
 ## Återställning (snabbast först)
 1. iMac: `touch ~/.local/state/duet/STOP` eller `launchctl bootout` på `se.jimlov.kollega-worker`.
 2. Gateway: `kollega.enabled: false` i `memaix.yaml` (gäller direkt, ingen omstart; öppna jobb ogiltigförklaras).
-3. Ta bort service-klientens rad i `acl.yaml` och `hydra delete oauth2-client <uuid>`; ta bort ChatGPT:s grant på `kollega`.
+3. Stäng en enskild klient: ta bort dess pin på sidan Kollegarelä i webbgränssnittet (eller raden i `kollega.clients`); köade jobb nekas direkt. Ta bort service-klientens rad i `acl.yaml` och `hydra delete oauth2-client <uuid>`; ta bort ChatGPT:s grant på `kollega`.
 4. Tillbaka till föregående image (`docker compose` med förra taggen). Databasen är fristående och kan ligga kvar; att radera den kräver Jimmys ja.
 
 ## Öppna punkter

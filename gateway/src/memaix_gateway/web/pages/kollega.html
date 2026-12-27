@@ -1,0 +1,19 @@
+<h1 class="page-title" data-i18n="web_kollega_title">Colleague relay: connect clients</h1>
+<p class="muted" data-i18n="web_kollega_intro">A client that tries the colleague relay without a role waits here. Nothing is allowed until you approve it with a role. The owner of the relay and a logged-in session are required.</p>
+<div id="kollega-denied" class="empty-state" hidden data-i18n="web_kollega_denied">Only the relay owner can use this page, and the relay must be switched on.</div>
+<div id="kollega-body" hidden>
+  <div class="card">
+    <h2 data-i18n="web_kollega_roles_title">What the roles mean</h2>
+    <ul>
+      <li><strong>web</strong> <span data-i18n="web_kollega_role_web">ChatGPT in the browser. Input from the outside world: it may ask Claude only, which runs without tools. NEVER give the web connection claude_code or codex_cli.</span></li>
+      <li><strong>claude_code</strong> <span data-i18n="web_kollega_role_claude_code">Claude Code on your own machine. May ask Codex, which runs with full access on that machine.</span></li>
+      <li><strong>codex_cli</strong> <span data-i18n="web_kollega_role_codex_cli">The Codex CLI on your own machine. May ask Claude.</span></li>
+    </ul>
+  </div>
+  <h2 data-i18n="web_kollega_pending_title">Waiting clients</h2>
+  <div id="kollega-pending" class="card"></div>
+  <h2 data-i18n="web_kollega_pins_title">Approved clients</h2>
+  <div id="kollega-pins" class="card"></div>
+  <p class="muted" id="kollega-note"></p>
+</div>
+<script type="module" src="/app/static/kollega.js"></script>

@@ -15,7 +15,7 @@ Arbetaren är en Python-fil (`kollega_worker.py`) plus hjälpskript (`ask_claude
 ### Krav
 - macOS eller Linux (Linux med `systemd --user`). Windows stöds inte.
 - Claude Code installerat och **inloggat** med ditt eget konto (kör `claude` en gång och logga in). Vi hanterar aldrig din inloggning.
-- En körande Memaix-gateway med kollegarelä påslaget och en Hydra-klient (client_credentials) för arbetaren. Det steget är manuellt än så länge:
+- En körande Memaix-gateway med kollegarelä påslaget och en Hydra-klient (client_credentials) för arbetaren. Serversidan görs med `make kollega-setup ARGS="--owner <användare>"` (se `docs/KOLLEGARELA.md`, ännu inte provat mot riktig Hydra); manuellt är det:
   se punkt 3-6 i driftchecklistan i `docs/KOLLEGARELA.md`. Du behöver gatewayns bas-URL, klient-id och klienthemlighet.
 
 ### Installation
@@ -100,7 +100,7 @@ och att svaret är underlag. Svaret får dessutom en märkrad först (`[Input fr
 - Verifierat bara i automattester (offline, med låtsas-`claude` och låtsas-tjänstehanterare). **Riktig launchd, riktig systemd och riktig Linux är inte provade än**, och inte heller en körning mot en riktig gateway i den här paketeringen.
 - Arbetaren pausar inte tjänsten själv när Claude inte är inloggad; frågorna får då `claude_failed`.
 - Claude Code sparar sessionsavskrifter under `~/.claude/projects/`; arbetaren rensar sina egna efter 1 timme, men platsen följer `CLAUDE_CONFIG_DIR` bara om tjänsten själv har den variabeln (det har den inte som standard).
-- Gatewaysidan (Hydra-klient, `acl.yaml`, `memaix.yaml`, pinning av ChatGPT-klienten) är fortfarande manuell, och gatewayns kända risker L1, L5, L7, L8 i `docs/KOLLEGARELA.md` är ännu inte åtgärdade.
+- Gatewaysidan görs med `make kollega-setup` (Hydra-klient, `acl.yaml`, `memaix.yaml`; ännu inte provat mot riktig Hydra) och nya klienter godkänns i webbgränssnittet (`/app/kollega`). Gatewayns kända risker L1, L5, L7, L8 i `docs/KOLLEGARELA.md` är ännu inte åtgärdade.
 - Användarvillkor hos Anthropic/OpenAI för automatiserad användning av CLI på en prenumeration är inte utredda här; kontrollera dem själv.
 
 ## English
@@ -155,7 +155,7 @@ Codex CLI: `codex mcp add memaix --url https://mcp.your-domain.example`, then `c
 nvm: `claude` is a node script and launchd/systemd lack your shell PATH; setup puts the directory where `claude` was found (plus node) first in the service PATH, re-run `setup` after changing node version. 429/`topic_limit`: gateway limits, or a topic reached 8 calls. `timeout`: no answer within 900 s. Nothing happens: run `--check`, make sure no STOP file exists (`resume`), read the logs (macOS `worker.err.log`, Linux `journalctl --user -u kollega-worker`).
 
 ### Known limits
-Only tested by offline automated tests (fake `claude`, fake service manager). **Real launchd, real systemd and real Linux have not been tried**, nor a run against a real gateway with this packaging. Gateway-side setup is still manual and the known gateway risks L1, L5, L7, L8 are not fixed yet. Provider terms of use for automated CLI use on a subscription have not been reviewed here; check them yourself.
+Only tested by offline automated tests (fake `claude`, fake service manager). **Real launchd, real systemd and real Linux have not been tried**, nor a run against a real gateway with this packaging. Gateway-side setup is one command (`make kollega-setup ARGS="--owner <user>"`, see `docs/KOLLEGARELA.md`; not yet tried against a real Hydra) and new clients are approved in the web UI (`/app/kollega`) and the known gateway risks L1, L5, L7, L8 are not fixed yet. Provider terms of use for automated CLI use on a subscription have not been reviewed here; check them yourself.
 
 ## Licens / License
 AGPL-3.0-or-later.

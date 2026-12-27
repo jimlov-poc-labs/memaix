@@ -36,7 +36,7 @@ _HTML_CACHE: dict[str, str] = {}
 
 # Pages the generic /app/{page} route may serve. An allowlist (rather than
 # "whatever exists on disk") keeps the URL space intentional.
-_KNOWN_PAGES = {"home", "board", "settings", "memory", "outbox", "admin", "search", "booking", "files"}
+_KNOWN_PAGES = {"home", "board", "settings", "memory", "outbox", "admin", "search", "booking", "files", "kollega"}
 _NO_CACHE = "no-cache, no-store, must-revalidate"
 
 _STATIC_TYPES = {
@@ -422,6 +422,7 @@ from .api import booking as _api_booking  # noqa: E402
 from .api import brief as _api_brief  # noqa: E402
 from .api import files as _api_files  # noqa: E402
 from .api import files_upload as _api_files_upload  # noqa: E402
+from .api import kollega_pairing as _api_kollega_pairing  # noqa: E402
 from .api import kollega_worker as _api_kollega_worker  # noqa: E402
 from .api import memory as _api_memory  # noqa: E402
 from .api import mfa as _api_mfa  # noqa: E402
@@ -492,6 +493,11 @@ web_routes = [
     Route("/app/api/files/download", _api_files.api_files_download, methods=["GET"]),
     # Script upload (bearer JWT of a service client, not the session cookie)
     Route("/api/files/{project}/{path:path}", _api_files_upload.api_files_upload, methods=["PUT"]),
+    # Kollegarelä pairing (owner's cookie session + CSRF token only; see web/api/kollega_pairing.py)
+    Route("/app/api/kollega/pairing", _api_kollega_pairing.api_pairing_get, methods=["GET"]),
+    Route("/app/api/kollega/pairing/approve", _api_kollega_pairing.api_pairing_approve, methods=["POST"]),
+    Route("/app/api/kollega/pairing/forget", _api_kollega_pairing.api_pairing_forget, methods=["POST"]),
+    Route("/app/api/kollega/pairing/remove", _api_kollega_pairing.api_pairing_remove, methods=["POST"]),
     # Kollegarelä worker (bearer JWT of the one pinned service client; not MCP tools)
     Route("/api/kollega/next", _api_kollega_worker.api_kollega_next, methods=["GET"]),
     Route("/api/kollega/answer/{id}", _api_kollega_worker.api_kollega_answer, methods=["POST"]),

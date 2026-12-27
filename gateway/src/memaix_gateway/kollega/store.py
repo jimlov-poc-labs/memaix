@@ -47,6 +47,7 @@ LEASE_S = 120  # renewed by every heartbeat
 HARD_DEADLINE_S = 1080  # from claim: 900 s Claude run + 180 s margin; heartbeats never go past it
 CONTENT_TTL_S = 3600
 META_TTL_S = 7 * 86400
+PENDING_TTL_S = 7 * 86400  # pairing: a waiting client not seen for this long is forgotten (pairing.py)
 WORKER_ALIVE_S = 90
 
 OPEN = ("queued", "claimed")
@@ -149,6 +150,19 @@ class KollegaStore:
                 )
                 # Liveness is per target. (The v1 single-row table kollega_worker is left alone and no longer read.)
                 conn.execute("CREATE TABLE IF NOT EXISTS kollega_worker_seen (target TEXT PRIMARY KEY, last_seen REAL NOT NULL)")
+                # Pairing (kollega/pairing.py): clients waiting for the owner's approval, and the pins the owner approved.
+                # No question text and no secrets live in either table. The CHECK keeps a bad role out even by hand.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS kollega_pending ("
+                    " owner TEXT NOT NULL, client_id TEXT NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL,"
+                    " calls INTEGER NOT NULL, PRIMARY KEY (owner, client_id))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS kollega_pins ("
+                    " owner TEXT NOT NULL, client_id TEXT NOT NULL,"
+                    " role TEXT NOT NULL CHECK (role IN ('web','claude_code','codex_cli')),"
+                    " approved_at REAL NOT NULL, approved_by TEXT NOT NULL, PRIMARY KEY (owner, client_id))"
+                )
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -461,6 +475,7 @@ class KollegaStore:
                 (now,),
             )
             conn.execute("DELETE FROM kollega_jobs WHERE meta_purge_at<=?", (now,))
+            conn.execute("DELETE FROM kollega_pending WHERE last_seen<?", (now - PENDING_TTL_S,))
 
 
 def expire_if_exists(path: Path, err: str = "disabled") -> int:
