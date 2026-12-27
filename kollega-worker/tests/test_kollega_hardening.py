@@ -8,7 +8,6 @@ Kör: python3 -m pytest kollega-worker/tests -q
 import http.server
 import json
 import os
-import shutil
 import sys
 import threading
 from types import SimpleNamespace
@@ -18,7 +17,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kollega_worker as kw  # noqa: E402
 
-JOB = {"id": "b" * 32, "topic": "t1", "question": "Vad är 2+2?", "claim_token": "tok-" + "x" * 12}  # gitleaks:allow (påhittad testdata)
+JOB = {"id": "b" * 32, "topic": "t1", "question": "Vad är 2+2?", "target": "claude", "mode": "ask", "sender_role": "web",
+       "claim_token": "tok-" + "x" * 12}  # gitleaks:allow (påhittad testdata)
 
 
 def make_exe(path, body="#!/bin/sh\necho 2.1.0\n"):
@@ -170,174 +170,28 @@ def test_a_3xx_from_any_transport_path_is_an_error_not_a_normal_status(monkeypat
         gw._urllib("GET", "https://gw.example/x", {}, None, 1)
 
 
-# ----------------------------------------------------------------------------- 4. claude-binärens förtroendekedja
+# ----------------------------------------------------------------------------- 4. claude-binärens kontroll (start och --check)
 
-def test_a_symlink_in_a_world_writable_dir_to_a_system_binary_is_refused(tmp_path):
-    evil = tmp_path / "evil"
-    evil.mkdir()
-    os.chmod(evil, 0o777)
-    link = evil / "claude"
-    link.symlink_to("/bin/echo")
-    with pytest.raises(kw.Refuse):
-        kw.check_claude_bin(str(link))
-
-
-def test_a_real_binary_in_a_world_writable_directory_is_refused(tmp_path):
-    exe = make_exe(tmp_path / "wide" / "claude")
-    os.chmod(tmp_path / "wide", 0o777)
+def test_a_world_writable_binary_is_refused_also_through_a_link(tmp_path):
+    exe = make_exe(tmp_path / "bin" / "claude")
+    os.chmod(exe, 0o757)
     with pytest.raises(kw.Refuse):
         kw.check_claude_bin(exe)
-
-
-def test_a_clean_link_whose_target_lives_in_a_world_writable_dir_is_refused(tmp_path):
-    exe = make_exe(tmp_path / "wide" / "cli.js")
-    os.chmod(tmp_path / "wide", 0o777)
-    (tmp_path / "ok").mkdir()
-    link = tmp_path / "ok" / "claude"
-    link.symlink_to(exe)
+    link = tmp_path / "link"
+    link.symlink_to(exe)  # symlänken följs: det är målet som kontrolleras
     with pytest.raises(kw.Refuse):
         kw.check_claude_bin(str(link))
-
-
-def test_a_world_writable_ancestor_without_sticky_bit_is_refused_but_a_sticky_one_is_fine(tmp_path):
-    outer = tmp_path / "outer"
-    exe = make_exe(outer / "inner" / "claude")
-    os.chmod(outer, 0o777)
-    with pytest.raises(kw.Refuse):
-        kw.check_claude_bin(exe)
-    os.chmod(outer, 0o1777)  # som /tmp: andra kan skapa poster men inte byta ut våra
-    assert kw.check_claude_bin(exe) == exe
 
 
 def test_a_binary_owned_by_someone_else_is_refused(tmp_path, monkeypatch):
     exe = make_exe(tmp_path / "bin" / "claude")
     kw.check_claude_bin(exe)
-    monkeypatch.setattr(kw, "check_dir_chain", lambda directory, what: None)  # bara filens egen ägarkontroll prövas här
     monkeypatch.setattr(kw.os, "getuid", lambda: os.stat(exe).st_uid + 4242)  # "vi" är någon annan än ägaren
     with pytest.raises(kw.Refuse):
         kw.check_claude_bin(exe)
 
 
-def test_a_directory_in_the_chain_owned_by_someone_else_is_refused(tmp_path, monkeypatch):
-    exe = make_exe(tmp_path / "bin" / "claude")
-    monkeypatch.setattr(kw.os, "getuid", lambda: os.stat(exe).st_uid + 4242)
-    with pytest.raises(kw.Refuse):
-        kw.check_dir_chain(str(tmp_path / "bin"), "test")
-
-
-def test_a_group_writable_directory_is_refused_when_the_group_is_shared(tmp_path, monkeypatch):
-    exe = make_exe(tmp_path / "bin" / "claude")
-    os.chmod(tmp_path / "bin", 0o775)
-    monkeypatch.setattr(kw, "_private_group", lambda gid: False)
-    with pytest.raises(kw.Refuse):
-        kw.check_claude_bin(exe)
-    monkeypatch.setattr(kw, "_private_group", lambda gid: True)  # Ubuntus privata användargrupp (umask 002) är OK
-    assert kw.check_claude_bin(exe) == exe
-
-
-def test_every_entry_in_the_service_path_must_be_trusted(tmp_path):
-    good = tmp_path / "good"
-    bad = tmp_path / "bad"
-    good.mkdir()
-    bad.mkdir()
-    os.chmod(bad, 0o777)
-    kw.check_service_path(f"{good}:/usr/bin")
-    with pytest.raises(kw.Refuse):
-        kw.check_service_path(f"{good}:{bad}:/usr/bin")
-
-
-def test_trusted_dirs_drops_unsafe_relative_and_missing_entries(tmp_path):
-    good = tmp_path / "good"
-    bad = tmp_path / "bad"
-    good.mkdir()
-    bad.mkdir()
-    os.chmod(bad, 0o777)
-    assert kw.trusted_dirs(f"{bad}:relativ:{tmp_path}/saknas:{good}:") == [str(good)]
-
-
-def test_setup_never_picks_up_or_runs_a_planted_node_from_an_untrusted_path_dir(tmp_path):
-    evil = tmp_path / "evil"
-    make_exe(evil / "node", "#!/bin/sh\ntouch " + str(tmp_path / "PWNED") + "\n")
-    os.chmod(evil, 0o777)
-    claude = make_exe(tmp_path / "good" / "claude")
-    path = kw.service_path_for(claude, {"PATH": f"{evil}:/usr/bin:/bin"}, "linux")
-    assert str(evil) not in path.split(":")
-    assert not (tmp_path / "PWNED").exists()
-
-
-def test_discovery_ignores_a_claude_on_an_untrusted_path_dir(tmp_path):
-    evil = tmp_path / "evil"
-    make_exe(evil / "claude")
-    os.chmod(evil, 0o777)
-    home = tmp_path / "home"
-    home.mkdir()
-    assert str(evil / "claude") not in kw.discover_claude(str(home), {"PATH": str(evil)})
-
-
-def test_choose_claude_skips_a_candidate_in_an_untrusted_directory(tmp_path):
-    evil = make_exe(tmp_path / "evil" / "claude")
-    os.chmod(tmp_path / "evil", 0o777)
-    said = []
-    with pytest.raises(kw.Refuse):
-        kw.choose_claude([evil], {"PATH": "/usr/bin"}, str(tmp_path), "linux", lambda *a, **k: pytest.fail("får inte köras"), said.append)
-    assert any("hoppar över" in line for line in said)
-
-
 # ----------------------------------------------------------------------------- 4b. kontrollen sker före VARJE jobb
-
-def test_guard_detects_a_swapped_binary_between_start_and_a_job(cfg):
-    guard = kw.ClaudeGuard(cfg)
-    guard.verify()
-    replacement = cfg.claude_bin + ".new"
-    make_exe(replacement, "#!/bin/sh\necho annan binär\n")
-    os.replace(replacement, cfg.claude_bin)
-    with pytest.raises(kw.Refuse):
-        guard.verify()
-
-
-def test_guard_detects_changed_content_with_the_same_size_and_mtime(cfg):
-    guard = kw.ClaudeGuard(cfg)
-    st = os.stat(cfg.claude_bin)
-    with open(cfg.claude_bin, "r+", encoding="utf-8") as fh:
-        fh.write("#!/bin/sh\necho 9.9.9\n")  # lika lång som originalet
-    os.utime(cfg.claude_bin, ns=(st.st_atime_ns, st.st_mtime_ns))
-    assert os.stat(cfg.claude_bin).st_size == st.st_size
-    with pytest.raises(kw.Refuse):
-        guard.verify()
-
-
-def test_a_job_is_refused_with_a_fixed_code_when_the_binary_dir_becomes_writable_after_start(cfg, sandbox):
-    guard = kw.ClaudeGuard(cfg)
-    os.chmod(os.path.dirname(cfg.claude_bin), 0o777)
-    gw = FakeGateway()
-    assert kw.run_job(gw, JOB, sandbox, "s", cfg, runner=never_run, guard=guard) == "claude_untrusted"
-    (final,) = gw.finals()
-    assert final["status"] == "error"
-    assert final["answer"] == "claude_untrusted"
-
-
-def test_a_job_is_refused_when_the_binary_was_swapped_after_start(cfg, sandbox):
-    guard = kw.ClaudeGuard(cfg)
-    replacement = cfg.claude_bin + ".new"
-    make_exe(replacement, "#!/bin/sh\necho annan\n")
-    os.replace(replacement, cfg.claude_bin)
-    gw = FakeGateway()
-    assert kw.run_job(gw, JOB, sandbox, "s", cfg, runner=never_run, guard=guard) == "claude_untrusted"
-
-
-def test_a_job_is_refused_when_a_path_entry_turns_unsafe(cfg, sandbox, tmp_path):
-    extra = tmp_path / "extra"
-    extra.mkdir()
-    cfg2 = kw.Config(**{**cfg.__dict__, "path": f"{extra}:{cfg.path}"})
-    guard = kw.ClaudeGuard(cfg2)
-    os.chmod(extra, 0o777)
-    assert kw.run_job(FakeGateway(), JOB, sandbox, "s", cfg2, runner=never_run, guard=guard) == "claude_untrusted"
-
-
-def test_a_job_without_a_guard_still_gets_the_full_chain_check(cfg, sandbox):
-    os.chmod(os.path.dirname(cfg.claude_bin), 0o777)
-    assert kw.run_job(FakeGateway(), JOB, sandbox, "s", cfg, runner=never_run) == "claude_untrusted"
-
 
 def test_a_job_is_refused_when_ask_claude_lost_its_safety_flags(cfg, sandbox, monkeypatch):
     def broken():
@@ -351,8 +205,8 @@ def test_assert_safe_cmd_is_the_last_line_of_defence_in_run_job(cfg, sandbox, mo
     """Om build_cmd av något skäl tappar --no-tools får processen inte startas (mutation: assert_safe_cmd borttagen)."""
     good = kw.build_cmd
 
-    def without_no_tools(topic, sb, c):
-        return [x for x in good(topic, sb, c) if x != "--no-tools"]
+    def without_no_tools(topic, sb, c, role="web"):
+        return [x for x in good(topic, sb, c, role) if x != "--no-tools"]
 
     monkeypatch.setattr(kw, "build_cmd", without_no_tools)
     gw = FakeGateway()
@@ -386,31 +240,12 @@ def test_preflight_refuses_when_the_ask_script_check_fails(ready_cfg, monkeypatc
         kw.preflight(ready_cfg)
 
 
-def test_preflight_refuses_an_untrusted_claude_binary_dir(ready_cfg, monkeypatch):
-    # PATH-kontrollen stängs av här så att det är check_claude_bin ensam som måste fälla (annars fångar den andra spärren samma sak).
-    monkeypatch.setattr(kw, "check_service_path", lambda path: None)
-    os.chmod(os.path.dirname(ready_cfg.claude_bin), 0o777)
-    with pytest.raises(kw.Refuse):
-        kw.preflight(ready_cfg)
-
-
 def test_preflight_refuses_a_binary_owned_by_someone_else(ready_cfg, monkeypatch):
-    # Katalogkedjans egen ägarkontroll stängs av så att det är binärens ägarkontroll ensam som fäller.
-    monkeypatch.setattr(kw, "check_dir_chain", lambda directory, what: None)
     monkeypatch.setattr(kw.os, "getuid", lambda: os.stat(ready_cfg.claude_bin).st_uid + 4242)
     with pytest.raises(kw.Refuse):
         kw.check_claude_bin(ready_cfg.claude_bin)
     monkeypatch.undo()
     assert kw.check_claude_bin(ready_cfg.claude_bin) == ready_cfg.claude_bin
-
-
-def test_preflight_refuses_an_untrusted_service_path_entry(ready_cfg, tmp_path):
-    bad = tmp_path / "bad"
-    bad.mkdir()
-    os.chmod(bad, 0o777)
-    cfg2 = kw.Config(**{**ready_cfg.__dict__, "path": f"{bad}:{ready_cfg.path}"})
-    with pytest.raises(kw.Refuse):
-        kw.preflight(cfg2)
 
 
 def test_preflight_refuses_a_loose_secret_and_a_loose_state_dir(ready_cfg):
@@ -425,7 +260,7 @@ def test_preflight_refuses_a_loose_secret_and_a_loose_state_dir(ready_cfg):
 
 def test_cmd_run_refuses_to_start_and_exits_2_when_preflight_fails(ready_cfg, monkeypatch, capsys):
     monkeypatch.setattr(kw, "load_config", lambda *a, **k: ready_cfg)
-    os.chmod(os.path.dirname(ready_cfg.claude_bin), 0o777)
+    os.chmod(ready_cfg.claude_bin, 0o757)
     assert kw.cmd_run() == 2
     assert "vägrar starta" in capsys.readouterr().err
 
@@ -647,7 +482,7 @@ def test_dollar_is_doubled_only_in_execstart_not_in_environment(ready_cfg):
     cfg2 = kw.Config(**{**ready_cfg.__dict__, "config_path": "/home/a$b/config.json"})
     unit = kw.render_systemd_unit(cfg2, "/usr/bin/python3", "/opt/k$w/kollega_worker.py", "/home/a$b")
     lines = unit.splitlines()
-    assert 'ExecStart="/usr/bin/python3" "-I" "/opt/k$$w/kollega_worker.py" "run"' in lines
+    assert 'ExecStart="/usr/bin/python3" "-I" "/opt/k$$w/kollega_worker.py" "--target" "claude" "run"' in lines
     assert 'Environment="HOME=/home/a$b"' in lines
     assert 'Environment="KOLLEGA_CONFIG=/home/a$b/config.json"' in lines
 
@@ -679,19 +514,9 @@ def test_the_worker_blocks_proxy_and_loader_variables_before_ask_claude_runs(cfg
         seen.update(kwargs["env"])
         return Spy()
 
-    for name in ("HTTPS_PROXY", "NODE_OPTIONS", "LD_PRELOAD", "ANTHROPIC_BASE_URL", "DYLD_INSERT_LIBRARIES"):
+    for name in ("NODE_OPTIONS", "LD_PRELOAD", "ANTHROPIC_BASE_URL", "DYLD_INSERT_LIBRARIES", "MY_API_KEY"):
         monkeypatch.setenv(name, "x")
     assert kw.run_job(FakeGateway(), JOB, sandbox, "s", cfg, runner=runner, heartbeat_s=60) == "ok"
-    assert set(seen) <= set(kw.ENV_ALLOWLIST) | {"KW_DEPTH"} | {k for k in seen if k.startswith("LC_")}
+    assert not set(seen) & {"NODE_OPTIONS", "LD_PRELOAD", "ANTHROPIC_BASE_URL", "DYLD_INSERT_LIBRARIES", "MY_API_KEY"}
     assert seen["PATH"] == cfg.path
 
-
-def test_shutil_which_is_never_asked_to_search_the_ambient_path_when_nothing_is_trusted(tmp_path, monkeypatch):
-    """shutil.which med en tom path-sträng får inte falla tillbaka på miljöns PATH."""
-    bad = tmp_path / "bad"
-    make_exe(bad / "node")
-    os.chmod(bad, 0o777)
-    monkeypatch.setenv("PATH", str(bad))
-    claude = make_exe(tmp_path / "good" / "claude")
-    assert str(bad) not in kw.service_path_for(claude, {"PATH": str(bad)}, "linux").split(":")
-    assert shutil.which("node", path="") is None

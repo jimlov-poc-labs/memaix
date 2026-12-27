@@ -15,9 +15,8 @@ SÄKERHETSMODELL (granskning 2026-12-13, se kollega-worker/README.md):
     läser filen FÖRE svaret, och en fråga som börjar med `/` körs som ett kommando (t.ex. /context). Därför stängs båda
     uttryckligen: miljövariabeln CLAUDE_CODE_DISABLE_ATTACHMENTS=1, `--disable-slash-commands` och en `--settings` som nekar Read.
     kollega_worker.check_ask_script() vägrar köra om något av de fyra sakerna saknas här.
-  * Miljön som ärvs av claude är en ALLOWLIST (build_env): bara PATH, HOME, språk/tid och inloggningens platsvariabler.
-    Ingenting som kan styra vad claude laddar eller vart det pratar (NODE_OPTIONS, LD_PRELOAD, DYLD_*, ANTHROPIC_BASE_URL,
-    proxyvariabler ...) ärvs, och allt som ser ut som nyckel, hemlighet eller token tas bort även om det skulle stå på listan.
+  * Miljön som ärvs av claude är din miljö minus spärrlistan ENV_BLOCKLIST (NODE_OPTIONS, LD_PRELOAD, DYLD_*, ANTHROPIC_BASE_URL ...)
+    och allt som ser ut som nyckel, hemlighet eller token (build_env). Proxyvariabler följer med så att inloggningen fungerar.
   * Sessioner och räknare ligger i --state-dir (privat katalog), per klientprefix, så olika klienter delar aldrig session.
   * STOP-filen i --state-dir stänger av allt.
   * Felmeddelandena nedan är kontraktet mot kollega_worker.map_error(): ändra dem tillsammans med den och dess test.
@@ -40,11 +39,9 @@ PREAMBLE_TEMPLATE = ("You are Claude and receive a question from your colleague 
                      "Be concrete and brief, give your reasons, and say what you are unsure about. Answer in the language of the question.\n\n")
 DEFAULT_SOURCE = "ChatGPT"
 SECRETISH = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|BW_|^KOLLEGA_)", re.I)
-# Allowlist för miljön claude får ärva. MÅSTE vara identisk med kollega_worker.ENV_ALLOWLIST (ett test jämför dem).
-# Allt annat, även proxy-, node- och länkarvariabler, är medvetet utelämnat: de kan styra vilken kod som laddas eller vart trafiken går.
-ENV_ALLOWLIST = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TERM",
-                 "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR")
-ENV_ALLOW_PREFIXES = ("LC_",)
+# Samma spärrlista som kollega_worker.ENV_BLOCKLIST (egen kopia: filerna får inte importera varandra).
+ENV_BLOCKLIST = ("NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "ANTHROPIC_BASE_URL")
+ENV_BLOCK_PREFIXES = ("DYLD_",)
 # Spärrflaggorna mot @-expansion och snedstrecksfrågor. Står som konstanter så att både koden och check_ask_script ser samma text.
 DENY_READ_SETTINGS = '{"permissions":{"deny":["Read"]}}'
 MAX_DEPTH = 2  # en kedja av kollegaanrop djupare än så är en loop, inte en fråga
@@ -69,10 +66,10 @@ def build_claude_cmd(claude_bin: str, source: str, session: str | None) -> list[
 
 
 def build_env(environ: dict, depth: int) -> dict:
-    """Miljön claude körs med: bara allowlistan, aldrig något hemlighetsliknande, plus djupräknaren och
+    """Miljön claude körs med: allt utom spärrlistan, aldrig något hemlighetsliknande, plus djupräknaren och
     CLAUDE_CODE_DISABLE_ATTACHMENTS=1 som stoppar `@/sökväg`-expansionen. Variabeln sätts SIST så att inget kan åsidosätta den."""
     env = {k: v for k, v in environ.items()
-           if (k in ENV_ALLOWLIST or k.startswith(ENV_ALLOW_PREFIXES)) and not SECRETISH.search(k)}
+           if k not in ENV_BLOCKLIST and not k.startswith(ENV_BLOCK_PREFIXES) and not SECRETISH.search(k)}
     env["KW_DEPTH"] = str(depth)
     env["CLAUDE_CODE_DISABLE_ATTACHMENTS"] = "1"
     return env

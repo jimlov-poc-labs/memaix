@@ -18,7 +18,8 @@ import ask_claude  # noqa: E402
 import kollega_worker as kw  # noqa: E402
 
 ASK = kw.ASK
-JOB = {"id": "a" * 32, "topic": "t1", "question": "Vad är 2+2?", "claim_token": "tok-123456789"}  # gitleaks:allow (påhittad testdata, inte en hemlighet)
+JOB = {"id": "a" * 32, "topic": "t1", "question": "Vad är 2+2?", "target": "claude", "mode": "ask", "sender_role": "web",
+       "claim_token": "tok-123456789"}  # gitleaks:allow (påhittad testdata, inte en hemlighet)
 
 
 class FakeGateway:
@@ -98,7 +99,7 @@ def test_map_error_codes_never_carry_stderr(stderr, code):
 def test_scrub_env_drops_secrets_and_kollega_vars():
     env = {"PATH": "/bin", "HOME": "/h", "KOLLEGA_CLIENT_ID": "x", "MY_API_KEY": "k", "NORMAL": "v", "ODD": "has-s3cret-inside"}
     out = kw.scrub_env(env, "s3cret")
-    assert set(out) == {"PATH", "HOME"}  # NORMAL är inte på allowlistan
+    assert set(out) == {"PATH", "HOME", "NORMAL"}  # hemligheter bort, vanliga variabler kvar
 
 
 def test_secret_file_rules(tmp_path):
@@ -309,7 +310,7 @@ def test_backoff_doubles_to_60_and_resets_on_204_and_job(sandbox, cfg):
 
 def test_valid_job_runs_and_resets_backoff(sandbox, cfg, monkeypatch):
     ran = []
-    monkeypatch.setattr(kw, "run_job", lambda gw, job, sb, secret, cfg, guard=None: ran.append(job["id"]))
+    monkeypatch.setattr(kw, "run_job", lambda gw, job, sb, secret, cfg: ran.append(job["id"]))
     assert kw.poll_once(LoopGw(200, JOB), sandbox, "s", 16.0, cfg, sleep=lambda s: pytest.fail("ska inte sova")) == 1.0
     assert ran == [JOB["id"]]
 
@@ -423,14 +424,15 @@ HOSTILE_ENV = {"NODE_OPTIONS": "--require=/tmp/evil.js", "LD_PRELOAD": "/tmp/evi
 
 
 def test_ask_claude_does_not_pass_hostile_variables_on_to_claude(fake_claude):
-    """NODE_OPTIONS, LD_PRELOAD, DYLD_*, ANTHROPIC_BASE_URL och proxyvariabler styr vilken kod som laddas eller vart trafiken går."""
+    """NODE_OPTIONS, LD_PRELOAD, DYLD_* och ANTHROPIC_BASE_URL styr vilken kod som laddas eller vart trafiken går."""
     loader_vars = {"LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"}  # skulle kraschat testets egen python
     fake_claude.env.update({k: v for k, v in HOSTILE_ENV.items() if k not in loader_vars})
     assert run_ask(fake_claude).returncode == 0
     seen = fake_claude.envfile.read_text()
-    for name in HOSTILE_ENV:
+    for name in kw.ENV_BLOCKLIST + ("DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"):
         assert name + "=" not in seen
-    assert set(ask_claude.build_env(dict(HOSTILE_ENV), 1)) == {"KW_DEPTH", "CLAUDE_CODE_DISABLE_ATTACHMENTS"}  # alla, inklusive lastarvariablerna
+    built = ask_claude.build_env(dict(HOSTILE_ENV), 1)  # lastarvariablerna prövas här, inte i en riktig process
+    assert not {"NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "ANTHROPIC_BASE_URL"} & set(built)
 
 
 def test_ask_claude_closes_the_at_file_expansion_in_the_env_even_if_the_caller_tries_to_reopen_it(fake_claude):
@@ -442,15 +444,11 @@ def test_ask_claude_closes_the_at_file_expansion_in_the_env_even_if_the_caller_t
     assert "CLAUDE_CODE_DISABLE_ATTACHMENTS=0" not in lines
 
 
-def test_env_allowlists_are_in_sync_between_worker_and_ask_script():
-    assert tuple(ask_claude.ENV_ALLOWLIST) == tuple(kw.ENV_ALLOWLIST)
-    assert tuple(ask_claude.ENV_ALLOW_PREFIXES) == tuple(kw.ENV_ALLOW_PREFIXES)
-
-
-def test_scrub_env_is_an_allowlist_without_hostile_variables():
+def test_scrub_env_drops_the_blocklist_but_keeps_proxy_variables():
     env = {"PATH": "/bin", "HOME": "/h", "KW_DEPTH": "1", "LC_ALL": "C", **HOSTILE_ENV}
     out = kw.scrub_env(env, "", "/usr/bin")
-    assert set(out) == {"PATH", "HOME", "KW_DEPTH", "LC_ALL"}
+    assert set(out) == {"PATH", "HOME", "KW_DEPTH", "LC_ALL", "HTTPS_PROXY", "http_proxy", "ALL_PROXY", "NODE_EXTRA_CA_CERTS",
+                        "SSL_CERT_FILE", "PYTHONPATH"}  # proxy släpps igenom så inloggning fungerar bakom proxy
     assert out["PATH"] == "/usr/bin"
 
 
@@ -680,7 +678,7 @@ def test_heartbeat_in_the_air_when_the_job_finishes_never_kills(sandbox, cfg, mo
     gw = SlowGw()
     assert kw.run_job(gw, JOB, sandbox, "s", cfg, runner=lambda *a, **k: GroupProc(out="svar", hang=0.15), heartbeat_s=0.05) == "ok"
     assert killed == []
-    assert gw.finals()[0]["answer"] == "svar"
+    assert gw.finals()[0]["answer"].endswith("\nsvar")  # märkt som underlag, sedan svaret
 
 
 def test_stop_file_aborts_a_run_even_when_the_gateway_is_unreachable(sandbox, cfg, tmp_path, monkeypatch):

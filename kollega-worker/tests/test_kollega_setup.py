@@ -349,7 +349,7 @@ def test_choose_claude_skips_broken_candidates_and_fails_when_none_work(tmp_path
 def test_launchd_plist_has_absolute_paths_the_service_path_and_no_secret(good_cfg, tmp_path):
     raw = kw.render_launchd_plist(good_cfg, "/usr/bin/python3", "/opt/kw/kollega_worker.py", str(tmp_path))
     data = plistlib.loads(raw)
-    assert data["ProgramArguments"] == ["/usr/bin/python3", "-I", "/opt/kw/kollega_worker.py", "run"]
+    assert data["ProgramArguments"] == ["/usr/bin/python3", "-I", "/opt/kw/kollega_worker.py", "--target", "claude", "run"]
     assert data["EnvironmentVariables"]["PATH"] == good_cfg.path
     assert data["EnvironmentVariables"]["KOLLEGA_CONFIG"] == good_cfg.config_path
     assert data["KeepAlive"] is True
@@ -369,7 +369,7 @@ def test_launchd_plist_escapes_odd_paths_and_refuses_relative_ones(good_cfg):
 def test_systemd_unit_has_absolute_paths_escapes_percent_and_holds_no_secret(good_cfg):
     cfg = kw.Config(**{**good_cfg.__dict__, "path": "/opt/100%/bin:/usr/bin"})
     unit = kw.render_systemd_unit(cfg, "/usr/bin/python3", "/opt/kw dir/kollega_worker.py", "/home/u")
-    assert 'ExecStart="/usr/bin/python3" "-I" "/opt/kw dir/kollega_worker.py" "run"' in unit
+    assert 'ExecStart="/usr/bin/python3" "-I" "/opt/kw dir/kollega_worker.py" "--target" "claude" "run"' in unit
     assert 'Environment="PATH=/opt/100%%/bin:/usr/bin"' in unit
     assert "Restart=always" in unit
     assert "NoNewPrivileges=yes" in unit
@@ -665,7 +665,7 @@ def test_a_stop_file_makes_a_job_refuse_to_start(good_cfg, sandbox_for):
         def call(self, *a, **k):
             return 200, {}
 
-    job = {"id": "a" * 32, "topic": "t1", "question": "q", "claim_token": "x" * 12}
+    job = {"id": "a" * 32, "topic": "t1", "question": "q", "target": "claude", "mode": "ask", "sender_role": "web", "claim_token": "x" * 12}
     assert kw.run_job(Gw(), job, sandbox_for, "s", good_cfg, runner=lambda *a, **k: pytest.fail("får inte köras")) == "stopped"
 
 

@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""kollega_worker.py: arbetaren som låter ChatGPT (på webben) fråga Claude Code på DIN dator eller server.
+"""kollega_worker.py: arbetaren som låter agenter (ChatGPT på webben, Claude Code, Codex CLI) fråga Claude Code eller Codex CLI på DIN maskin.
 
 Vad den gör: hämtar frågor från din Memaix-gateway (long-poll, bara UTGÅENDE https-anrop, ingen port öppnas) och kör varje
-fråga mot ask_claude.py, som startar `claude -p` UTAN verktyg. Svaret (högst 16 KB) postas tillbaka. Ett jobb i taget.
-Samma fil är också kommandoraden: `kollega-worker setup | --check | stop | resume | uninstall | run`.
+fråga mot ask_claude.py (`claude -p` UTAN verktyg) eller ask_codex.py (`codex exec`), beroende på target. Svaret postas tillbaka. Ett jobb i taget.
+Samma fil är också kommandoraden: `kollega-worker [--target claude|codex] setup | --check | stop | resume | uninstall | run`.
 
 FILEN ÄR MEDVETET EN ENDA FIL: tjänsten startas med `python3 -I`, och -I tar bort skriptkatalogen ur sys.path, så en
 modul bredvid hade inte gått att importera under launchd/systemd. Ändra inte till flera moduler utan att lösa det.
 Samma skäl gäller ask_claude.py, som därför inte importerar något av oss.
+
+TVÅ MÅL, EN FIL (S3): arbetaren har inställningen `target`, claude eller codex, en per installation/tjänst (set_target ger varje
+instans egna namn och kataloger; claude behåller de gamla). Den hämtar bara jobb för sitt target (`next?target=`) och kontrollerar
+dessutom själv (job_route) att jobbets target och avsändarroll passar, annars körs inget (`wrong_target`):
+  claude: tar `web` och `codex_cli`, kör ask_claude.py (claude -p utan verktyg).
+  codex:  tar bara `claude_code`, kör ask_codex.py (`codex exec`, UTAN sandlåda om användaren bekräftat det i setup, annars read-only).
+Prompten byggs här ur fasta mallar (kollega_prompts.py) och skickas på stdin; gatewayn bär bara data. Svaret märks som underlag.
 
 SÄKERHETSMODELL (granskning 2026-12-13; spärrarna nedan ska alla vara sanna samtidigt, annars körs ingenting):
   1. Claude körs utan verktyg (`--no-tools`), i en egen TOM arbetskatalog, med `--setting-sources ""` och
      `--permission-prompts none`. Det är inte `--cwd` som skyddar filer, det är att det inte finns några verktyg.
   2. ask_claude.py startas med `python3 -I`, och arbetaren vägrar starta om det skriptet saknar säkerhetsflaggorna
      (inklusive spärrarna mot `@/sökväg`-expansion och snedstrecksfrågor) eller är skrivbart för andra (check_ask_script).
-     Varje kommando kontrolleras en sista gång (assert_safe_cmd), och claude-binären och dess katalogkedja kontrolleras
-     före VARJE jobb (ClaudeGuard), inte bara vid start.
+     Varje kommando kontrolleras en sista gång (assert_safe_cmd). claude-binären kontrolleras vid start och i --check
+     (check_claude_bin: ägd av dig eller root, inte skrivbar för alla).
   3. Klienthemligheten läses bara ur en fil med rättigheter 600 (eller macOS-nyckelringen), aldrig ur argv, miljö eller logg.
-     Miljön som claude ärver är en allowlist (scrub_env), inte ett filter: inga proxy-, node- eller länkarvariabler.
+     Miljön som claude ärver är din miljö minus hemlighetsliknande variabler (SECRETISH) och en kort spärrlista (ENV_BLOCKLIST:
+     NODE_OPTIONS, LD_PRELOAD, DYLD_* m.fl.), se scrub_env. Proxyvariabler följer med så att inloggningen fungerar bakom proxy.
      Gatewayn nås utan att följa omdirigeringar (en 3xx är ett fel, aldrig en ny adress som får vår Authorization).
   4. Konfigfilen avgör vart hemligheten skickas och vilken binär som körs: den måste ägas av dig och inte vara skrivbar för andra.
   5. Svaret klipps till 16 KB, fel blir korta fasta koder (stderr från claude vidarebefordras aldrig).
@@ -36,7 +44,6 @@ import argparse
 import base64
 import getpass
 import glob
-import hashlib
 import http.client
 import json
 import os
@@ -59,13 +66,32 @@ from typing import Callable, Mapping, Optional
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 ASK = os.path.join(DIR, "ask_claude.py")
-VERSION = "0.1.0"
+ASK_CODEX = os.path.join(DIR, "ask_codex.py")
+PROMPTS = os.path.join(DIR, "kollega_prompts.py")
+VERSION = "0.2.0"
+TARGETS = ("claude", "codex")
+# EN installation = EN tjänst = ETT target. Vill man köra båda på samma maskin installerar man två instanser; de får egna
+# namn, kataloger och hemligheter (claude-instansen behåller de gamla namnen). set_target() väljer instans och anropas av
+# main() före allt annat, och av testerna.
+CURRENT_TARGET = "claude"
 APP = "kollega-worker"
 LABEL = "org.memaix.kollega-worker"  # launchd-etikett
 UNIT = "kollega-worker.service"  # systemd-enhet
 
+
+def set_target(target: str) -> None:
+    """Väljer vilken instans (claude eller codex) alla standardnamn och -kataloger gäller."""
+    global CURRENT_TARGET, APP, LABEL, UNIT
+    if target not in TARGETS:
+        raise Refuse("okänt target")
+    CURRENT_TARGET = target
+    APP = "kollega-worker" + ("" if target == "claude" else "-" + target)
+    LABEL = "org.memaix." + APP
+    UNIT = APP + ".service"
+
+
 MAX_ANSWER_BYTES = 16 * 1024
-CLAUDE_TIMEOUT_S = 900
+CLAUDE_TIMEOUT_S = 900  # gäller även Codex (samma tidsgräns för båda målen)
 HEARTBEAT_S = 30
 SESSION_TTL_S = 3600  # samma som gatewayns innehålls-TTL
 POLL_WAIT_S = 25
@@ -79,17 +105,27 @@ SECRETISH = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|BW_|^KOLLE
 REQUIRED_ASK_MARKERS = ('"--tools"', '"--setting-sources"', '"--permission-prompts"', '"none"', "--no-tools",
                         '"--disable-slash-commands"', '"--settings"', """'{"permissions":{"deny":["Read"]}}'""",
                         'env["CLAUDE_CODE_DISABLE_ATTACHMENTS"] = "1"')
-# Miljön claude får ärva. MÅSTE vara identisk med ask_claude.ENV_ALLOWLIST (testet test_env_allowlists_are_in_sync).
-ENV_ALLOWLIST = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TERM",
-                 "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR")
-ENV_ALLOW_PREFIXES = ("LC_",)
+# Miljön claude får ärva: allt utom hemlighetsliknande variabler (SECRETISH) och en kort spärrlista över variabler som styr
+# vilken kod som laddas eller vart trafiken går. Proxyvariabler (HTTPS_PROXY m.fl.) släpps igenom, så att inloggningen fungerar
+# bakom en företagsproxy. ask_claude.py har samma regel (en egen kopia, filerna får inte importera varandra).
+REQUIRED_CODEX_MARKERS = ('"--dangerously-bypass-approvals-and-sandbox"', '"read-only"', '"--skip-git-repo-check"', "def build_codex_cmd")
+ENV_BLOCKLIST = ("NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "ANTHROPIC_BASE_URL")
+ENV_BLOCK_PREFIXES = ("DYLD_",)
+# Vilka avsändarroller varje target tar emot (samma policymatris som gatewayn, kontrollerad en gång till här: fail closed).
+# web = ChatGPT i webbläsaren (indata utifrån, körs bara mot claude utan verktyg), claude_code/codex_cli = lokala klienter.
+ROLES_BY_TARGET = {"claude": ("web", "codex_cli"), "codex": ("claude_code",)}
+# Claude-sessionsprefix per avsändarroll, så att webb och codex_cli aldrig delar session (web behåller "gpt" av bakåtkompatibilitet).
+PREFIX_BY_ROLE = {"web": "gpt", "codex_cli": "cdx"}
+CODEX_ACCESS = ("full", "read-only")  # codex_access i konfigen; allt annat är en vägran
 STATE_MARKER = ".kollega-worker-state"  # skrivs bara av setup; purge raderar inget utan den
 STATE_MARKER_TEXT = "kollega-worker state dir v1: skapad av `kollega-worker setup`. Utan den här filen raderar `uninstall --purge` ingenting.\n"
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,4096}")  # en åtkomsttoken med radbrytning eller blanksteg är trasig indata
 DEFAULT_SYSTEM_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
-CONFIG_KEYS = ("base_url", "client_id", "secret_file", "state_dir", "claude_bin", "path", "token_url", "audience")
+CONFIG_KEYS = ("base_url", "client_id", "secret_file", "state_dir", "claude_bin", "path", "token_url", "audience",
+               "target", "codex_bin", "codex_workdir", "codex_access")
 # Miljövariabel per konfignyckel: KOLLEGA_<NYCKEL> (KOLLEGA_BASE_URL, KOLLEGA_SECRET_FILE ...). `path` styrs bara av konfigen.
-ENV_OVERRIDES = {key: "KOLLEGA_" + key.upper() for key in CONFIG_KEYS if key != "path"}
+# `path`, `target` och `codex_access` styrs bara av konfigen: full åtkomst ska aldrig kunna slås på av en miljövariabel.
+ENV_OVERRIDES = {key: "KOLLEGA_" + key.upper() for key in CONFIG_KEYS if key not in ("path", "target", "codex_access")}
 
 
 class Refuse(Exception):
@@ -105,11 +141,15 @@ class Config:
     client_id: str
     secret_file: str
     state_dir: str
-    claude_bin: str
-    path: str  # PATH som claude körs med (och som tjänsten startas med): måste hitta både claude och node
+    claude_bin: str  # tom för target codex
+    path: str  # PATH som claude/codex körs med (och som tjänsten startas med): måste hitta både programmet och node
     config_path: str
     token_url: str = ""
     audience: str = ""
+    target: str = "claude"  # vilken kö-lane arbetaren betjänar: claude eller codex
+    codex_bin: str = ""  # bara target codex
+    codex_workdir: str = ""  # Codex arbetskatalog (standard: hemkatalogen)
+    codex_access: str = "read-only"  # full = ingen sandlåda (bekräftas i setup), read-only = skrivskyddad
 
     @property
     def stop_file(self) -> str:
@@ -175,23 +215,34 @@ def validate_config(data: dict, config_path: str) -> Config:
     for key, value in data.items():
         if not isinstance(value, str):
             raise Refuse(f"konfigvärdet {key} måste vara text")
-    for key in ("base_url", "client_id", "secret_file", "claude_bin"):
+    target = data.get("target") or "claude"
+    if target not in TARGETS:
+        raise Refuse("target måste vara claude eller codex")
+    if target != CURRENT_TARGET:
+        raise Refuse("konfigens target stämmer inte med instansen (använd --target)")
+    exe_key = "claude_bin" if target == "claude" else "codex_bin"
+    for key in ("base_url", "client_id", "secret_file", exe_key):
         if not data.get(key):
             raise Refuse(f"konfigen saknar {key}")
+    access = data.get("codex_access") or "read-only"
+    if access not in CODEX_ACCESS:
+        raise Refuse("codex_access måste vara full eller read-only")  # okänt värde stänger, det gissas aldrig
     _require_https(data["base_url"], "base_url")
     if data.get("token_url"):
         _require_https(data["token_url"], "token_url")
     if not CLIENT_ID_RE.fullmatch(data["client_id"]):
         raise Refuse("client_id har ogiltiga tecken")
     state_dir = data.get("state_dir") or default_state_dir()
-    for key, value in (("secret_file", data["secret_file"]), ("claude_bin", data["claude_bin"]), ("state_dir", state_dir)):
+    workdir = data.get("codex_workdir") or os.path.expanduser("~")
+    for key, value in (("secret_file", data["secret_file"]), (exe_key, data[exe_key]), ("state_dir", state_dir), ("codex_workdir", workdir)):
         if not os.path.isabs(value) or re.search(r"[\x00-\x1f\x7f]", value):
             raise Refuse(f"{key} måste vara en absolut sökväg")
-    path = data.get("path") or ":".join((os.path.dirname(data["claude_bin"]),) + DEFAULT_SYSTEM_PATH)
+    path = data.get("path") or ":".join((os.path.dirname(data[exe_key]),) + DEFAULT_SYSTEM_PATH)
     _validate_path_list(path)
     return Config(base_url=data["base_url"], client_id=data["client_id"], secret_file=data["secret_file"], state_dir=state_dir,
-                  claude_bin=data["claude_bin"], path=path, config_path=config_path, token_url=data.get("token_url", ""),
-                  audience=data.get("audience", ""))
+                  claude_bin=data.get("claude_bin", ""), path=path, config_path=config_path, token_url=data.get("token_url", ""),
+                  audience=data.get("audience", ""), target=target, codex_bin=data.get("codex_bin", ""), codex_workdir=workdir,
+                  codex_access=access)
 
 
 def load_config(path: Optional[str] = None, environ: Optional[Mapping[str, str]] = None) -> Config:
@@ -284,157 +335,76 @@ def read_secret(cfg: Config, runner: Callable = subprocess.run, platform_name: s
     return value
 
 
-def check_ask_script(path: str = ASK) -> None:
-    """Vägrar köra om ask_claude.py saknar säkerhetsflaggorna (se REQUIRED_ASK_MARKERS) eller går att skriva för andra."""
-    st = os.stat(path)
-    if st.st_uid != os.getuid() or st.st_mode & 0o022:
-        raise Refuse("ask_claude.py ägs av någon annan eller är skrivbar för andra")
-    with open(path, encoding="utf-8") as fh:
-        text = fh.read()
-    if any(marker not in text for marker in REQUIRED_ASK_MARKERS):
-        raise Refuse("ask_claude.py saknar säkerhetsflaggor")
-
-
-def _private_group(gid: int) -> bool:
-    """Sant om gruppen är vår egen primärgrupp utan andra medlemmar (Ubuntus "user private group", umask 002).
-    En grupp som delas med andra, t.ex. `admin` eller `staff`, räknas som andra och duger inte som skrivrätt."""
-    if gid != os.getgid():
-        return False
+def check_script(path: str, markers: tuple, what: str) -> None:
+    """Vägrar köra om ett hjälpskript saknar säkerhetsmarkörerna eller går att skriva för andra (eller inte är vårt)."""
     try:
-        import grp  # bara Unix; paketet stöder inte Windows
-        members = grp.getgrgid(gid).gr_mem
-    except (ImportError, KeyError):
-        return False
-    return all(m == getpass.getuser() for m in members)
-
-
-def _check_dir_entry(path: str, strict: bool, what: str) -> None:
-    """En katalog i kedjan. `strict` (katalogen som håller binären/PATH-posten): ingen skrivrätt för grupp eller andra.
-    Förfäder: andra får inte skriva (utom med sticky bit, som /tmp), och grupp bara om gruppen är vår privata eller ägaren root."""
-    try:
-        st = os.lstat(path)
+        st = os.stat(path)
+        if st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise Refuse(f"{what} ägs av någon annan eller är skrivbar för andra")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
     except OSError as exc:
-        raise Refuse(f"{what}: en katalog i kedjan går inte att läsa") from exc
-    if st.st_uid not in (0, os.getuid()):
-        raise Refuse(f"{what}: en katalog i kedjan ägs av någon annan")
-    if stat.S_ISLNK(st.st_mode):
-        return  # länken själv är ägarkontrollerad ovan; målets kedja kontrolleras separat via realpath
-    if not stat.S_ISDIR(st.st_mode):
-        raise Refuse(f"{what}: en post i kedjan är inte en katalog")
-    group_ok = _private_group(st.st_gid)
-    if strict:
-        if st.st_mode & 0o002 or (st.st_mode & 0o020 and not group_ok):
-            raise Refuse(f"{what}: katalogen är skrivbar för andra")
-        return
-    if st.st_mode & stat.S_ISVTX:
-        return  # sticky bit (som /tmp): andra kan skapa poster men inte byta ut eller ta bort våra
-    if st.st_mode & 0o002:
-        raise Refuse(f"{what}: en katalog i kedjan är skrivbar för andra")
-    if st.st_mode & 0o020 and not group_ok and st.st_uid != 0:
-        raise Refuse(f"{what}: en katalog i kedjan är skrivbar för en delad grupp")
+        raise Refuse(f"{what} saknas eller går inte att läsa") from exc
+    if any(marker not in text for marker in markers):
+        raise Refuse(f"{what} saknar säkerhetsflaggor")
 
 
-def check_dir_chain(directory: str, what: str) -> None:
-    """Hela kedjan upp till / för en katalog, både som den är skriven och efter att symlänkar lösts upp (en 0777-katalog
-    någonstans i kedjan låter vem som helst byta ut binären under oss). Bladkatalogen är strikt, förfäderna något mildare."""
-    if not os.path.isabs(directory):
-        raise Refuse(f"{what}: kräver absolut sökväg")
-    for leaf in dict.fromkeys((os.path.normpath(directory), os.path.realpath(directory))):
-        cur = leaf
-        while True:
-            _check_dir_entry(cur, strict=(cur == leaf), what=what)
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                break
-            cur = parent
+def check_ask_script(path: str = ASK) -> None:
+    """Claude-hjälpskriptet (ask_claude.py): se REQUIRED_ASK_MARKERS."""
+    check_script(path, REQUIRED_ASK_MARKERS, "ask_claude.py")
 
 
-def _chain_dirs(path: str, what: str) -> list:
-    """Katalogerna som håller varje led i en symlänkskedja (claude -> .../cli.js -> ...), inklusive målet. Länkarna själva
-    måste ägas av oss eller root. Max 40 led (cykel = vägran)."""
-    dirs, cur = [], path
-    for _ in range(40):
-        dirs.append(os.path.dirname(cur))
-        if not os.path.islink(cur):
-            return dirs
-        if os.lstat(cur).st_uid not in (0, os.getuid()):
-            raise Refuse(f"{what}: en symlänk ägs av någon annan")
-        cur = os.path.normpath(os.path.join(os.path.dirname(cur), os.readlink(cur)))
-    raise Refuse(f"{what}: för många symlänkar")
+def check_codex_script(path: Optional[str] = None) -> None:
+    """Codex-hjälpskriptet (ask_codex.py): de två lägena och flaggan som slår av sandlådan måste vara de vi granskat."""
+    check_script(path or ASK_CODEX, REQUIRED_CODEX_MARKERS, "ask_codex.py")
+
+
+def _load_prompts():
+    """Laddar kollega_prompts.py via sökväg (arbetaren körs med `python3 -I`, där grannfiler inte importeras vanligt). Samma
+    ägar- och skrivrättighetskontroll som hjälpskripten: en fil som någon annan kan ändra är instruktionerna till Claude/Codex."""
+    import importlib.util
+    check_script(PROMPTS, ('"ask"', '"second_opinion"', "def build_prompt"), "kollega_prompts.py")
+    spec = importlib.util.spec_from_file_location("kollega_prompts", PROMPTS)
+    if spec is None or spec.loader is None:
+        raise Refuse("kollega_prompts.py går inte att ladda")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_codex_bin(path: str) -> str:
+    """codex-binären: samma regler som för claude (check_exe)."""
+    return check_exe(path, "codex-binären")
 
 
 def check_claude_bin(path: str) -> str:
-    """claude-binären: absolut sökväg, en körbar vanlig fil (efter att symlänkar lösts upp), ägd av oss eller root och
-    inte skrivbar för grupp/andra, OCH varje katalog i kedjan (för varje symlänksled och målet) måste vara betrodd
-    (check_dir_chain). Under nvm är den en symlänk till ett node-skript; det är målet som kontrolleras."""
+    """claude-binären: se check_exe."""
+    return check_exe(path, "claude-binären")
+
+
+def check_exe(path: str, what: str) -> str:
+    """En binär (claude/codex): absolut sökväg, en körbar vanlig fil (efter att symlänkar lösts upp), ägd av dig eller root och inte
+    skrivbar för alla. Under nvm är claude en symlänk till ett node-skript; det är målet som kontrolleras. Körs vid start och i
+    `--check`, inte före varje jobb (normalsäker nivå: vi försöker inte stå emot någon som redan kan skriva i din hemkatalog)."""
     if not os.path.isabs(path):
-        raise Refuse("claude-binären måste anges med absolut sökväg")
+        raise Refuse(f"{what} måste anges med absolut sökväg")
     real = os.path.realpath(path)
     try:
         st = os.stat(real)
     except OSError as exc:
-        raise Refuse("claude-binären finns inte") from exc
+        raise Refuse(f"{what} finns inte") from exc
     if not stat.S_ISREG(st.st_mode) or not os.access(real, os.X_OK):
-        raise Refuse("claude-binären är inte en körbar fil")
-    if st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o022:
-        raise Refuse("claude-binären ägs av någon annan eller är skrivbar för andra")
-    try:
-        chain = _chain_dirs(path, "claude-binären")
-    except OSError as exc:
-        raise Refuse("claude-binären går inte att granska") from exc
-    for directory in dict.fromkeys(chain + [os.path.dirname(real)]):
-        check_dir_chain(directory, "claude-binären")
+        raise Refuse(f"{what} är inte en körbar fil")
+    if st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o002:
+        raise Refuse(f"{what} ägs av någon annan eller är skrivbar för alla")
     return path
 
 
-def check_service_path(path: str) -> None:
-    """Varje post i PATH som claude körs med måste vara en betrodd katalog: annars kan en planterad `node` (eller annat som
-    `claude` startar) i en skrivbar katalog köras i stället för den riktiga."""
-    for entry in path.split(":"):
-        check_dir_chain(entry, f"PATH-posten {entry}")
-
-
-def trusted_dirs(path: str) -> list:
-    """De poster i en PATH-sträng som klarar check_dir_chain. Används vid setup så att `which` aldrig hittar något i en
-    opålitlig katalog och så att tjänstens PATH bara innehåller betrodda kataloger."""
-    out = []
-    for entry in path.split(":"):
-        try:
-            if entry and os.path.isabs(entry):
-                check_dir_chain(entry, "PATH")
-                out.append(entry)
-        except Refuse:
-            continue
-    return out
-
-
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-class ClaudeGuard:
-    """Låser fast VILKEN claude som godkändes vid start (realpath, inode, storlek, ändringstid och sha256) och kontrollerar före
-    varje jobb att den är densamma och att hela kedjan fortfarande är betrodd. Ändras binären (t.ex. en uppdatering) vägrar
-    arbetaren jobb tills tjänsten startats om, hellre än att köra något som inte godkändes."""
-
-    def __init__(self, cfg: Config):
-        self.cfg = cfg
-        self.fingerprint = self._measure()
-
-    def _measure(self) -> tuple:
-        check_claude_bin(self.cfg.claude_bin)
-        check_service_path(self.cfg.path)
-        real = os.path.realpath(self.cfg.claude_bin)
-        st = os.stat(real)
-        return (real, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, _sha256_file(real))
-
-    def verify(self) -> None:
-        if self._measure() != self.fingerprint:
-            raise Refuse("claude-binären har ändrats sedan start")
+def check_workdir(path: str) -> str:
+    """Codex arbetskatalog (codex_workdir): måste finnas. Med full åtkomst är det bara ett startläge, inte en avgränsning."""
+    if not os.path.isdir(path):
+        raise Refuse("codex_workdir finns inte")
+    return path
 
 
 def check_sandbox(path: str, home: Optional[str] = None) -> str:
@@ -458,31 +428,56 @@ def check_state_dir(path: str) -> None:
         raise Refuse("tillståndskatalogen är inte en privat vanlig katalog")
 
 
-def build_cmd(topic: str, sandbox: str, cfg: Config) -> list[str]:
-    return [sys.executable, "-I", ASK, topic, "--prefix", "gpt", "--no-tools", "--source", "ChatGPT (webben)",
+def build_cmd(topic: str, sandbox: str, cfg: Config, role: str = "web") -> list[str]:
+    """Kommandot för claude-målet. Prefixet (och därmed sessionen) följer avsändarrollen: webb och codex_cli delar aldrig session."""
+    if role not in PREFIX_BY_ROLE:
+        raise Refuse("avsändarrollen får inte frågas via claude")
+    source = _load_prompts().SOURCE_BY_ROLE[role]
+    return [sys.executable, "-I", ASK, topic, "--prefix", PREFIX_BY_ROLE[role], "--no-tools", "--source", source,
             "--cwd", sandbox, "--state-dir", cfg.state_dir, "--claude-bin", cfg.claude_bin,
             "--timeout", str(CLAUDE_TIMEOUT_S), "--max-calls", "8"]
 
 
+def build_codex_cmd(thread: str, cfg: Config) -> list[str]:
+    """Kommandot för codex-målet. Läget (full/read-only) kommer ur konfigen och aldrig ur jobbet."""
+    return [sys.executable, "-I", ASK_CODEX, thread, "--access", cfg.codex_access, "--state-dir", cfg.state_dir,
+            "--codex-bin", cfg.codex_bin, "--cwd", cfg.codex_workdir, "--timeout", str(CLAUDE_TIMEOUT_S), "--max-calls", "8"]
+
+
 def assert_safe_cmd(cmd: list[str], sandbox: str, cfg: Config) -> None:
-    """Sista spärren före körning: varje säkerhetsflagga måste finnas med rätt värde, annars körs inget."""
-    if len(cmd) < 3 or cmd[1] != "-I" or cmd[2] != ASK:
+    """Sista spärren före körning: varje säkerhetsflagga måste finnas med rätt värde, annars körs inget.
+    Claude-kommandot: --no-tools och egen tom arbetskatalog. Codex-kommandot: rätt skript och --access exakt som konfigen
+    säger (full ges aldrig om konfigen säger read-only, och tvärtom)."""
+    if len(cmd) < 3 or cmd[1] != "-I":
+        raise Refuse("kommandot saknar -I eller pekar fel")
+    if cmd[2] == ASK_CODEX and cfg.target == "codex":
+        for flag, want in (("--access", cfg.codex_access), ("--state-dir", cfg.state_dir), ("--codex-bin", cfg.codex_bin),
+                           ("--cwd", cfg.codex_workdir)):
+            if cmd.count(flag) != 1 or cmd[cmd.index(flag) + 1 : cmd.index(flag) + 2] != [want]:
+                raise Refuse(f"kommandot saknar {flag}")
+        if cfg.codex_access not in CODEX_ACCESS or "--no-tools" in cmd:
+            raise Refuse("ogiltigt codex-läge")
+        return
+    if cmd[2] != ASK or cfg.target != "claude":
         raise Refuse("kommandot saknar -I eller pekar fel")
     if "--no-tools" not in cmd or "--allow-dir" in cmd or "--web" in cmd:
         raise Refuse("kommandot saknar --no-tools")
-    for flag, want in (("--prefix", "gpt"), ("--cwd", sandbox), ("--state-dir", cfg.state_dir), ("--claude-bin", cfg.claude_bin)):
+    prefix = cmd[cmd.index("--prefix") + 1] if "--prefix" in cmd and cmd.index("--prefix") + 1 < len(cmd) else ""
+    if prefix not in PREFIX_BY_ROLE.values():
+        raise Refuse("kommandot saknar --prefix")
+    for flag, want in (("--cwd", sandbox), ("--state-dir", cfg.state_dir), ("--claude-bin", cfg.claude_bin)):
         if flag not in cmd or cmd[cmd.index(flag) + 1 : cmd.index(flag) + 2] != [want]:
             raise Refuse(f"kommandot saknar {flag}")
 
 
 def scrub_env(env: dict, secret: str = "", path: Optional[str] = None) -> dict:  # nosec B107 -- tom standard, inte en hemlighet
-    """Miljön som ask_claude.py (och därmed claude) ärver: en ALLOWLIST, så att NODE_OPTIONS, LD_PRELOAD, DYLD_*,
-    ANTHROPIC_BASE_URL, proxyvariabler och liknande aldrig följer med. Dessutom bort: allt som ser ut som nyckel/token/hemlighet
+    """Miljön som ask_claude.py (och därmed claude) ärver: allt utom spärrlistan (NODE_OPTIONS, LD_PRELOAD, DYLD_*,
+    ANTHROPIC_BASE_URL). Dessutom bort: allt som ser ut som nyckel/token/hemlighet
     och varje variabel som innehåller klienthemligheten. KW_DEPTH (loopskyddet) släpps igenom till ask_claude.py.
     PATH sätts från konfigen så att körningen är densamma oavsett hur arbetaren startades."""
-    allowed = set(ENV_ALLOWLIST) | {"KW_DEPTH"}
     out = {k: v for k, v in env.items()
-           if (k in allowed or k.startswith(ENV_ALLOW_PREFIXES)) and not SECRETISH.search(k) and not (secret and secret in v)}
+           if k not in ENV_BLOCKLIST and not k.startswith(ENV_BLOCK_PREFIXES) and not SECRETISH.search(k)
+           and not (secret and secret in v)}
     out["PATH"] = path or env.get("PATH", ":".join(DEFAULT_SYSTEM_PATH))
     return out
 
@@ -494,7 +489,7 @@ def clip_answer(text: str, limit: int = MAX_ANSWER_BYTES) -> str:
     return data[:limit].decode("utf-8", errors="ignore")
 
 
-def map_error(stderr: str, returncode: int, timed_out: bool = False) -> str:
+def map_error(stderr: str, returncode: int, timed_out: bool = False, target: str = "claude") -> str:
     """Kort felkod. Texten från ask_claude används bara för att välja kod och skickas aldrig vidare.
     Strängarna här måste matcha felmeddelandena i ask_claude.py (testet test_map_error_matches_ask_claude_messages)."""
     if timed_out or "svarade inte inom" in stderr:
@@ -507,7 +502,7 @@ def map_error(stderr: str, returncode: int, timed_out: bool = False) -> str:
         return "bad_input"
     if "för djup kedja" in stderr:
         return "too_deep"
-    return "claude_failed"
+    return "codex_failed" if target == "codex" else "claude_failed"
 
 
 # ----------------------------------------------------------------------------- städning (H4: sessionsavskrifter)
@@ -526,7 +521,7 @@ def cleanup_sessions(sandbox: str, projects: str, state: str, now: Optional[floa
     if os.path.isdir(state):
         for name in os.listdir(state):
             full = os.path.join(state, name)
-            if not re.fullmatch(r"claude-gpt-[A-Za-z0-9._-]{1,60}\.json", name) or os.path.islink(full):
+            if not re.fullmatch(r"claude-(gpt|cdx)-[A-Za-z0-9._-]{1,60}\.json", name) or os.path.islink(full):
                 continue
             if now - os.lstat(full).st_mtime < ttl:
                 continue
@@ -544,6 +539,18 @@ def cleanup_sessions(sandbox: str, projects: str, state: str, now: Optional[floa
             full = os.path.join(pdir, name)
             if not os.path.islink(full) and now - os.lstat(full).st_mtime >= ttl:
                 removed += _rm(full, tree=os.path.isdir(full))
+    return removed
+
+
+def cleanup_codex_state(state: str, now: Optional[float] = None, ttl: int = SESSION_TTL_S) -> int:
+    """Tar bort tråd-tillståndet (codex-<tråd>.json) som är äldre än TTL. Codex egna sessionsfiler (~/.codex/sessions) rörs inte."""
+    now = time.time() if now is None else now
+    removed = 0
+    if os.path.isdir(state):
+        for name in os.listdir(state):
+            full = os.path.join(state, name)
+            if re.fullmatch(r"codex-[A-Za-z0-9._-]{1,60}\.json", name) and not os.path.islink(full) and now - os.lstat(full).st_mtime >= ttl:
+                removed += _rm(full)
     return removed
 
 
@@ -678,10 +685,30 @@ def job_envelope_ok(job: dict) -> bool:
             and isinstance(job.get("claim_token"), str) and 8 <= len(job["claim_token"]) <= 200)
 
 
+def _opt_text_ok(value: object, limit: int) -> bool:
+    """Valfritt textfält (context, expected_output): saknas/None är OK, annars en kodbar text inom taket."""
+    return value is None or (isinstance(value, str) and len(value) <= limit and _encodable(value))
+
+
 def valid_job(job: dict) -> bool:
     q = job.get("question")
     return (job_envelope_ok(job) and isinstance(job.get("topic"), str)
-            and bool(TOPIC_RE.fullmatch(job["topic"])) and isinstance(q, str) and 0 < len(q) <= 8000 and _encodable(q))
+            and bool(TOPIC_RE.fullmatch(job["topic"])) and isinstance(q, str) and 0 < len(q) <= 8000 and _encodable(q)
+            and _opt_text_ok(job.get("context"), 20000) and _opt_text_ok(job.get("expected_output"), 500))
+
+
+def job_route(job: dict, cfg: Config) -> str:
+    """Policyn på arbetarsidan (fail closed, samma matris som gatewayn men kontrollerad en gång till): jobbet måste vara
+    riktat mot VÅRT target, avsändarrollen måste vara en av dem vårt target tar emot, och mode måste vara känt. Saknas något
+    av det (t.ex. en gammal gateway utan v2) nekas jobbet. Returnerar avsändarrollen."""
+    if job.get("target") != cfg.target:
+        raise Refuse("jobbet är riktat mot ett annat target")
+    role = job.get("sender_role")
+    if not isinstance(role, str) or role not in ROLES_BY_TARGET[cfg.target]:
+        raise Refuse("avsändarrollen får inte rikta sig mot det här targetet")
+    if job.get("mode") not in ("ask", "review", "second_opinion"):
+        raise Refuse("okänt mode")
+    return role
 
 
 def _kill(proc) -> None:
@@ -701,12 +728,11 @@ def _kill(proc) -> None:
 
 
 
-def run_job(gw: Gateway, job: dict, sandbox: str, secret: str, cfg: Config, runner=subprocess.Popen, heartbeat_s: float = HEARTBEAT_S,
-            guard: Optional[ClaudeGuard] = None) -> str:
+def run_job(gw: Gateway, job: dict, sandbox: str, secret: str, cfg: Config, runner=subprocess.Popen, heartbeat_s: float = HEARTBEAT_S) -> str:
     """Kör ett jobb och postar svar eller felkod. Returnerar den kod som postades ("ok" eller felkod).
-    Före varje start: STOP-filen, frågan går att koda, ask_claude.py och claude-binären (med hela kedjan) är fortfarande
-    betrodda och oförändrade, och kommandot har alla säkerhetsflaggor. Faller något av det postas en FAST felkod; arbetaren
-    kraschar aldrig av ett enskilt jobb."""
+    Före varje start: STOP-filen, indatan är giltig, jobbet är riktat mot VÅRT target från en tillåten roll (job_route),
+    mallen går att bygga, hjälpskriptet är fortfarande betrott och kommandot har alla säkerhetsflaggor. Faller något av det
+    postas en FAST felkod; arbetaren kraschar aldrig av ett enskilt jobb."""
     path = "/api/kollega/answer/" + job["id"]
     token = job["claim_token"]
     if os.path.exists(cfg.stop_file):
@@ -714,18 +740,39 @@ def run_job(gw: Gateway, job: dict, sandbox: str, secret: str, cfg: Config, runn
     if not valid_job(job):
         return post(gw, path, token, "error", "bad_input")
     try:
-        check_ask_script()
-        (guard or ClaudeGuard(cfg)).verify()  # utan guard: åtminstone full kedjekontroll nu (ingen jämförelse med start)
-        cmd = build_cmd(job["topic"], sandbox, cfg)
+        role = job_route(job, cfg)
+    except Refuse:
+        return post(gw, path, token, "error", "wrong_target")  # fel target eller roll: kör aldrig, oavsett vad gatewayn skickade
+    agent = "Codex" if cfg.target == "codex" else "Claude"
+    try:
+        # Instruktionerna byggs här av fasta mallar (kollega_prompts); question/context/expected_output är bara data i dem.
+        prompt = _load_prompts().build_prompt(job["mode"], job["question"], job.get("context"), job.get("expected_output"), role,
+                                              agent, can_read_files=(cfg.target == "codex"))
+    except ValueError:
+        return post(gw, path, token, "error", "bad_input")
+    except (Refuse, OSError):
+        print("jobb nekat: kollega_prompts.py är inte betrodd", file=sys.stderr, flush=True)
+        return post(gw, path, token, "error", agent.lower() + "_untrusted")
+    try:
+        if cfg.target == "codex":
+            thread = job.get("thread_id") or job["id"]  # en kollega-tråd = en Codex-session
+            if not isinstance(thread, str) or not ID_RE.fullmatch(thread):
+                return post(gw, path, token, "error", "bad_input")
+            check_codex_script()
+            check_codex_bin(cfg.codex_bin)
+            cmd = build_codex_cmd(thread, cfg)
+        else:
+            check_ask_script()
+            cmd = build_cmd(job["topic"], sandbox, cfg, role)
         assert_safe_cmd(cmd, sandbox, cfg)
     except (Refuse, OSError):
-        print("jobb nekat: säkerhetskontroll föll (claude/ask_claude/kommando)", file=sys.stderr, flush=True)
-        return post(gw, path, token, "error", "claude_untrusted")
+        print("jobb nekat: säkerhetskontroll föll (hjälpskript/kommando)", file=sys.stderr, flush=True)
+        return post(gw, path, token, "error", agent.lower() + "_untrusted")
     try:
         proc = runner(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                       cwd=sandbox, start_new_session=True, env=scrub_env(dict(os.environ), secret, cfg.path))
     except OSError:
-        return post(gw, path, token, "error", "claude_failed")  # processen gick inte att starta alls
+        return post(gw, path, token, "error", agent.lower() + "_failed")  # processen gick inte att starta alls
     lost = threading.Event()
     done = threading.Event()
 
@@ -751,7 +798,7 @@ def run_job(gw: Gateway, job: dict, sandbox: str, secret: str, cfg: Config, runn
     timed_out = False
     hung = False
     try:
-        out, err = proc.communicate(job["question"], timeout=CLAUDE_TIMEOUT_S + 30)
+        out, err = proc.communicate(prompt, timeout=CLAUDE_TIMEOUT_S + 30)
     except (UnicodeError, OSError, ValueError):  # t.ex. bruten pipe: döda processgruppen och rapportera, kraschar inte arbetaren
         _kill(proc)
         out, err, hung = "", "", True
@@ -768,10 +815,11 @@ def run_job(gw: Gateway, job: dict, sandbox: str, secret: str, cfg: Config, runn
     if lost.is_set():
         return "lease_lost"  # gatewayn har ogiltigförklarat jobbet: posta inget
     if hung:
-        return post(gw, path, token, "error", "claude_failed")
+        return post(gw, path, token, "error", agent.lower() + "_failed")
     if timed_out or proc.returncode != 0 or not (out or "").strip():
-        return post(gw, path, token, "error", map_error(err or "", proc.returncode or 1, timed_out))
-    return post(gw, path, token, "ok", clip_answer(out))
+        return post(gw, path, token, "error", map_error(err or "", proc.returncode or 1, timed_out, cfg.target))
+    # Svaret märks som underlag, inte order, och klipps sedan till taket (16 KB) inklusive märkningen.
+    return post(gw, path, token, "ok", clip_answer(_load_prompts().answer_header(agent, job["mode"]) + out))
 
 
 
@@ -793,18 +841,17 @@ def post(gw: Gateway, path: str, token: str, status: str, text: str) -> str:
 
 # ----------------------------------------------------------------------------- huvudloop
 
-def poll_once(gw: Gateway, sandbox: str, secret: str, backoff: float, cfg: Config, sleep=time.sleep,
-              guard: Optional[ClaudeGuard] = None) -> float:
+def poll_once(gw: Gateway, sandbox: str, secret: str, backoff: float, cfg: Config, sleep=time.sleep) -> float:
     """Ett varv i huvudloopen. Returnerar nästa backoff. Allt utom 200 med giltigt jobb och 204 ger paus, så att
     401/403/oväntade koder aldrig blir en tät loop mot gatewayn."""
     try:
-        status, body = gw.call("GET", f"/api/kollega/next?wait={POLL_WAIT_S}", timeout=POLL_WAIT_S + 15)
+        status, body = gw.call("GET", f"/api/kollega/next?target={cfg.target}&wait={POLL_WAIT_S}", timeout=POLL_WAIT_S + 15)
     except (OSError, ValueError, http.client.HTTPException) as exc:
         print(f"poll-fel: {type(exc).__name__}: {safe_text(exc)}", file=sys.stderr, flush=True)
         sleep(backoff)
         return min(backoff * 2, 60.0)
     if status == 200 and valid_job(body):
-        run_job(gw, body, sandbox, secret, cfg, guard=guard)
+        run_job(gw, body, sandbox, secret, cfg)
         return 1.0
     if status == 200 and job_envelope_ok(body):
         post(gw, "/api/kollega/answer/" + body["id"], body["claim_token"], "error", "bad_input")  # trasigt jobb: svara nej, låt det inte ligga
@@ -819,9 +866,14 @@ def poll_once(gw: Gateway, sandbox: str, secret: str, backoff: float, cfg: Confi
 def preflight(cfg: Config) -> tuple:
     """Alla startkontroller på ett ställe (används av `run` och `--check`). Kastar Refuse vid första felet.
     Returnerar (sandbox, hemlighet)."""
-    check_ask_script()
-    check_claude_bin(cfg.claude_bin)
-    check_service_path(cfg.path)
+    _load_prompts()
+    if cfg.target == "codex":
+        check_codex_script()
+        check_codex_bin(cfg.codex_bin)
+        check_workdir(cfg.codex_workdir)
+    else:
+        check_ask_script()
+        check_claude_bin(cfg.claude_bin)
     check_state_dir(cfg.state_dir)
     sandbox = check_sandbox(cfg.sandbox_dir)
     return sandbox, read_secret(cfg)
@@ -837,7 +889,6 @@ def cmd_run() -> int:
         check_python()
         cfg = load_config()
         sandbox, secret = preflight(cfg)
-        guard = ClaudeGuard(cfg)
         gw = make_gateway(cfg, secret)
     except Refuse as exc:
         print(f"vägrar starta: {exc}", file=sys.stderr)
@@ -845,12 +896,15 @@ def cmd_run() -> int:
     backoff, last_cleanup = 1.0, 0.0
     while True:
         if time.time() - last_cleanup > 600:
-            cleanup_sessions(sandbox, cfg.projects_dir, cfg.state_dir)
+            if cfg.target == "claude":
+                cleanup_sessions(sandbox, cfg.projects_dir, cfg.state_dir)
+            else:
+                cleanup_codex_state(cfg.state_dir)
             last_cleanup = time.time()
         if os.path.exists(cfg.stop_file):
             time.sleep(30)
             continue
-        backoff = poll_once(gw, sandbox, secret, backoff, cfg, guard=guard)
+        backoff = poll_once(gw, sandbox, secret, backoff, cfg)
 
 
 # ----------------------------------------------------------------------------- stopp / återuppta
@@ -901,6 +955,18 @@ def cmd_stop_all(environ: Optional[Mapping[str, str]] = None, say: Callable = pr
     return code
 
 
+def cmd_stop_resume_instances(command: str, only: Optional[str], environ: Optional[Mapping[str, str]] = None) -> int:
+    """`stop`/`resume` över alla installerade instanser (claude alltid, codex bara om den är installerad), om inte --target anger en."""
+    code = 0
+    for target in ([only] if only else list(TARGETS)):
+        set_target(target)
+        if target == "codex" and not only and not os.path.lexists(default_config_path(environ)):
+            continue  # codex-instansen är inte installerad: skapa ingen tillståndskatalog åt den
+        code |= cmd_stop_all(environ) if command == "stop" else cmd_resume_all(environ)
+    set_target(only or "claude")
+    return code
+
+
 def cmd_resume(state_dir: str) -> int:
     path = os.path.join(state_dir, "STOP")
     if os.path.lexists(path):
@@ -924,22 +990,23 @@ def _version_key(path: str) -> tuple:
     return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
 
-def discover_claude(home: str, environ: Mapping[str, str]) -> list:
-    """Alla plausibla `claude`-sökvägar, i prioritetsordning: PATH först, sedan vanliga installationsplatser. Anrop till
-    `claude --version` avgör senare vilka som faktiskt fungerar; här listas bara det som finns som körbar fil."""
+def discover_exe(name: str, home: str, environ: Mapping[str, str], extra: tuple = ()) -> list:
+    """Alla plausibla sökvägar till `name` (claude eller codex), i prioritetsordning: PATH först, sedan vanliga installationsplatser
+    (nvm, fnm, volta, asdf, npm, bun, homebrew). Anrop till `<name> --version` avgör senare vilka som faktiskt fungerar; här listas
+    bara det som finns som körbar fil."""
     found: list = []
-    on_path = shutil.which("claude", path=":".join(trusted_dirs(environ.get("PATH", ""))))  # bara betrodda PATH-kataloger
+    on_path = shutil.which(name, path=environ.get("PATH", ""))
     if on_path:
         found.append(on_path)
     nvm = environ.get("NVM_DIR") or os.path.join(home, ".nvm")
-    for pattern in (os.path.join(nvm, "versions", "node", "*", "bin", "claude"),
-                    os.path.join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin", "claude"),
-                    os.path.join(home, "Library", "Application Support", "fnm", "node-versions", "*", "installation", "bin", "claude")):
+    for pattern in (os.path.join(nvm, "versions", "node", "*", "bin", name),
+                    os.path.join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin", name),
+                    os.path.join(home, "Library", "Application Support", "fnm", "node-versions", "*", "installation", "bin", name)):
         found += sorted(glob.glob(pattern), key=_version_key, reverse=True)
-    found += [os.path.join(home, ".volta", "bin", "claude"), os.path.join(home, ".asdf", "shims", "claude"),
-              os.path.join(home, ".local", "bin", "claude"), os.path.join(home, ".claude", "local", "claude"),
-              os.path.join(home, ".npm-global", "bin", "claude"), os.path.join(home, ".bun", "bin", "claude"),
-              "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "/usr/bin/claude"]
+    found += [os.path.join(home, ".volta", "bin", name), os.path.join(home, ".asdf", "shims", name),
+              os.path.join(home, ".local", "bin", name), *extra,
+              os.path.join(home, ".npm-global", "bin", name), os.path.join(home, ".bun", "bin", name),
+              "/opt/homebrew/bin/" + name, "/usr/local/bin/" + name, "/usr/bin/" + name]
     seen: set = set()
     result = []
     for p in found:
@@ -949,13 +1016,20 @@ def discover_claude(home: str, environ: Mapping[str, str]) -> list:
     return result
 
 
+def discover_claude(home: str, environ: Mapping[str, str]) -> list:
+    return discover_exe("claude", home, environ, extra=(os.path.join(home, ".claude", "local", "claude"),))
+
+
+def discover_codex(home: str, environ: Mapping[str, str]) -> list:
+    return discover_exe("codex", home, environ)
+
+
 def service_path_for(claude_path: str, environ: Mapping[str, str], platform_name: str = sys.platform) -> str:
     """PATH för tjänsten. Katalogen där claude hittades kommer FÖRST (inte dess realpath): under nvm är `claude` ett
     node-skript (`#!/usr/bin/env node`) och node ligger i samma katalog. Finns node någon annanstans (volta, homebrew)
     läggs även dess katalog till. Sedan standardkatalogerna. Allt absolut, inga dubbletter."""
     dirs = [os.path.dirname(claude_path)]
-    # `node` letas bara i betrodda kataloger: en planterad node i en skrivbar PATH-katalog får aldrig köras under setup.
-    node = shutil.which("node", path=":".join(trusted_dirs(environ.get("PATH", ""))))
+    node = shutil.which("node", path=environ.get("PATH", ""))
     if node:
         dirs.append(os.path.dirname(node))
     if platform_name == "darwin":
@@ -965,7 +1039,7 @@ def service_path_for(claude_path: str, environ: Mapping[str, str], platform_name
     for d in dirs:
         if d not in out:
             out.append(d)
-    return ":".join(trusted_dirs(":".join(out)) or out[:1])  # ej betrodda poster (skrivbara av andra) tas bort ur tjänstens PATH
+    return ":".join(out)
 
 
 def claude_version(claude_bin: str, path: str, home: str, runner: Callable = subprocess.run) -> str:
@@ -975,10 +1049,10 @@ def claude_version(claude_bin: str, path: str, home: str, runner: Callable = sub
         out = runner([claude_bin, "--version"], capture_output=True, text=True, timeout=30, check=False,
                      env={"PATH": path, "HOME": home}, cwd=home)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Refuse("claude --version gick inte att köra") from exc
+        raise Refuse("--version gick inte att köra") from exc
     text = (out.stdout or "").strip()
     if out.returncode != 0 or not text:
-        raise Refuse("claude --version misslyckades (saknas node i PATH?)")
+        raise Refuse("--version misslyckades (saknas node i PATH?)")
     return text.splitlines()[0][:80]
 
 
@@ -997,7 +1071,7 @@ def render_launchd_plist(cfg: Config, python: str, script: str, home: str) -> by
             raise Refuse("tjänstefilen kräver absoluta sökvägar")
     data = {
         "Label": LABEL,
-        "ProgramArguments": [python, "-I", script, "run"],
+        "ProgramArguments": [python, "-I", script, "--target", cfg.target, "run"],
         "EnvironmentVariables": {"PATH": cfg.path, "HOME": home, "KOLLEGA_CONFIG": cfg.config_path},
         "RunAtLoad": True,
         "KeepAlive": True,
@@ -1024,11 +1098,11 @@ def render_systemd_unit(cfg: Config, python: str, script: str, home: str) -> str
     for value in (python, script, home, cfg.config_path, cfg.state_dir, cfg.path):
         if not os.path.isabs(value.split(":")[0]):
             raise Refuse("tjänstefilen kräver absoluta sökvägar")
-    exec_start = " ".join(_systemd_quote(x, exec_line=True) for x in (python, "-I", script, "run"))
+    exec_start = " ".join(_systemd_quote(x, exec_line=True) for x in (python, "-I", script, "--target", cfg.target, "run"))
     return (
         "# Genererad av `kollega-worker setup`. Innehåller inga hemligheter. Ändra konfigen i config.json, inte här.\n"
         "[Unit]\n"
-        "Description=kollega-worker: låter ChatGPT fråga Claude Code (utan verktyg)\n"
+        f"Description=kollega-worker ({cfg.target}): tar emot frågor via Memaix kollegarelä\n"
         "After=network-online.target\n"
         "Wants=network-online.target\n\n"
         "[Service]\n"
@@ -1202,12 +1276,23 @@ def run_check(cfg: Optional[Config] = None, transport=None, runner: Callable = s
         cfg = holder[0]
     else:
         results.append(("konfig", "OK", "ok"))
-    step("ask_claude (säkerhetsflaggor)", _then(lambda: check_ask_script(), "flaggor på plats"))  # lambda: slår upp namnet vid anrop (testbart)
+    step("instruktionsmallar (kollega_prompts)", _then(_load_prompts, "på plats"))
+    if cfg.target == "codex":
+        step("ask_codex (säkerhetsflaggor)", _then(lambda: check_codex_script(), "flaggor på plats"))
+        results.append(("codex-läge", "OK" if cfg.codex_access == "read-only" else "WARN",
+                        "read-only (skrivskyddad sandlåda)" if cfg.codex_access == "read-only" else
+                        "FULL ÅTKOMST: Codex körs utan sandlåda och kan läsa och ändra allt du kan"))
+        step("codex-arbetskatalog", lambda: check_workdir(cfg.codex_workdir))
+    else:
+        step("ask_claude (säkerhetsflaggor)", _then(lambda: check_ask_script(), "flaggor på plats"))  # lambda: slår upp namnet vid anrop (testbart)
     step("tillståndskatalog", _then(lambda: check_state_dir(cfg.state_dir), "privat"))
     step("arbetskatalog (tom, privat)", lambda: check_sandbox(cfg.sandbox_dir, home) and "ok")
     secret_holder: list = []
     step("hemlighetsfil (600)", _then(lambda: secret_holder.append(read_secret(cfg)), "ok"))
-    step("claude-binär", lambda: check_claude_bin(cfg.claude_bin) and claude_version(cfg.claude_bin, cfg.path, home, runner))
+    if cfg.target == "codex":
+        step("codex-binär", lambda: check_codex_bin(cfg.codex_bin) and claude_version(cfg.codex_bin, cfg.path, home, runner))
+    else:
+        step("claude-binär", lambda: check_claude_bin(cfg.claude_bin) and claude_version(cfg.claude_bin, cfg.path, home, runner))
     if secret_holder:
         step("gateway (token-utbyte)", lambda: make_gateway(cfg, secret_holder[0], transport)._bearer() and "token utfärdad")
     else:
@@ -1240,19 +1325,56 @@ def read_secret_interactive(stdin=sys.stdin, getpass_fn: Callable = getpass.getp
     return getpass_fn("Klienthemlighet (visas inte): ").strip()
 
 
-def choose_claude(candidates: list, environ: Mapping[str, str], home: str, platform_name: str, runner: Callable, say: Callable) -> tuple:
-    """Första kandidaten som svarar på `claude --version` med tjänstens minimala miljö vinner."""
+def choose_exe(name: str, candidates: list, environ: Mapping[str, str], home: str, platform_name: str, runner: Callable,
+               say: Callable) -> tuple:
+    """Första kandidaten (claude eller codex) som klarar check_exe och svarar på `--version` med tjänstens minimala miljö vinner."""
     for cand in candidates:
         path = service_path_for(cand, environ, platform_name)
         try:
-            check_claude_bin(cand)
+            check_exe(cand, name + "-binären")
             version = claude_version(cand, path, home, runner)
         except Refuse as exc:
             say(f"  hoppar över {cand}: {exc}")
             continue
-        say(f"  hittade claude: {cand} ({version})")
+        say(f"  hittade {name}: {cand} ({version})")
         return cand, path
-    raise Refuse("hittade ingen fungerande claude. Installera Claude Code, logga in en gång (kör `claude`), eller ange --claude-bin")
+    hint = ("Installera Claude Code, logga in en gång (kör `claude`), eller ange --claude-bin" if name == "claude"
+            else "Installera Codex CLI, logga in en gång (kör `codex login`), eller ange --codex-bin")
+    raise Refuse(f"hittade ingen fungerande {name}. {hint}")
+
+
+def choose_claude(candidates: list, environ: Mapping[str, str], home: str, platform_name: str, runner: Callable, say: Callable) -> tuple:
+    return choose_exe("claude", candidates, environ, home, platform_name, runner, say)
+
+
+CODEX_FULL_ACCESS_TEXT = """\
+   VIKTIGT: full åtkomst för Codex
+   Du kan låta Codex köra UTAN sandlåda. Det betyder att Codex, när en lokal klient (Claude Code) frågar den, får läsa och
+   ändra allt som du själv kan på den här maskinen och köra kommandon som du, utan att fråga först. Frågorna kommer bara från
+   klienter du själv pinnat i gatewayn (aldrig från ChatGPT i webbläsaren), men en felaktig eller manipulerad fråga kan ändå
+   få Codex att göra något du inte ville. Välj bara detta på en maskin där du accepterar den risken.
+   Utan ja körs Codex i skrivskyddat läge (read-only): den får läsa men inte ändra något."""
+
+
+def confirm_codex_full_access(args: argparse.Namespace, input_fn: Callable, say: Callable) -> str:
+    """Returnerar "full" bara vid uttryckligt ja (flaggan --codex-full-access, eller att du skriver exakt `ja`). Allt annat, även
+    tomt svar, EOF, --secret-stdin (stdin är upptagen) och en omkörning (gamla valet ärvs aldrig) ger "read-only"."""
+    if getattr(args, "codex_full_access", False):
+        say("   codex-läge: FULL ÅTKOMST (valt med --codex-full-access)")
+        return "full"
+    say(CODEX_FULL_ACCESS_TEXT)
+    if args.secret_stdin:
+        say("   ingen fråga ställs (stdin används för hemligheten): codex-läge read-only. Kör om med --codex-full-access för full åtkomst.")
+        return "read-only"
+    try:
+        answer = input_fn("   Ge Codex full åtkomst? Skriv ja för att bekräfta (annars read-only): ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer == "ja":
+        say("   codex-läge: FULL ÅTKOMST (bekräftat)")
+        return "full"
+    say("   codex-läge: read-only")
+    return "read-only"
 
 
 AUDIENCE_RE = re.compile(r"[\x21-\x7e]{1,300}")
@@ -1279,8 +1401,9 @@ def write_state_marker(state_dir: str) -> None:
 
 
 def write_config(cfg: Config) -> None:
-    data = {k: getattr(cfg, k) for k in ("base_url", "client_id", "secret_file", "state_dir", "claude_bin", "path", "token_url", "audience")
-            if getattr(cfg, k)}
+    keys = ["base_url", "client_id", "secret_file", "state_dir", "path", "token_url", "audience", "target"]
+    keys += ["codex_bin", "codex_workdir", "codex_access"] if cfg.target == "codex" else ["claude_bin"]
+    data = {k: getattr(cfg, k) for k in keys if getattr(cfg, k)}
     atomic_write(cfg.config_path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), 0o600)
 
 
@@ -1297,9 +1420,17 @@ def cmd_setup(args: argparse.Namespace, environ: Optional[Mapping[str, str]] = N
         check_python()
         if platform_name not in ("darwin", "linux"):
             raise Refuse("bara macOS och Linux stöds")
-        say("1/6 Letar efter claude ...")
-        candidates = [args.claude_bin] if args.claude_bin else discover_claude(home, env)
-        claude_bin, svc_path = choose_claude(candidates, env, home, platform_name, runner, say)
+        codex = CURRENT_TARGET == "codex"
+        say(f"1/6 Letar efter {'codex' if codex else 'claude'} ...")
+        claude_bin = codex_bin = ""
+        codex_workdir, codex_access = "", "read-only"
+        if codex:
+            given = getattr(args, "codex_bin", "")
+            candidates = [given] if given else discover_codex(home, env)
+            codex_bin, svc_path = choose_exe("codex", candidates, env, home, platform_name, runner, say)
+        else:
+            candidates = [args.claude_bin] if args.claude_bin else discover_claude(home, env)
+            claude_bin, svc_path = choose_claude(candidates, env, home, platform_name, runner, say)
         if args.secret_stdin and not (args.base_url and args.client_id):
             raise Refuse("--secret-stdin kräver också --base-url och --client-id (stdin går åt till hemligheten)")
         say("2/6 Anslutning till din Memaix-gateway")
@@ -1316,10 +1447,20 @@ def cmd_setup(args: argparse.Namespace, environ: Optional[Mapping[str, str]] = N
             audience = ask_line("Audience (aud) som gatewayn kräver", base_url, input_fn=input_fn)
         if not AUDIENCE_RE.fullmatch(audience):
             raise Refuse("audience har ogiltiga tecken")
+        if codex:
+            say("   Codex arbetskatalog och åtkomst")
+            cwd_now = os.getcwd()
+            default_dir = home if os.path.realpath(cwd_now) == os.path.realpath(DIR) else cwd_now  # inte paketkatalogen själv
+            codex_workdir = getattr(args, "codex_workdir", "") or (
+                default_dir if args.secret_stdin else ask_line("Codex arbetskatalog", default_dir, input_fn=input_fn))
+            if not os.path.isabs(codex_workdir) or not os.path.isdir(codex_workdir):
+                raise Refuse("codex arbetskatalog måste vara en befintlig absolut katalog")
+            codex_access = confirm_codex_full_access(args, input_fn, say)
         secret_path = os.path.join(default_config_dir(env, home), "secret")
         cfg = Config(base_url=base_url, client_id=client_id, secret_file=secret_path, state_dir=default_state_dir(env, home),
                      claude_bin=claude_bin, path=svc_path, config_path=default_config_path(env, home), token_url=token_url,
-                     audience=audience)
+                     audience=audience, target=CURRENT_TARGET, codex_bin=codex_bin, codex_workdir=codex_workdir,
+                     codex_access=codex_access)
         validate_config({k: getattr(cfg, k) for k in CONFIG_KEYS if getattr(cfg, k)}, cfg.config_path)
         say("3/6 Hemlighet")
         secret = secret_fn() if secret_fn else read_secret_interactive(from_stdin=args.secret_stdin)
@@ -1339,7 +1480,11 @@ def cmd_setup(args: argparse.Namespace, environ: Optional[Mapping[str, str]] = N
     except Refuse as exc:
         say(f"setup avbröts: {exc}")
         return 1
-    say("Klart. Logga in i Claude Code en gång om du inte gjort det (kör `claude`), annars svarar arbetaren med claude_failed.")
+    if CURRENT_TARGET == "codex":
+        say("Klart. Logga in i Codex CLI en gång om du inte gjort det (kör `codex login`), annars svarar arbetaren med codex_failed.")
+        say(f"Codex-läge: {cfg.codex_access}. Det visas även i `kollega-worker --target codex --check`.")
+    else:
+        say("Klart. Logga in i Claude Code en gång om du inte gjort det (kör `claude`), annars svarar arbetaren med claude_failed.")
     say("Stäng av direkt när som helst: kollega-worker stop")
     return 0
 
@@ -1370,11 +1515,17 @@ def cmd_uninstall(args: argparse.Namespace, platform_name: str = sys.platform, h
 # ----------------------------------------------------------------------------- kommandorad
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="kollega-worker", description="Låter ChatGPT fråga Claude Code på din maskin (utan verktyg).")
+    ap = argparse.ArgumentParser(prog="kollega-worker", description="Låter agenter fråga Claude Code (utan verktyg) eller Codex CLI på din maskin.")
     ap.add_argument("--version", action="version", version=f"kollega-worker {VERSION}")
+    ap.add_argument("--target", choices=TARGETS, default=None,
+                    help="vilken instans: claude (standard) eller codex. En installation = ett target; stop/resume gäller alla installerade")
     sub = ap.add_subparsers(dest="command")
     setup = sub.add_parser("setup", help="guide: hitta claude, skriv konfig och hemlighet, installera och starta tjänsten")
     setup.add_argument("--claude-bin", default="", help="absolut sökväg till claude (hoppar över sökningen)")
+    setup.add_argument("--codex-bin", default="", help="(target codex) absolut sökväg till codex")
+    setup.add_argument("--codex-workdir", default="", help="(target codex) Codex arbetskatalog (standard: aktuell katalog eller hemkatalogen)")
+    setup.add_argument("--codex-full-access", action="store_true",
+                       help="(target codex) bekräfta FULL åtkomst utan fråga: Codex körs utan sandlåda. Utan den körs read-only")
     setup.add_argument("--base-url", default="")
     setup.add_argument("--client-id", default="")
     setup.add_argument("--audience", default="", help="aud som gatewayn kräver i token (standard: bas-URL; bevaras vid omkörning)")
@@ -1392,17 +1543,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv == ["--check"]:
-        argv = ["check"]  # --check är det dokumenterade skrivsättet; check är samma sak
+    argv = ["check" if a == "--check" else a for a in argv]  # --check är det dokumenterade skrivsättet; check är samma sak
     args = build_parser().parse_args(argv)
+    if args.command == "run" and args.target is None:
+        args.target = "claude"
+    set_target(args.target or "claude")  # väljer instansens namn och kataloger; stop/resume går över alla installerade (nedan)
     if args.command == "setup":
         return cmd_setup(args)
     if args.command == "check":
         return print_check(run_check())
-    if args.command == "stop":
-        return cmd_stop_all()
-    if args.command == "resume":
-        return cmd_resume_all()
+    if args.command in ("stop", "resume"):
+        return cmd_stop_resume_instances(args.command, args.target)
     if args.command == "uninstall":
         return cmd_uninstall(args)
     if args.command == "run":

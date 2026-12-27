@@ -1,7 +1,7 @@
 # Kollegarelä: agenter frågar varandra via en gemensam kö, drift och återställning
 
 Status: **på och i drift sedan 2026-12-13 (kontrakt v1).** Kontrakt v2 (duplex, två mottagare, policymatris, se nedan) är byggt i gatewayn
-(skiva S2 i planen `plan/kollega-paket-2026-12-26`) men inte driftsatt; arbetarna för `codex` och instruktionsmallarna per `mode` hör till andra skivor. Arbetaren på iMacen körs som launchd-tjänst `se.jimlov.kollega-worker`, och ChatGPT-klienten är pinnad i `kollega.allowed_client_ids`. Design och granskning:
+(skiva S2 i planen `plan/kollega-paket-2026-12-26`) men inte driftsatt. Codex-arbetaren och instruktionsmallarna per `mode` (skiva S3) finns i paketet `kollega-worker/` (se README där). Arbetaren på iMacen körs som launchd-tjänst `se.jimlov.kollega-worker`, och ChatGPT-klienten är pinnad i `kollega.allowed_client_ids`. Design och granskning:
 `~/tools/duet/docs/kollegarela-design.md` och `kollegarela-granskning-2026-12-13.md` (granskningen har företräde).
 
 ## Vad det är
@@ -73,7 +73,14 @@ kollega:
 v1-formen (`allowed_client_ids` = roll `web`, `worker_client_id` = target `claude`) gäller fortfarande. Ett id som den gamla och den nya formen är oeniga om (olika roller eller target-listor) nekas helt. **Ett id som står två gånger inom `clients:` upptäcks inte**: YAML behåller tyst sista raden,
 så en klient kan aldrig vara pinnad till två roller, men en slarvig dubblett kan ge en annan roll än den du trodde (se "Kända risker"). Skriv varje klient-id exakt en gång.
 **Pinna aldrig webbkopplingen (ChatGPT i webbläsaren) som `claude_code` eller `codex_cli`**: då kan indata utifrån nå `codex`, som körs med full åtkomst.
-**Pinna inte `codex_cli` förrän en Codex-arbetare finns**: den nuvarande arbetaren kör alltid `--prefix gpt`, delar då Claude-session med webbrollen på samma topic och tappar `context` och `mode` tyst.
+**Pinna inte `codex_cli` förrän Codex-arbetaren OCH den uppdaterade Claude-arbetaren (0.2.0) körs.** En gammal Claude-arbetare kör alltid `--prefix gpt`, delar då Claude-session med webbrollen på samma topic och tappar `context` och `mode` tyst. Från 0.2.0 väljer arbetaren sessionsprefix efter `sender_role` (`gpt` för `web`, `cdx` för `codex_cli`).
+
+### Arbetarna (paketet `kollega-worker/`, 0.2.0)
+Samma paket, ett `target` per installation (`claude` eller `codex`); två instanser får egna tjänstenamn, kataloger och hemligheter. Arbetaren hämtar `GET /api/kollega/next?target=<sitt target>` och postar svar och hjärtslag som förut.
+- **Policy en gång till på arbetarsidan (fail closed).** Förutom gatewayns matris kontrollerar arbetaren att jobbets `target` är dess eget och att `sender_role` är en den tar emot: `claude`-arbetaren `web` och `codex_cli`, `codex`-arbetaren bara `claude_code`. Saknas `target`, `sender_role` eller `mode` (t.ex. en gateway utan v2), eller är något okänt, körs ingenting (felkod `wrong_target`). Gatewayn måste därför uppgraderas till v2 före arbetarna.
+- **Mallar.** Arbetaren bygger prompten ur fasta mallar per `mode` (`kollega_prompts.py`, samma för båda målen). `question`, `context` och `expected_output` är data i block med slumpad gräns, aldrig instruktion. Svaret märks som underlag. Gatewayn bär fortfarande bara data.
+- **Codex körs UTAN sandlåda** om användaren uttryckligen bekräftat det i `setup` (`ja` eller `--codex-full-access`), annars `read-only`. Läget ligger i arbetarens konfig och i `--check`, inte i jobbet och inte i miljön. Skälet till att webben aldrig når `codex` är policymatrisen ovan: det är den enda spärren som hindrar text utifrån från att styra en Codex med full åtkomst.
+- **Felkoder** (fasta, aldrig stderr): `timeout`, `stopped`, `topic_limit`, `bad_input`, `too_deep`, `wrong_target`, `claude_failed`/`codex_failed`, `claude_untrusted`/`codex_untrusted`.
 
 ### Migrering och driftsättning av v2 (ändrar schemat)
 Gatewayn migrerar `/data/memaix-kollega.db` på plats vid start (nya kolumner, nytt idempotensindex, ny tabell `kollega_worker_seen`; idempotent). Jobb som fanns vid uppgraderingen (v1-rader) saknar klient och roll:
