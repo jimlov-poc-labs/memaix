@@ -1,6 +1,6 @@
 # Memaix — bekvämlighetskommandon
 
-.PHONY: init install install-no-nextcloud trial go-remote up down up-release down-release seed logs doctor docs-check
+.PHONY: init install install-no-nextcloud trial go-remote up down up-release down-release seed logs doctor docs-check kollega-setup
 
 init:                  ## Front-dörren: ≤3 frågor → genererar all config + hemligheter, seedar demo
 	python3 scripts/bootstrap.py --init
@@ -61,6 +61,9 @@ logs:                  ## Följ gateway-loggar
 WAIT ?= 0
 doctor:                ## Hälsokontroll — verifiera att stacken är grön (WAIT=s väntar in gatewayen)
 	python3 scripts/bootstrap.py --doctor --wait $(WAIT)
+
+kollega-setup:         ## Kollegarelä, serversidans engångssteg: make kollega-setup ARGS="--owner jimmy --dry-run"
+	python3 scripts/kollega-setup.py $(ARGS)
 
 docs-check:            ## Flagga om något docs/*.md saknas i INDEX.md
 	python3 scripts/check-docs-index.py

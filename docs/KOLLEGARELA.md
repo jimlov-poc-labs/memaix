@@ -121,13 +121,26 @@ en oconfigurerad arbetare får 403 i stället för 503, och notisen i svaret är
   gemensam hink per användare (20 per minut, 120 per timme), så ingen mängd registrerade främlingar kan låsa ute en pinnad klient.
 - Rensning: frågetext, `context`, `expected_output` och svar rensas 1 h efter slutstatus (de tre första direkt vid svar, utgång och kill switch), metadata efter 7 dagar, väntande klienter efter 7 dagar utan anrop (bakgrundsloop, varje minut).
 
+## Serverns engångssteg med ett kommando: `scripts/kollega-setup.py` (skiva S4)
+`make kollega-setup ARGS="--owner jimmy --dry-run"` (eller `python3 scripts/kollega-setup.py ...`) ersätter steg 4-6 i checklistan nedan. Körs i Memaix-katalogen på servern. `--dry-run` visar en diff och rör varken Hydra eller filerna.
+1. Skapar arbetarens Hydra-klient med `docker compose exec -T hydra hydra create oauth2-client` (`client_credentials`, token-livslängd 10 min, audience = gatewayns adress med och utan avslutande snedstreck, `client_secret_basic`).
+   **Hydra genererar hemligheten.** Skriptet läser den ur Hydras JSON-svar och skriver den till en fil med rättigheter 600 (standard `./kollega-worker-<target>.secret`, skapas med `O_EXCL`, skrivs aldrig över).
+   Hemligheten visas aldrig i terminalen, ligger aldrig i argv, i konfigfilerna eller i någon logg.
+2. Lägger i `config/acl.yaml`: projektet `kollega`, användaren `kollega-worker` (bara `collaborator`, inget lösenord), service-klienten (bara de två arbetarverktygen, bara projektet `kollega`) och ägarens uttryckliga `owner`-grant.
+3. Lägger sektionen `kollega:` i `config/memaix.yaml` med **`enabled: false`**, `owner_user` och arbetaren i `workers` (inga `clients:`, de godkänns via parkoppling). En befintlig `enabled`-flagga rörs aldrig.
+4. Skriver ut kommandot för arbetsmaskinen (`kollega-worker setup --base-url ... --client-id ... --audience ... --secret-stdin < hemlighetsfilen`), att gatewayn ska startas om (görs **inte** av skriptet) och hur reläet slås på.
+Idempotent: det som redan finns lämnas orört, och en arbetare som redan står i `kollega.workers` för targetet ger ingen ny Hydra-klient och ingen ny hemlighetsfil. Ett motstridigt befintligt värde (t.ex. användaren `kollega-worker` med annan roll, annan `owner_user`) stoppar körningen **före** Hydra och före alla ändringar.
+Filerna redigeras som text (kommentarer och layout bevaras), resultatet läses om och måste vara exakt "gamla data + våra tillägg", annars skrivs ingenting; en kopia sparas som `<fil>.bak-kollega`. Går något fel efter att klienten skapats tas klienten och hemlighetsfilen bort igen.
+Kräver PyYAML (som `bootstrap.py`). Ett andra target körs med `--target codex` (egen klient, egen hemlighetsfil).
+**Inte provat mot riktig Hydra eller Docker** (testerna använder en låtsas-Hydra): flaggorna, särskilt `--client-credentials-grant-access-token-lifespan`, ska verifieras på en riktig installation före första skarpa körning.
+
 ## Driftsättning: checklista (genomförd 2026-12-13, kvar som referens vid ominstallation)
 Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingenting utan Jimmys ja.
 1. Granskning: PR-granskning (Opus, sedan vid behov Fable), Wash verifierar i miljön (hög risk: auth, egress).
 2. Deploy med funktionen AV (ingen konfig ändras): `ssh qronkclawd 'cd /srv/memaix && git pull --ff-only && docker compose build gateway && docker compose up -d gateway'`.
    Verifiera mot publik URL att `/api/kollega/next` svarar 401 utan token och att verktygen finns men nekar (`disabled`).
 3. ChatGPT:s Hydra-klient-id: lämna den opinnad och låt den anropa en gång, godkänn sedan i webbgränssnittet (se Parkoppling). Alternativ för hand: `hydra list oauth2-clients` på qronkclawd och skriv `kollega.clients`.
-4. Skapa Hydra-klient för arbetaren (client_credentials, ingen redirect, kort token-livslängd, rätt `audience`). Hemligheten läggs på iMacen i
+4. (Görs av `scripts/kollega-setup.py`, se ovan.) Skapa Hydra-klient för arbetaren (client_credentials, ingen redirect, kort token-livslängd, rätt `audience`). Hemligheten läggs på iMacen i
    `~/.config/kollega/worker-secret` (rättigheter 600) eller nyckelringen (konto `kollega`, tjänst `kollega-worker`), aldrig i repo eller argv.
 5. `config/acl.yaml` (ändras på servern, gitignorerad): lägg till projektet `kollega: {}`, användaren `kollega-worker` (bara `grants: {kollega: collaborator}`, inget lösenord),
    ägarens grant `kollega: owner`, och service-klienten (se `config/acl.example.yaml`). Starta om gatewayn (acl läses vid start).
