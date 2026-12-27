@@ -31,7 +31,7 @@ import logging
 from collections.abc import Callable
 
 from ..acl import Acl
-from ..kollega import policy, screen
+from ..kollega import pairing, policy, screen
 from ..kollega.store import (
     CONVERSATION_RE,
     ID_RE,
@@ -77,13 +77,21 @@ def throttle(check_rate: Callable[[str, int, int], bool], user: str, client_id: 
         raise KollegaError("rate_limited")
 
 
-def _guard(acl, user, project, client_id, via_service, cfg, store_path_fn: Callable) -> str:
+def _guard(acl, user, project, client_id, via_service, cfg, store_path_fn: Callable, store_fn: Callable) -> str:
     """The identity gate and the kill switch (identity first, L5). Returns the caller's pinned role. A disabled switch
     also invalidates every open job, whoever asks: that is housekeeping and reveals nothing to the caller."""
     if not cfg.enabled:
         from ..kollega.store import expire_if_exists
 
         expire_if_exists(store_path_fn())
+    # Pairing: the owner's own, verified client that has no pin yet is noted as "waiting" so the owner can approve it in
+    # the web UI. This changes NOTHING for the caller: it is still refused below with the same fixed text. Only the
+    # client id is stored (never the question), and a failure here must never alter the answer.
+    if policy.may_register_pending(acl, user, project, client_id, via_service, cfg):
+        try:
+            pairing.note_pending(store_fn(), user, client_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("kollega: could not note a waiting client")
     return policy.check_caller(acl, user, project, client_id, via_service, cfg)
 
 
@@ -118,7 +126,7 @@ def ask(
     target="claude", mode="ask", thread_id=None, context=None, expected_output=None, *,
     store_fn: Callable[[], KollegaStore], store_path_fn: Callable, cfg: policy.KollegaConfig, client_id: str, via_service: bool,
 ) -> dict:
-    role = _guard(acl, user, project, client_id, via_service, cfg, store_path_fn)
+    role = _guard(acl, user, project, client_id, via_service, cfg, store_path_fn, store_fn)
     _validate_enums(target, mode)
     if not policy.may_send(role, target):
         raise KollegaError("target_forbidden_for_sender")
@@ -144,7 +152,7 @@ def result(
     acl: Acl, user: str, project: str, job_id, *,
     store_fn: Callable[[], KollegaStore], store_path_fn: Callable, cfg: policy.KollegaConfig, client_id: str, via_service: bool,
 ) -> dict:
-    role = _guard(acl, user, project, client_id, via_service, cfg, store_path_fn)
+    role = _guard(acl, user, project, client_id, via_service, cfg, store_path_fn, store_fn)
     if not isinstance(job_id, str) or not ID_RE.fullmatch(job_id):
         raise KollegaError("not_found")
     out = store_fn().get(job_id, user, client_id)

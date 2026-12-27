@@ -262,7 +262,7 @@ def _get_timeline():
 
 
 def _kollega_path() -> Path:
-    return Path(os.environ.get("MEMAIX_KOLLEGA_DB", str(_data_dir() / "memaix-kollega.db")))
+    return _kollega_policy.kollega_db_path()
 
 
 def _get_kollega():

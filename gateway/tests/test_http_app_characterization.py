@@ -52,7 +52,7 @@ EXPECTED_END = [
     ("/booking/{token}/cancel", ["POST"], "booking_cancel"),
     ("/booking/{token}/cancel", ["OPTIONS"], "booking_options"),
 ]
-EXPECTED_ROUTE_COUNT = 91
+EXPECTED_ROUTE_COUNT = 95  # +4: kollega pairing (GET + 3 POST)
 HYDRA = "http://hydra:4444"
 ISSUER = "https://i.example"
 
