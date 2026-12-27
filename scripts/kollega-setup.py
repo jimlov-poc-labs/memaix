@@ -48,7 +48,6 @@ PROJECT = "kollega"
 WORKER_TOOLS = ["kollega_worker_poll", "kollega_worker_answer"]
 TARGETS = ("claude", "codex")
 HYDRA_ADMIN = "http://localhost:4445"  # inside the hydra container
-TOKEN_LIFESPAN = "10m"  # short: a stolen worker token is useless quickly (the worker fetches a new one itself)
 PLACEHOLDER_ID = "<new-hydra-client-id>"  # stands in for the real id in --dry-run
 SAFE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 YAML_WORDS = {"y", "n", "yes", "no", "on", "off", "true", "false", "null", "~"}
@@ -193,7 +192,7 @@ def create_hydra_client(runner: Runner, compose: list[str], audience: str, targe
         "--name", f"kollega-worker-{target}", "--grant-type", "client_credentials",
         "--audience", audience.rstrip("/"), "--audience", audience.rstrip("/") + "/",
         "--token-endpoint-auth-method", "client_secret_basic",
-        "--client-credentials-grant-access-token-lifespan", TOKEN_LIFESPAN, "--format", "json",
+        "--format", "json",  # token lifetime: Hydra's default (this Hydra version has no create-time flag for it)
     ]
     done = runner(argv)
     if done.returncode != 0:
@@ -337,8 +336,8 @@ def main(argv: list[str] | None = None, *, runner: Runner = run) -> int:
                 for key in ("acl", "memaix"):
                     path, old, new = plan_[key]
                     if new != old:
+                        written.append((path, old))  # recorded BEFORE writing, so a failed write is rolled back too
                         write_in_place(path, new)
-                        written.append((path, old))
             except BaseException:
                 for path, old in written:  # a half-done pair would point acl.yaml at a client we are about to delete
                     write_in_place(path, old)

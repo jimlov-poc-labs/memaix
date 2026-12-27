@@ -123,7 +123,7 @@ en oconfigurerad arbetare får 403 i stället för 503, och notisen i svaret är
 
 ## Serverns engångssteg med ett kommando: `scripts/kollega-setup.py` (skiva S4)
 `make kollega-setup ARGS="--owner jimmy --dry-run"` (eller `python3 scripts/kollega-setup.py ...`) ersätter steg 4-6 i checklistan nedan. Körs i Memaix-katalogen på servern. `--dry-run` visar en diff och rör varken Hydra eller filerna.
-1. Skapar arbetarens Hydra-klient med `docker compose exec -T hydra hydra create oauth2-client` (`client_credentials`, token-livslängd 10 min, audience = gatewayns adress med och utan avslutande snedstreck, `client_secret_basic`).
+1. Skapar arbetarens Hydra-klient med `docker compose exec -T hydra hydra create oauth2-client` (`client_credentials`, Hydras standardlivslängd på token, audience = gatewayns adress med och utan avslutande snedstreck, `client_secret_basic`).
    **Hydra genererar hemligheten.** Skriptet läser den ur Hydras JSON-svar och skriver den till en fil med rättigheter 600 (standard `./kollega-worker-<target>.secret`, skapas med `O_EXCL`, skrivs aldrig över).
    Hemligheten visas aldrig i terminalen, ligger aldrig i argv, i konfigfilerna eller i någon logg.
 2. Lägger i `config/acl.yaml`: projektet `kollega`, användaren `kollega-worker` (bara `collaborator`, inget lösenord), service-klienten (bara de två arbetarverktygen, bara projektet `kollega`) och ägarens uttryckliga `owner`-grant.
@@ -133,7 +133,7 @@ Idempotent: det som redan finns lämnas orört, och en arbetare som redan står 
 Filerna redigeras som text (kommentarer och layout bevaras), resultatet läses om och måste vara exakt "gamla data + våra tillägg", annars skrivs ingenting; en kopia sparas som `<fil>.bak-kollega`.
 Filerna skrivs **på plats** (samma inode, samma ägare och rättigheter): `config/acl.yaml` monteras som en enskild fil i login-appen, och en ersatt fil skulle lämna den läsande den gamla för alltid. Går något fel efter att klienten skapats återställs redan skrivna filer och klienten och hemlighetsfilen tas bort igen.
 Kräver PyYAML (som `bootstrap.py`). Ett andra target körs med `--target codex` (egen klient, egen hemlighetsfil).
-**Inte provat mot riktig Hydra eller Docker** (testerna använder en låtsas-Hydra): flaggorna, särskilt `--client-credentials-grant-access-token-lifespan`, ska verifieras på en riktig installation före första skarpa körning.
+**Inte provat mot riktig Hydra eller Docker** (testerna använder en låtsas-Hydra): flaggorna ska verifieras på en riktig installation före första skarpa körning.
 
 ## Driftsättning: checklista (genomförd 2026-12-13, kvar som referens vid ominstallation)
 Allt nedan görs på qronkclawd eller iMacen och är driftändringar. Rör ingenting utan Jimmys ja.

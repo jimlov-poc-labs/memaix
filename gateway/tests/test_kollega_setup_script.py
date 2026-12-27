@@ -111,7 +111,7 @@ def test_the_secret_goes_to_a_600_file_and_never_to_output_argv_or_config(cfg, c
     assert not any(SECRET in p.read_text() for p in cfg.iterdir() if p.is_file())
 
 
-def test_the_hydra_call_is_client_credentials_with_short_lifespan_and_both_audience_forms(cfg):
+def test_the_hydra_call_is_client_credentials_with_both_audience_forms(cfg):
     hydra = FakeHydra()
     run(cfg, hydra)
     (argv,) = hydra.calls
@@ -119,7 +119,7 @@ def test_the_hydra_call_is_client_credentials_with_short_lifespan_and_both_audie
     assert argv[argv.index("--grant-type") + 1] == "client_credentials"
     auds = [argv[i + 1] for i, a in enumerate(argv) if a == "--audience"]
     assert auds == ["https://mcp.example.com", "https://mcp.example.com/"]
-    assert "--client-credentials-grant-access-token-lifespan" in argv
+    assert "--client-credentials-grant-access-token-lifespan" not in argv  # not supported by this Hydra version
     assert "--secret" not in argv
 
 

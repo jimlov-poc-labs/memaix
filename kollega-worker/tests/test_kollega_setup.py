@@ -50,7 +50,8 @@ def good_transport(method, url, headers, body, timeout):
 
 
 @pytest.fixture()
-def home(tmp_path):
+def home(tmp_path, monkeypatch):
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)  # a set value (as on CI runners) would redirect the config dir
     h = tmp_path / "home"
     h.mkdir()
     return h
