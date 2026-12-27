@@ -219,15 +219,22 @@ def write_secret_file(path: Path, secret: str) -> None:
         fh.write(secret + "\n")
 
 
-def write_atomic(path: Path, text: str) -> None:
+def write_in_place(path: Path, text: str) -> None:
+    """Rewrite the file IN PLACE (same inode, same owner and mode), after keeping a copy of the first original.
+
+    Not `os.replace`: docker bind-mounts config/acl.yaml into the login-app as a single file, i.e. by inode, so a
+    replaced file would leave it reading the old version forever (the same reason AclWriter writes in place). A
+    crash in the middle leaves the `.bak-kollega` copy to restore from."""
     backup = path.with_name(path.name + ".bak-kollega")
     if not backup.exists():  # keep the FIRST original, a rerun must not overwrite it
         backup.write_bytes(path.read_bytes())
         backup.chmod(path.stat().st_mode & 0o777)
-    tmp = path.with_name(path.name + ".tmp-kollega")
-    tmp.write_text(text)
-    tmp.chmod(path.stat().st_mode & 0o777)
-    os.replace(tmp, path)
+    with open(path, "r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write(text)
+        fh.truncate()
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 # ---- the run -----------------------------------------------------------------------------------------------------
@@ -325,10 +332,17 @@ def main(argv: list[str] | None = None, *, runner: Runner = run) -> int:
                 print("DRY-RUN: inget ändras. En ny Hydra-klient skulle skapas" + (" (finns redan: hoppar över)" if have else "") + ".")
                 show_diff(plan_)
                 return 0
-            for key in ("acl", "memaix"):
-                path, old, new = plan_[key]
-                if new != old:
-                    write_atomic(path, new)
+            written: list[tuple[Path, str]] = []
+            try:
+                for key in ("acl", "memaix"):
+                    path, old, new = plan_[key]
+                    if new != old:
+                        write_in_place(path, new)
+                        written.append((path, old))
+            except BaseException:
+                for path, old in written:  # a half-done pair would point acl.yaml at a client we are about to delete
+                    write_in_place(path, old)
+                raise
         except BaseException:
             if created:  # leave nothing half-done: no orphan Hydra client, no secret file
                 delete_hydra_client(runner, compose, client_id)

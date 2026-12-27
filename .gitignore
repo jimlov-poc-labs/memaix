@@ -28,6 +28,8 @@ data/
 # kopior av det som redan är känsligt: elva låg i /srv/memaix, två av dem `.env`.
 *.bak
 *.bak-*
+# Kollegarelä: arbetarens hemlighet från kollega-setup (flytta den till arbetsmaskinen, radera här)
+kollega-worker-*.secret
 *.bak.*
 
 # Python

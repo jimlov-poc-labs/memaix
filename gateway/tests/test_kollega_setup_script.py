@@ -204,7 +204,7 @@ def test_an_existing_secret_file_is_never_overwritten(cfg, tmp_path):
 
 def test_a_failed_config_write_rolls_back_the_client_and_the_secret_file(cfg, tmp_path, monkeypatch):
     hydra = FakeHydra()
-    monkeypatch.setattr(ks, "write_atomic", lambda path, text: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(ks, "write_in_place", lambda path, text: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError, match="disk full"):
         run(cfg, hydra)
     assert any("delete" in call for call in hydra.calls)
@@ -253,3 +253,32 @@ def test_a_text_edit_that_does_not_reproduce_the_expected_data_is_never_written(
     assert (cfg / "acl.yaml").read_text() == ACL
     assert not list(cfg.glob("*.bak-kollega"))
     assert any("delete" in call for call in hydra.calls)  # and the client created for it is removed again
+
+
+def test_files_are_rewritten_in_place_same_inode_same_mode(cfg):
+    # docker bind-mounts acl.yaml by inode (login-app): a replaced file would leave it reading the old version.
+    (cfg / "acl.yaml").chmod(0o640)
+    before = {n: ((cfg / n).stat().st_ino, (cfg / n).stat().st_mode) for n in ("acl.yaml", "memaix.yaml")}
+    assert run(cfg, FakeHydra()) == 0
+    assert {n: ((cfg / n).stat().st_ino, (cfg / n).stat().st_mode) for n in ("acl.yaml", "memaix.yaml")} == before
+    assert "kollega" in (cfg / "acl.yaml").read_text()
+
+
+def test_if_the_second_file_fails_the_first_is_restored_and_the_client_removed(cfg, tmp_path, monkeypatch):
+    hydra = FakeHydra()
+    real = ks.write_in_place
+    calls = []
+
+    def flaky(path, text):
+        calls.append(path.name)
+        if path.name == "memaix.yaml" and len(calls) == 2:  # the first attempt on the second file only
+            raise OSError("disk full")
+        real(path, text)
+
+    monkeypatch.setattr(ks, "write_in_place", flaky)
+    with pytest.raises(OSError, match="disk full"):
+        run(cfg, hydra)
+    assert (cfg / "acl.yaml").read_text() == ACL  # restored, not pointing at a deleted client
+    assert (cfg / "memaix.yaml").read_text() == MEMAIX
+    assert any("delete" in call for call in hydra.calls)
+    assert not (tmp_path / "worker.secret").exists()
